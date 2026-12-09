@@ -173,7 +173,7 @@
 | 内容 | 位置 |
 |---|---|
 | W8.1 性能结论与踩坑 | `AGENTS.md` §2.8、`docs/W8.1_并行target_POC_施工计划.md` |
-| 停止安全门（会被多会话影响） | `AGENTS.md` §2.1、`docs/W8.0_停止安全门_施工计划.md` |
+| 停止安全门（会被多会话影响） | `AGENTS.md` §2.1、`docs/W8.0_停止安全门_真机验收记录.md`（施工计划已归档） |
 | partmgr 59 历史 | `docs/iSCSI克隆盘被判冗余路径_排障记录.md` |
 | 端口/IQN 分配 | `FlyDisk/Form1.cs` 的 `BuildSessionConfig` |
 | target 组装与停止 | `FlyDisk/Engine/TargetService.cs` |
