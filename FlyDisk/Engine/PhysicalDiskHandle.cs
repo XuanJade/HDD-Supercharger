@@ -195,6 +195,22 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>
+        /// 用**当前独占句柄**读整页 SMART 原始数据（展示用：主页温度卡片 / SMART 信息窗口）。
+        /// 读不到返回 false（桥 / 盘不支持，不是错误）；**不抛异常、不重试**。
+        /// </summary>
+        public bool TryReadSmartPage(out byte[] page)
+        {
+            page = Array.Empty<byte>();
+            SafeFileHandle? handle = _handle;
+            if (handle == null || handle.IsInvalid || handle.IsClosed)
+            {
+                LogService.DebugFile($"SmartPage[disk {Info.DiskNumber}] handle invalid");
+                return false;
+            }
+            return SmartCounterReader.TryReadSmartPage(handle, out page, $"disk {Info.DiskNumber}");
+        }
+
+        /// <summary>
         /// 只读探测：临时开一个句柄读 SMART 计数（盘可以处于联机或脱机状态，不改变盘的状态）。
         /// 这几种 SMART IOCTL 都带 `FILE_READ_ACCESS | FILE_WRITE_ACCESS` 权限位，
         /// **只读句柄一定会失败（Win32 5）**，所以直接按读写方式打开。
@@ -214,6 +230,31 @@ namespace FlyDisk.Engine
             {
                 LogService.DebugFile($"Smart[disk {diskNumber}] open failed: {ex.GetType().Name}: {ex.Message}");
                 snapshot = default;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 只读探测：临时开一个句柄读**整页** SMART（SMART 信息窗口用）。
+        /// 与 <see cref="TryReadSmartCounters(int, out SmartCounterSnapshot)"/> 同口径：读写方式打开、不改变盘状态、
+        /// 不抛异常。加速中的盘处于独占状态，这条会失败——调用方应优先用会话引擎的
+        /// <see cref="TargetService.TryReadSmartPage"/>。
+        /// </summary>
+        public static bool TryProbeSmartPage(int diskNumber, out byte[] page)
+        {
+            page = Array.Empty<byte>();
+            if (diskNumber < 0) return false;
+
+            try
+            {
+                using SafeFileHandle probe = CreateDiskHandle(diskNumber, FileAccess.ReadWrite,
+                    FileShare.ReadWrite | FileShare.Delete);
+                return SmartCounterReader.TryReadSmartPage(probe, out page, $"disk {diskNumber}");
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"SmartPage[disk {diskNumber}] open failed: {ex.GetType().Name}: {ex.Message}");
+                page = Array.Empty<byte>();
                 return false;
             }
         }

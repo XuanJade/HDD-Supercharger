@@ -135,6 +135,19 @@ namespace FlyDisk.Models
         public string Language { get; set; } = string.Empty;
 
         /// <summary>
+        /// 主页底部是否显示「机械硬盘小知识」滚动提示（需求 5；默认开）。
+        /// 关掉后那一块整体隐藏，也不再计时切换（见 <see cref="FlyDisk.TriviaRotation"/>）。
+        /// </summary>
+        public bool ShowTrivia { get; set; } = true;
+
+        /// <summary>
+        /// 停止加速成功后是否**对所有盘**自动联机（需求 2，默认关）。
+        /// 关 = 现状：只有未使用 L2 的盘自动联机，用了 L2 的盘保持脱机（跨重启账本才敢采信）；
+        /// 开 = 连用 L2 的盘也联机，代价是下次加速时这份缓存会被判过期、要先校验（界面会红字警告）。
+        /// </summary>
+        public bool AutoReonlineAfterStop { get; set; }
+
+        /// <summary>
         /// 是否在启动加速时用 iSCSI 发起端**自动登录**目标。
         /// 关闭后：引擎照常起 target / 建 LUN，但不做自动登录，由用户手动挂载。
         /// </summary>

@@ -855,6 +855,19 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>
+        /// 展示用：用本会话已持有的独占句柄读一次源盘 SMART 原始页。
+        ///
+        /// **只读、不改盘、不参与 L2 账本判据**（判据只认 <see cref="SmartCounterReader"/> 的 0xF1 计数）。
+        /// 主页温度卡片每 10 秒调一次；读不到（USB 桥不转发 SMART 等）返回 false，调用方显示"不可读"。
+        /// </summary>
+        public bool TryReadSmartPage(out byte[] page)
+        {
+            page = Array.Empty<byte>();
+            PhysicalDiskHandle? device = _device;
+            return device != null && device.TryReadSmartPage(out page);
+        }
+
+        /// <summary>
         /// 把**用户选定的那块本地盘**重新联机（等价于「磁盘管理 → 联机」），让它的卷与源盘符回到系统视野。
         ///
         /// 入参由界面给出——「重新联机源盘」菜单项复用了选盘对话框，只列脱机盘（见 后续待办.md 第十二节），

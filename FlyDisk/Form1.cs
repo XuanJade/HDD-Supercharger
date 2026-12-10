@@ -62,6 +62,26 @@ namespace FlyDisk
         /// <summary>本次已建立的会话（多盘按启动顺序）</summary>
         private readonly List<Session> _sessions = new();
 
+        /// <summary>
+        /// 主页右列的一张硬盘状态卡片（需求 4：温度 / 状态 / 模式 / 命中 / 读速）。
+        /// 文本每秒刷新；卡片本身只在会话增减时重建。
+        /// </summary>
+        private sealed class HomeCard
+        {
+            public required Panel Root { get; init; }
+            public required Label Title { get; init; }
+            public required Label Temperature { get; init; }
+            public required Label Mode { get; init; }
+            public required Label Status { get; init; }
+            public required Label Metrics { get; init; }
+
+            /// <summary>上一次采样时的累计读扇区数（用来算"当前读速"）</summary>
+            public long PrevReadSectors;
+
+            /// <summary>上一次采样的时刻</summary>
+            public DateTime PrevSampleAt = DateTime.UtcNow;
+        }
+
         /// <summary>UI 默认显示的会话（列表第一项）；没有会话时为 null</summary>
         private Session? PrimarySession => _sessions.Count > 0 ? _sessions[0] : null;
 
@@ -87,14 +107,53 @@ namespace FlyDisk
 
         private Inspector? _inspector;
         private readonly Timer _statusTimer;
-        private readonly ToolStripMenuItem _verifyL2MenuItem;
-        private readonly ToolStripMenuItem _reonlineMenuItem;
-        private readonly ToolStripMenuItem _occupancyMenuItem;
-        private readonly ToolStripMenuItem _modeMenuItem;
-        private readonly ToolStripMenuItem _l2ManageMenuItem;
-        private readonly ToolStripMenuItem _languageMenuItem;
-        private readonly ToolStripMenuItem _zhLanguageMenuItem;
-        private readonly ToolStripMenuItem _enLanguageMenuItem;
+
+        /// <summary>当前显示的主页面（左侧导航；见 ShowPage）</summary>
+        private MainPage _currentPage = MainPage.Home;
+
+        /// <summary>当前内嵌在内容区的窗体（设置 / 模式选择）；切页时释放（见 ShowPage）</summary>
+        private Form? _embeddedPage;
+
+        /// <summary>正在切页：释放内嵌窗体会触发 FormClosed，不能让它反过来再切一次</summary>
+        private bool _switchingPage;
+
+        /// <summary>设置页顶部的「校验 L2」入口（原菜单项收到这里）</summary>
+        private Button? _settingsVerifyL2;
+
+        /// <summary>设置页顶部的「保存」入口（页内底部按钮可能被滚动区挡住）</summary>
+        private Button? _settingsSave;
+
+
+        /// <summary>语言下拉的守卫：程序改 SelectedIndex 时不要触发一次语言切换</summary>
+        private bool _syncingLanguage;
+
+        /// <summary>主页面枚举（左侧导航的 5 项，见施工计划 §4）</summary>
+        private enum MainPage
+        {
+            Home,
+            Settings,
+            Mode,
+            Reonline,
+            Tools,
+        }
+
+        /// <summary>「给作者点个小星星」的目标仓库（需求 3：主开发仓库不再是上游 youke1686/FlyDisk）</summary>
+        private const string StarUrl = "https://github.com/XuanJade/HDD-Supercharger";
+
+        /// <summary>主页右列每块盘的状态卡片（按会话引擎对象索引；会话增减时重建）</summary>
+        private readonly Dictionary<TargetService, HomeCard> _homeCards = new();
+
+        /// <summary>每块盘最近一次读到的 SMART（展示用；读不到就是 Valid=false）</summary>
+        private readonly Dictionary<TargetService, SmartInfo> _smartInfo = new();
+
+        /// <summary>SMART 采样节拍（10 秒；读盘 IOCTL 有毫秒级开销，不能跟状态栏一样每秒打）</summary>
+        private readonly Timer _smartTimer;
+
+        /// <summary>小知识轮换器（配置关掉 / 素材为空时为 null）</summary>
+        private TriviaRotation? _trivia;
+
+        /// <summary>小知识节拍（1 秒一跳；是否真的切换由 <see cref="TriviaRotation"/> 按 60 秒 + 前台判定）</summary>
+        private readonly Timer _triviaTimer;
 
         // ===== 托盘（加速期间关闭主窗口只是"缩到托盘"，程序与加速照常跑）=====
         /// <summary>
@@ -109,7 +168,6 @@ namespace FlyDisk
         public Form1()
         {
             InitializeComponent();
-            ApplyTitleFont();
 
             // 日志框：终端造型，但**跟随主题**——浅色白底黑字、深色黑底白字。
             // 仍排除在换肤之外：换肤会给它刷上"输入框"的底色（InputBg，深色下是深灰而非纯黑），
@@ -124,51 +182,22 @@ namespace FlyDisk
             _state = StateService.Load();
             StateService.ApplySnapshots(_config, _state);
 
-            设置ToolStripMenuItem.Click += 设置ToolStripMenuItem_Click;
-            检查器ToolStripMenuItem.Click += 检查器ToolStripMenuItem_Click;
+            // ===== 左侧导航（需求 1）：点左侧项 ⇒ 右侧内容区切页；不再有顶部菜单、不再有下拉二级菜单 =====
+            btnNavHome.Click += (s, e) => ShowPage(MainPage.Home);
+            btnNavSettings.Click += (s, e) => ShowPage(MainPage.Settings);
+            btnNavMode.Click += (s, e) => ShowPage(MainPage.Mode);
+            btnNavReonline.Click += (s, e) => ShowPage(MainPage.Reonline);
+            btnNavTools.Click += (s, e) => ShowPage(MainPage.Tools);
 
-            // 「模式」入口：每块盘的安全 / 极速设置。**一级菜单，点击直接打开**（不要二级菜单）。
-            // 运行中禁用（本轮口径：下次启动生效），与「设置」一样只在没有加速 / 没有启停操作时可用。
-            _modeMenuItem = new ToolStripMenuItem(Locale.T("menu.mode"));
-            _modeMenuItem.Click += 模式管理ToolStripMenuItem_Click;
-            menuStrip1.Items.Insert(1, _modeMenuItem);
-
-            // 「L2 管理」一级入口：放在「校验 L2」左边，减少一次“设置 → L2 管理”的点击。
-            _l2ManageMenuItem = new ToolStripMenuItem(Locale.T("menu.l2Manage"));
-            _l2ManageMenuItem.Click += L2管理ToolStripMenuItem_Click;
-            menuStrip1.Items.Add(_l2ManageMenuItem);
-
-            // 「校验 L2」入口：校验/修复的整个功能都收在 L2Verify.cs 里，这里只挂一个菜单项
-            // （与设置/检查器平级；运行时置灰——它要独占 L2 容器与源盘）
-            _verifyL2MenuItem = new ToolStripMenuItem(Locale.T("menu.verifyL2"));
-            _verifyL2MenuItem.Click += 校验L2ToolStripMenuItem_Click;
-            menuStrip1.Items.Add(_verifyL2MenuItem);
-
-            // 「重新联机源盘」入口：加速停止后那块盘仍保持脱机（刻意口径），要还给系统就点这里——
-            // 复用启动时的选盘对话框，只列脱机盘（见 后续待办.md 第十二节）。
-            // 运行中置灰（盘此刻是本程序的块源，联机 = 同签名双盘 + 双写）。
-            _reonlineMenuItem = new ToolStripMenuItem(Locale.T("menu.reonline"));
-            _reonlineMenuItem.Click += 重新联机源盘ToolStripMenuItem_Click;
-            menuStrip1.Items.Add(_reonlineMenuItem);
-
-            // 「占用查询」入口：查出哪几个程序正占着某块联机盘。
-            // **它与加速状态无关**——盘停不下来恰恰是最需要它的时候，所以不做任何置灰。
-            _occupancyMenuItem = new ToolStripMenuItem(Locale.T("menu.occupy"));
-            _occupancyMenuItem.Click += 占用查询ToolStripMenuItem_Click;
-            menuStrip1.Items.Add(_occupancyMenuItem);
-
-            // 「语言」入口：**直接放在菜单栏**（不塞进设置窗的犄角旮旯），切换**即时生效**并持久化。
-            _zhLanguageMenuItem = new ToolStripMenuItem(Locale.T("menu.language.zh"));
-            _zhLanguageMenuItem.Click += (s, e) => SwitchLanguage("zh-CN");
-            _enLanguageMenuItem = new ToolStripMenuItem(Locale.T("menu.language.en"));
-            _enLanguageMenuItem.Click += (s, e) => SwitchLanguage("en-US");
-            _languageMenuItem = new ToolStripMenuItem(Locale.T("menu.language"));
-            _languageMenuItem.DropDownItems.Add(_zhLanguageMenuItem);
-            _languageMenuItem.DropDownItems.Add(_enLanguageMenuItem);
-            menuStrip1.Items.Add(_languageMenuItem);
-
-            // 顶栏按钮统一加大内边距（语言项此时也已加入）
-            StyleMenuItems();
+            // 语言：固定在侧栏左下角（需求 1），切换即时生效并持久化（沿用 SwitchLanguage）。
+            // 两个选项是**语言自己的名字**，不随界面语言变；守卫见 ApplyDynamicText。
+            comboLanguage.Items.Add("简体中文");
+            comboLanguage.Items.Add("English");
+            comboLanguage.SelectedIndexChanged += (s, e) =>
+            {
+                if (_syncingLanguage) return;
+                SwitchLanguage(comboLanguage.SelectedIndex == 1 ? "en-US" : "zh-CN");
+            };
 
             // 托盘：加速期间关闭主窗口**不退出**，只是把窗口缩到通知区（见 OnFormClosing）；
             // 真正退出的路径只有一条——**先点「停止加速」再关窗口**（那时 IsRunning 为假，走正常关闭），
@@ -187,18 +216,26 @@ namespace FlyDisk
                 if (e.Button == MouseButtons.Left) RestoreFromTray();
             };
 
-            ApplyDynamicText();   // 菜单文案 / 勾选状态按当前语言就位（状态栏首次刷新由 Load 负责）
+            ApplyDynamicText();   // 导航/语言/按钮文案按当前语言就位（状态栏首次刷新由 Load 负责）
+            ShowPage(MainPage.Home);
 
             _statusTimer = new Timer { Interval = 1000 };
             _statusTimer.Tick += (s, e) => RefreshStatus();
             _statusTimer.Start();
 
-            // 右下角那一行的位置是"算出来"的（见 PlaceBadgeRow）：最小化/恢复那一瞬 ClientSize 可能
-            // 给出怪值（与副标题那次踩的坑同源），这里在尺寸变化后重摆一次兜住——还没显示时不动。
-            ClientSizeChanged += (s, e) =>
-            {
-                if (lblStarHint.Visible) PlaceBadgeRow();
-            };
+            // 主页温度卡片（需求 4）：SMART 读取是 IOCTL，10 秒采样一次，读到的数据给卡片用
+            _smartTimer = new Timer { Interval = 10_000 };
+            _smartTimer.Tick += (s, e) => RefreshSmartInfo();
+            _smartTimer.Start();
+
+            // 主页小知识（需求 5）：每秒一跳；是否切换由 TriviaRotation 按「60 秒 + 前台」决定
+            _triviaTimer = new Timer { Interval = 1000 };
+            _triviaTimer.Tick += (s, e) => TickTrivia();
+            _triviaTimer.Start();
+            ApplyTriviaState();
+
+            // 侧栏底部"提示语 + 徽标"整块的居中由 CenterStarPanel 算（尺寸变化后重摆一次兜住）。
+            starPanel.Resize += (s, e) => CenterStarPanel();
         }
 
         /// <summary>
@@ -221,79 +258,237 @@ namespace FlyDisk
         /// </summary>
         public void ApplyDynamicText()
         {
-            设置ToolStripMenuItem.Text = Locale.T("menu.settings");
-            检查器ToolStripMenuItem.Text = Locale.T("menu.inspector");
-            _modeMenuItem.Text = Locale.T("menu.mode");
-            _l2ManageMenuItem.Text = Locale.T("menu.l2Manage");
-            _verifyL2MenuItem.Text = Locale.T("menu.verifyL2");
-            _reonlineMenuItem.Text = Locale.T("menu.reonline");
-            _languageMenuItem.Text = Locale.T("menu.language");
-            _zhLanguageMenuItem.Text = Locale.T("menu.language.zh");
-            _enLanguageMenuItem.Text = Locale.T("menu.language.en");
+            // 左侧导航文案（需求 1：机械增压 / 快速设置 / 模式选择 / 重联硬盘 / 快捷工具）
+            btnNavHome.Text = Locale.T("nav.home");
+            btnNavSettings.Text = Locale.T("nav.settings");
+            btnNavMode.Text = Locale.T("nav.mode");
+            btnNavReonline.Text = Locale.T("nav.reonline");
+            btnNavTools.Text = Locale.T("nav.tools");
 
-            _zhLanguageMenuItem.Checked = Locale.Current == "zh-CN";
-            _enLanguageMenuItem.Checked = Locale.Current == "en-US";
+            // 语言下拉：程序改选项时不要触发一次语言切换（会递归回 ApplyAll）
+            _syncingLanguage = true;
+            try
+            {
+                int index = Locale.Current == "en-US" ? 1 : 0;
+                if (comboLanguage.SelectedIndex != index) comboLanguage.SelectedIndex = index;
+            }
+            finally
+            {
+                _syncingLanguage = false;
+            }
 
             Text = Locale.T("app.title");
             _tray.Text = Text;   // 通知区的悬停提示与窗口标题同源（切语言时一起刷）
             btnStartStop.Text = Locale.T("main.button.start");
-            SetSubtitle(Locale.T("main.subtitle.local"));
 
-            // 右下角那一行：提示语 + "按钮"的默认文字，两者都随语言变、宽度也变
-            // ⇒ 若已显示就重摆一次（见 PlaceBadgeRow）
+            // 侧栏底部的提示语（需求 3 的新文案）；宽度随文字变，重新摆一次
             lblStarHint.Text = Locale.T("main.github.starHint");
-            lblBadgePlaceholder.Text = Locale.T("main.github.placeholder");
-            if (lblStarHint.Visible) PlaceBadgeRow();
+            CenterStarPanel();
+
+            // 主页两个信息区的固定文案（需求 4 / 5）；小知识切语言后按新语言素材重建轮换器
+            lblCardsTitle.Text = Locale.T("home.cards.title");
+            ApplyTriviaState();
+
+            // 重联 / 快捷工具两页是"按当前语言现建"的普通 UserControl（不是 Form，语言管理器刷不到），
+            // 切语言时重建一次，避免停在旧语言。设置 / 模式页是内嵌对话框，自己实现了 ILocalizable，不重建。
+            if (_currentPage is MainPage.Reonline or MainPage.Tools)
+            {
+                ShowPage(_currentPage);
+            }
+
+            // 内嵌页（设置 / 模式选择）自己实现了 ILocalizable，ApplyAll 会刷到它们
+            if (_settingsVerifyL2 != null && !_settingsVerifyL2.IsDisposed)
+            {
+                _settingsVerifyL2.Text = Locale.T("menu.verifyL2");
+            }
+            if (_settingsSave != null && !_settingsSave.IsDisposed)
+            {
+                _settingsSave.Text = Locale.T("settings.save");
+            }
 
             if (IsHandleCreated) RefreshStatus();
         }
 
+        #region 页面导航（左导航 + 右内容区）
+
+        // ===== 页面切换 =====
+
         /// <summary>
-        /// 给标题与副标题装上**嵌入的**像素字体（见 <see cref="EmbeddedFont"/>）。
+        /// 切换到某个主页面：**左栏选中态 + 右侧内容区**（需求 1：不再弹窗、不再有二级菜单）。
         ///
-        /// **只有这两个控件用它**：这是 12px 点阵字体，比同字号的普通字体更难读，正文一律不用
-        /// （Designer 里那两行 `new Font("Fusion Pixel …")` 已删，源头收到这里）。
-        /// 主标题已移除，只有副标题用嵌入字体（12px 点阵，比同字号普通字体更难读，正文不用）。
-        ///
-        /// **刻意不碰位置**：副标题的居中归 <see cref="PlaceSubtitle"/> 管，这里只换字体。
+        /// 主页是常驻的 <c>pageHome</c>；其余四页每次进入时现建、切走时释放（它们是页面，不是窗口）。
         /// </summary>
-        private void ApplyTitleFont()
+        private void ShowPage(MainPage page)
         {
-            FontFamily family = EmbeddedFont.Family;
-            labelSubtitle.Font = new Font(family, 12F, FontStyle.Regular, GraphicsUnit.Point, 254);
-        }
+            if (_switchingPage) return;
 
-        #region 菜单
-
-        /// <summary>顶栏按钮统一加大内边距；子菜单同样处理。字体在 Designer 里设成 10.5pt。</summary>
-        private void StyleMenuItems()
-        {
-            foreach (ToolStripItem item in menuStrip1.Items)
+            _switchingPage = true;
+            try
             {
-                item.Padding = new Padding(8, 4, 8, 4);
-                if (item is ToolStripMenuItem menuItem)
+                RemoveExtraPages();
+                _currentPage = page;
+                UpdateNavSelection();
+
+                switch (page)
                 {
-                    foreach (ToolStripItem child in menuItem.DropDownItems)
-                    {
-                        child.Padding = new Padding(8, 3, 8, 3);
-                    }
+                    case MainPage.Home:
+                        pageHome.Visible = true;
+                        break;
+                    case MainPage.Settings:
+                        OpenSettingsPage();
+                        break;
+                    case MainPage.Mode:
+                        OpenModePage();
+                        break;
+                    case MainPage.Reonline:
+                        BuildReonlinePage();
+                        break;
+                    case MainPage.Tools:
+                        BuildToolsPage();
+                        break;
                 }
+            }
+            finally
+            {
+                _switchingPage = false;
             }
         }
 
-        private void 设置ToolStripMenuItem_Click(object? sender, EventArgs e)
+        /// <summary>左栏选中态（选中项 = 强调竖条 + 悬停底，见 NavButton）</summary>
+        private void UpdateNavSelection()
         {
-            // 加速运行中时菜单项已被置灰（见 RefreshStatus），这里不再重复判断。
+            btnNavHome.IsSelected = _currentPage == MainPage.Home;
+            btnNavSettings.IsSelected = _currentPage == MainPage.Settings;
+            btnNavMode.IsSelected = _currentPage == MainPage.Mode;
+            btnNavReonline.IsSelected = _currentPage == MainPage.Reonline;
+            btnNavTools.IsSelected = _currentPage == MainPage.Tools;
+        }
 
-            // 在**副本**上编辑：设置窗口里点「取消」不能改到正在使用的配置对象。
-            // L2Disks 是引用类型列表，必须逐项深拷贝（`L2DiskConfig.Clone`，**包含块大小与扇区快照**），
-            // 否则 L2 管理里的修改会漏回全局配置，或者块大小在拷贝时被静默清成 0。
+        /// <summary>清掉内容区里除主页之外的页面（内嵌窗体会随容器一起释放）</summary>
+        private void RemoveExtraPages()
+        {
+            pageHome.Visible = false;
+
+            // 内嵌窗体要显式关掉（它会随容器一起 Dispose；这里先 Close 是为了走一次正常收尾）
+            if (_embeddedPage is { IsDisposed: false } embedded)
+            {
+                _embeddedPage = null;
+                embedded.Close();
+            }
+
+            foreach (Control page in pageHost.Controls.Cast<Control>().ToList())
+            {
+                if (ReferenceEquals(page, pageHome)) continue;
+                pageHost.Controls.Remove(page);
+                page.Dispose();
+            }
+
+            _embeddedPage = null;
+            _settingsVerifyL2 = null;
+            _settingsSave = null;
+        }
+
+        /// <summary>页面容器：铺满内容区（P1 的过渡页都用它）</summary>
+        private Panel CreatePageShell()
+        {
+            return new Panel
+            {
+                Dock = DockStyle.Fill,
+                Name = "pageShell",
+                BackColor = ThemeManager.Palette.WindowBg,
+            };
+        }
+
+        /// <summary>竖向排版、可滚动的页面（标签 + 按钮自上而下）</summary>
+        private FlowLayoutPanel CreateFlowPage()
+        {
+            var flow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false,
+                AutoScroll = true,
+                Padding = new Padding(16),
+                Name = "pageFlow",
+            };
+            pageHost.Controls.Add(flow);
+            return flow;
+        }
+
+        /// <summary>页面标题</summary>
+        private Label CreatePageTitle(string text)
+        {
+            return new Label
+            {
+                Text = text,
+                AutoSize = true,
+                MaximumSize = new Size(760, 0),
+                Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold, GraphicsUnit.Point, 134),
+                Margin = new Padding(0, 0, 0, 8),
+            };
+        }
+
+        /// <summary>页面说明文字（<paramref name="secondary"/> = 次要色）</summary>
+        private Label CreatePageText(string text, bool secondary = false)
+        {
+            return new Label
+            {
+                Text = text,
+                AutoSize = true,
+                MaximumSize = new Size(760, 0),
+                ForeColor = secondary ? Color.Gray : Color.Empty,
+                Margin = new Padding(0, 4, 0, 8),
+            };
+        }
+
+        /// <summary>
+        /// 把一张**现有的对话框窗体**作为页面嵌进内容区（过渡手段，施工计划 §4）：
+        /// P2 / P4 会把 <see cref="Settings"/> 与 <see cref="ModeManageForm"/> 改成真正的 UserControl。
+        /// </summary>
+        private void EmbedPage(Control host, Form form)
+        {
+            form.TopLevel = false;
+            form.FormBorderStyle = FormBorderStyle.None;
+            form.MinimumSize = Size.Empty;
+            form.MaximizeBox = false;
+            form.MinimizeBox = false;
+            form.ShowInTaskbar = false;
+            form.Dock = DockStyle.None;
+            form.Location = new Point(0, 0);
+            host.Controls.Add(form);
+            form.Show();
+            _embeddedPage = form;
+        }
+
+        // ===== 快速设置页 =====
+
+        /// <summary>
+        /// 「快速设置」页：把原设置对话框嵌进内容区（不再弹窗）。
+        /// 配置仍在**副本**上编辑，点「保存」才写回（与原对话框口径一致）。
+        /// 「校验 L2」原菜单入口收到本页顶部的按钮上（P2 设置页改 UserControl 时再归位）。
+        /// </summary>
+        private void OpenSettingsPage()
+        {
+            if (IsAnyTargetRunning || HasTargetWork) return;   // 导航项已置灰，这里再兜一次
+
+            // 在**副本**上编辑：设置里点「取消」不能改到正在使用的配置对象。
+            // L2Disks 是引用类型列表，必须逐项深拷贝（含块大小与扇区快照），见原设置入口的注释。
             DiskConfig working = _config.Clone();
             working.L2Disks = _config.L2Disks.Select(e => e.Clone()).ToList();
 
-            // 「L2 管理」有自己的「确定」：它一确认就立即落到磁盘与全局配置，
-            // 不随设置窗口的「取消」一起丢弃（否则用户改了块大小、关掉设置就静默失效）。
-            using (var settingsForm = new Settings(working, entries =>
+            Panel host = CreatePageShell();
+
+            // 内嵌窗体放在 body 里（body 先加、Dock=Fill，占顶部条以下的空间）；
+            // 直接把窗体加到 host 上会被顶部条盖住，且 AutoScroll 对"非 Dock 子控件"才生效。
+            Panel body = new()
+            {
+                Dock = DockStyle.Fill,
+                Name = "settingsBody",
+                AutoScroll = true,
+            };
+
+            var form = new Settings(working,
+                entries =>
                 {
                     _config.L2Disks = entries.Select(e => e.Clone()).ToList();
                     StateService.CaptureSnapshots(_config, _state);
@@ -303,16 +498,82 @@ namespace FlyDisk
                 },
                 modes =>
                 {
-                    // 与 L2 管理同口径：模式管理自己的「确定」立即落盘，不随设置窗口取消回滚。
+                    // 与 L2 管理同口径：模式管理自己的「确定」立即落盘，不随设置页取消回滚。
                     _config.DiskModes = modes.Select(m => m.Clone()).ToList();
                     if (!ConfigService.Save(_config, out string modeSaveError)) return modeSaveError;
                     Log(Locale.T("mode.msg.saved"));
                     return null;
-                }))
-            {
-                if (settingsForm.ShowDialog() != DialogResult.OK) return;
-            }
+                });
 
+            EmbedPage(body, form);
+
+            // 本页顶部条：左标题 + 右「校验 L2」（最后加 ⇒ 先占顶部；body 是 Fill，占剩下的空间）
+            Panel header = new() { Dock = DockStyle.Top, Height = 40 };
+            header.Controls.Add(new Label
+            {
+                Text = Locale.T("nav.settings"),
+                AutoSize = true,
+                Location = new Point(2, 10),
+                Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold, GraphicsUnit.Point, 134),
+            });
+            var verify = new Button
+            {
+                Text = Locale.T("menu.verifyL2"),
+                Dock = DockStyle.Right,
+                Width = 110,
+                Height = 30,
+                TabStop = false,
+            };
+            verify.Click += 校验L2ToolStripMenuItem_Click;
+
+            // 页内空间比独立对话框矮，底部「确定并保存」可能落在滚动区外 ⇒ 顶部再给一个保存入口
+            var save = new Button
+            {
+                Text = Locale.T("settings.save"),
+                Dock = DockStyle.Right,
+                Width = 110,
+                Height = 30,
+                TabStop = false,
+            };
+            save.Click += (s, e) => form.ApplyAndClose();
+            _settingsSave = save;
+
+            header.Controls.Add(verify);
+            header.Controls.Add(save);
+            host.Controls.Add(body);
+            host.Controls.Add(header);
+            _settingsVerifyL2 = verify;
+
+            pageHost.Controls.Add(host);
+            ThemeManager.Apply(this);
+
+            form.FormClosed += (s, e) =>
+            {
+                if (_switchingPage) return;   // 切页时的释放：不要反过来再切一次
+                if (form.DialogResult == DialogResult.OK) CommitSettings(working);
+                ShowPage(MainPage.Home);
+            };
+        }
+
+        /// <summary>
+        /// 页面里的设置项（如重联页的「停止后自动联机」开关）改了以后**静默**落盘：
+        /// 不弹窗、不打断操作；写失败只落日志（用户可在设置页看到红字）。
+        /// </summary>
+        private void SaveConfigQuiet()
+        {
+            if (ConfigService.Save(_config, out string error))
+            {
+                Log(Locale.T("main.log.configSaved", ServiceConstants.ConfigFilePath));
+            }
+            else
+            {
+                Log(Locale.T("main.log.configSaveFailed", error));
+            }
+        }
+
+        /// <summary>设置页「保存」后的落盘（与原设置对话框的收尾逻辑一致）</summary>
+        private void CommitSettings(DiskConfig working)
+        {
             _config = working;
 
             // 配置写入 %ProgramData%\FlyDisk\config.json；写失败必须如实报错——
@@ -329,67 +590,417 @@ namespace FlyDisk
                 Dialogs.Fail(this, Locale.T("dialog.fail.configSave"),
                     Locale.T("main.msg.configSaveFailed", error, ServiceConstants.ConfigFilePath));
             }
+
+            // 设置页里可能改了「显示机械硬盘小知识」，保存后立即生效（需求 5）
+            ApplyTriviaState();
+            RefreshStatus();
         }
 
+        // ===== 模式选择页 =====
+
         /// <summary>
-        /// 「模式管理」：在副本上编辑每盘模式，确定后写回全局配置并落盘。
+        /// 「模式选择」页：把模式管理窗体嵌进内容区（P4 会改成三档模式页）。
         /// 运行中禁用（本轮口径：模式改动下次启动生效）。
         /// </summary>
-        private void 模式管理ToolStripMenuItem_Click(object? sender, EventArgs e)
+        private void OpenModePage()
         {
-            if (IsAnyTargetRunning || HasTargetWork)
-            {
-                Dialogs.Notice(this, Locale.T("dialog.notice.accelerating"), Locale.T("mode.msg.stopFirst"));
-                return;
-            }
+            if (IsAnyTargetRunning || HasTargetWork) return;
 
             DiskConfig working = _config.Clone();
             working.DiskModes = _config.DiskModes.Select(m => m.Clone()).ToList();
 
-            if (!ModeManage.Run(this, working)) return;
+            Panel host = CreatePageShell();
+            host.AutoScroll = true;
+            var form = new ModeManageForm(working);
+            EmbedPage(host, form);
+            pageHost.Controls.Add(host);
+            ThemeManager.Apply(this);
 
-            _config.DiskModes = working.DiskModes.Select(m => m.Clone()).ToList();
-            if (ConfigService.Save(_config, out string error))
+            form.FormClosed += (s, e) =>
             {
-                Log(Locale.T("mode.msg.saved"));
-                RefreshStatus();
-            }
-            else
-            {
-                Log(Locale.T("main.log.configSaveFailed", error));
-                Dialogs.Fail(this, Locale.T("dialog.fail.configSave"),
-                    Locale.T("main.msg.configSaveFailed", error, ServiceConstants.ConfigFilePath));
-            }
+                if (_switchingPage) return;
+                if (form.DialogResult == DialogResult.OK)
+                {
+                    _config.DiskModes = form.Result.Select(m => m.Clone()).ToList();
+                    if (ConfigService.Save(_config, out string error))
+                    {
+                        Log(Locale.T("mode.msg.saved"));
+                        RefreshStatus();
+                    }
+                    else
+                    {
+                        Log(Locale.T("main.log.configSaveFailed", error));
+                        Dialogs.Fail(this, Locale.T("dialog.fail.configSave"),
+                            Locale.T("main.msg.configSaveFailed", error, ServiceConstants.ConfigFilePath));
+                    }
+                }
+                ShowPage(MainPage.Home);
+            };
         }
 
+        // ===== 重联硬盘页 =====
+
         /// <summary>
-        /// 「L2 管理」一级入口：直接打开与设置里相同的窗口；确定后立即落盘。
-        /// 运行中禁用（L2 配置改动下次启动生效，运行中改容器/卷没有意义）。
+        /// 「重联硬盘」页：P1 先把原「重新联机源盘」动作用页面形式接进来；
+        /// 多选联机 / 全部联机 / 「停止加速后自动联机」开关在第 3 批（需求 2）补齐。
         /// </summary>
-        private void L2管理ToolStripMenuItem_Click(object? sender, EventArgs e)
+        private void BuildReonlinePage()
         {
-            if (IsAnyTargetRunning || HasTargetWork)
+            // 多选联机 / 全部联机 / 「停止加速后自动联机」开关都在页面里（见 ReonlinePage）
+            var page = new ReonlinePage(
+                _config,
+                () => PrimarySession?.Engine,   // 有会话就借它的引擎；没有就用页面内部的临时实例
+                SaveConfigQuiet,
+                Log);
+            pageHost.Controls.Add(page);
+            ThemeManager.Apply(this);
+        }
+
+        // ===== 快捷工具页 =====
+
+        /// <summary>
+        /// 「快捷工具」页（需求 1）：检查器 / 占用查询搬进这里；
+        /// 快速测速、详细报告、SMART 三项在第 3 批接入（现在置灰占位）。
+        /// </summary>
+        private void BuildToolsPage()
+        {
+            FlowLayoutPanel flow = CreateFlowPage();
+            flow.Controls.Add(CreatePageTitle(Locale.T("nav.tools")));
+
+            var inspector = CreateToolButton(Locale.T("menu.inspector"), enabled: true);
+            inspector.Click += 检查器ToolStripMenuItem_Click;
+            flow.Controls.Add(inspector);
+
+            var occupancy = CreateToolButton(Locale.T("menu.occupy"), enabled: true);
+            occupancy.Click += 占用查询ToolStripMenuItem_Click;
+            flow.Controls.Add(occupancy);
+
+            var bench = CreateToolButton(Locale.T("page.tools.bench"), enabled: true);
+            bench.Click += (s, e) => OpenBench();
+            flow.Controls.Add(bench);
+
+            var report = CreateToolButton(Locale.T("page.tools.report"), enabled: true);
+            report.Click += (s, e) => OpenReport();
+            flow.Controls.Add(report);
+
+            var smart = CreateToolButton(Locale.T("page.tools.smart"), enabled: true);
+            smart.Click += (s, e) => OpenSmartInfo();
+            flow.Controls.Add(smart);
+
+            ThemeManager.Apply(this);
+        }
+
+        /// <summary>「读取 SMART 信息」：加速中的盘用会话句柄，其余临时探测（见 SmartInfoForm）</summary>
+        private void OpenSmartInfo()
+        {
+            var form = new SmartInfoForm(diskNumber =>
+                _sessions.Find(session => session.Disk.DiskNumber == diskNumber)?.Engine);
+            form.Show(this);
+            form.BringToFront();
+        }
+
+        /// <summary>「生成详细报告」：把当前配置 + 会话快照交给报告窗（脱敏在报告窗里做）</summary>
+        private void OpenReport()
+        {
+            var form = new ReportForm(_config, GetSnapshotList);
+            form.Show(this);
+            form.BringToFront();
+        }
+
+        /// <summary>「快速测速」：独立的进程内测速窗（绕系统缓存），用于加速前后对比</summary>
+        private void OpenBench()
+        {
+            var form = new BenchForm();
+            form.Show(this);
+            form.BringToFront();
+        }
+
+        /// <summary>当前所有会话的快照（报告窗用；取不到的会话跳过）</summary>
+        private IReadOnlyList<CacheStats> GetSnapshotList()
+        {
+            var list = new List<CacheStats>(_sessions.Count);
+            foreach (Session session in _sessions)
             {
-                Dialogs.Notice(this, Locale.T("dialog.notice.accelerating"),
-                    Locale.T("l2m.msg.stopFirst"));
+                CacheStats? snapshot = TrySnapshot(session.Engine);
+                if (snapshot != null) list.Add(snapshot);
+            }
+            return list;
+        }
+
+        /// <summary>快捷工具页的一行入口</summary>
+        private Button CreateToolButton(string text, bool enabled)
+        {
+            return new Button
+            {
+                Text = text,
+                Enabled = enabled,
+                AutoSize = false,
+                Size = new Size(380, 36),
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(10, 0, 0, 0),
+                Margin = new Padding(0, 4, 0, 4),
+            };
+        }
+
+        #region 主页：硬盘状态卡片（需求 4）
+
+        /// <summary>
+        /// 主页右列：按当前会话重建 / 刷新硬盘状态卡片。
+        /// 没有会话时整列隐藏（日志区变宽），有会话时每盘一张卡片。
+        /// </summary>
+        private void UpdateSessionCards(CacheStats? stats)
+        {
+            panelCards.Visible = _sessions.Count > 0;
+            if (_sessions.Count == 0)
+            {
+                ClearHomeCards();
                 return;
             }
 
-            if (!L2Manage.Run(this, _config)) return;
-
-            StateService.CaptureSnapshots(_config, _state);
-            if (ConfigService.Save(_config, out string error))
+            // 会话集合变化 ⇒ 重建卡片
+            bool stale = _homeCards.Count != _sessions.Count
+                      || _sessions.Exists(session => !_homeCards.ContainsKey(session.Engine));
+            if (stale)
             {
-                StateService.Save(_state, out _);
-                Log(Locale.T("main.log.configSaved", ServiceConstants.ConfigFilePath));
+                ClearHomeCards();
+                foreach (Session session in _sessions)
+                {
+                    _homeCards[session.Engine] = CreateHomeCard();
+                    cardsFlow.Controls.Add(_homeCards[session.Engine].Root);
+                }
             }
-            else
+
+            foreach (Session session in _sessions)
             {
-                Log(Locale.T("main.log.configSaveFailed", error));
-                Dialogs.Fail(this, Locale.T("dialog.fail.configSave"),
-                    Locale.T("main.msg.configSaveFailed", error, ServiceConstants.ConfigFilePath));
+                if (!_homeCards.TryGetValue(session.Engine, out HomeCard? card)) continue;
+
+                // 主会话用本轮已经取到的快照；其余会话现取一次（会话数很少，开销可忽略）
+                CacheStats? snapshot = ReferenceEquals(session, PrimarySession) ? stats : TrySnapshot(session.Engine);
+                UpdateHomeCard(card, session, snapshot);
             }
         }
+
+        /// <summary>某会话的引擎快照；取不到返回 null（调用方按"不知道"渲染）</summary>
+        private static CacheStats? TrySnapshot(TargetService engine)
+        {
+            try { return engine.CreateSnapshot(); }
+            catch { return null; }
+        }
+
+        /// <summary>建一张空卡片（文本随后由 <see cref="UpdateHomeCard"/> 填）</summary>
+        private HomeCard CreateHomeCard()
+        {
+            var root = new Panel
+            {
+                Width = 292,
+                Height = 128,
+                Margin = new Padding(0, 0, 0, 8),
+                Padding = new Padding(8, 6, 8, 6),
+                BorderStyle = BorderStyle.FixedSingle,
+                BackColor = ThemeManager.Palette.CanvasBg,
+            };
+
+            Label MakeLabel(int height, bool bold, bool secondary = false)
+            {
+                return new Label
+                {
+                    Dock = DockStyle.Top,
+                    AutoSize = false,
+                    Height = height,
+                    AutoEllipsis = true,
+                    TextAlign = ContentAlignment.MiddleLeft,
+                    Font = new Font("Microsoft YaHei UI", bold ? 9.5F : 9F,
+                        bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Point, 134),
+                    ForeColor = secondary ? ThemeManager.Palette.TextSecondary : ThemeManager.Palette.TextPrimary,
+                };
+            }
+
+            // Dock=Top 的顺序是"后加的先占顶部"：按显示顺序倒着加
+            Label metrics = MakeLabel(20, bold: false, secondary: true);
+            Label status = MakeLabel(22, bold: false);
+            Label mode = MakeLabel(22, bold: false);
+            Label temperature = MakeLabel(24, bold: true);
+            Label title = MakeLabel(24, bold: true);
+
+            root.Controls.Add(metrics);
+            root.Controls.Add(status);
+            root.Controls.Add(mode);
+            root.Controls.Add(temperature);
+            root.Controls.Add(title);
+
+            return new HomeCard
+            {
+                Root = root,
+                Title = title,
+                Temperature = temperature,
+                Mode = mode,
+                Status = status,
+                Metrics = metrics,
+            };
+        }
+
+        /// <summary>刷新一张卡片：盘 / 温度 / 模式 / 状态 / 命中与读速</summary>
+        private void UpdateHomeCard(HomeCard card, Session session, CacheStats? stats)
+        {
+            card.Root.SuspendLayout();
+            try
+            {
+                card.Title.Text = "#" + session.Disk.DiskNumber + "  " +
+                    (string.IsNullOrWhiteSpace(stats?.DeviceModel) ? session.Disk.Model : stats!.DeviceModel);
+
+                // 温度：SMART 每 10 秒采样一次；读不到就明说"不可读"，不要瞎猜
+                SmartInfo smart = _smartInfo.TryGetValue(session.Engine, out SmartInfo? info) ? info : SmartInfo.Empty;
+                if (smart.Valid && smart.TemperatureCelsius is int celsius)
+                {
+                    card.Temperature.Text = Locale.T("home.card.temp", celsius);
+                    card.Temperature.ForeColor = celsius >= 55 ? ThemeManager.Palette.DangerText
+                        : celsius >= 50 ? ThemeManager.Palette.WarningText
+                        : ThemeManager.Palette.TextPrimary;
+                }
+                else
+                {
+                    card.Temperature.Text = Locale.T("home.card.tempUnknown");
+                    card.Temperature.ForeColor = ThemeManager.Palette.TextSecondary;
+                }
+
+                card.Mode.Text = Locale.T("home.card.mode") + " " + BuildModeText(stats);
+
+                bool guard = stats?.SourceGuardFaulted == true;
+                string statusText = guard
+                    ? stats!.SourceGuardMessage
+                    : stats?.IsRunning == true
+                        ? Locale.T("home.card.status.running")
+                        : Locale.T("home.card.status.stopped");
+                if (smart.HasBadSectors) statusText += "  " + Locale.T("home.card.badSectors");
+                card.Status.Text = Locale.T("home.card.status") + " " + statusText;
+                card.Status.ForeColor = guard || smart.HasBadSectors
+                    ? ThemeManager.Palette.DangerText
+                    : ThemeManager.Palette.TextPrimary;
+
+                // 读速：按累计读扇区数差分（与检查器同一口径：窗口 ≈1 秒）
+                long sectors = stats?.ReadSectorsTotal ?? 0;
+                int bytesPerSector = stats?.BytesPerSector ?? 512;
+                DateTime now = DateTime.UtcNow;
+                double seconds = Math.Max(0.2, (now - card.PrevSampleAt).TotalSeconds);
+                long delta = Math.Max(0, sectors - card.PrevReadSectors);
+                card.PrevReadSectors = sectors;
+                card.PrevSampleAt = now;
+
+                double mbPerSecond = delta * (double)bytesPerSector / seconds / (1024.0 * 1024.0);
+                string speed = mbPerSecond >= 100 ? mbPerSecond.ToString("0") : mbPerSecond.ToString("0.0");
+                string hit = "—";
+                if (stats != null && stats.ReadCommandsTotal > 0)
+                {
+                    hit = (stats.ReadFullHitCommandsTotal * 100.0 / stats.ReadCommandsTotal).ToString("0.0");
+                }
+                card.Metrics.Text = Locale.T("home.card.metrics", hit, speed);
+            }
+            finally
+            {
+                card.Root.ResumeLayout();
+            }
+        }
+
+        /// <summary>清空卡片（会话停止 / 重建前）</summary>
+        private void ClearHomeCards()
+        {
+            foreach (HomeCard card in _homeCards.Values)
+            {
+                cardsFlow.Controls.Remove(card.Root);
+                card.Root.Dispose();
+            }
+            _homeCards.Clear();
+
+            // SMART 缓存里已经不存在的引擎也一并丢掉，避免会话反复启停后无限增长
+            if (_smartInfo.Count > 0)
+            {
+                var alive = new HashSet<TargetService>(_sessions.ConvertAll(s => s.Engine));
+                foreach (TargetService engine in _smartInfo.Keys.ToList())
+                {
+                    if (!alive.Contains(engine)) _smartInfo.Remove(engine);
+                }
+            }
+        }
+
+        /// <summary>模式的一句话说法（安全 / 极速 / 极速·断电保护）</summary>
+        private static string BuildModeText(CacheStats? stats)
+        {
+            if (stats == null) return Locale.T("home.card.mode.unknown");
+            if (stats.Mode != CacheMode.Speed) return Locale.T("mode.tier.safe");
+            return stats.JournalEnabled ? Locale.T("mode.tier.speedProtected") : Locale.T("mode.tier.speed");
+        }
+
+        /// <summary>
+        /// 读一次各会话源盘的 SMART（后台线程），把温度等画到主页卡片上。
+        /// 读不到不是错误：USB 桥/部分盘不转发 SMART，卡片显示"不可读"。
+        /// </summary>
+        private async void RefreshSmartInfo()
+        {
+            if (_sessions.Count == 0) return;
+
+            foreach (Session session in _sessions.ToArray())
+            {
+                TargetService engine = session.Engine;
+                try
+                {
+                    byte[] page = await Task.Run(() =>
+                    {
+                        engine.TryReadSmartPage(out byte[] data);
+                        return data;
+                    });
+
+                    _smartInfo[engine] = page.Length > 0 ? SmartInfoReader.Parse(page) : SmartInfo.Empty;
+                }
+                catch (Exception ex)
+                {
+                    _smartInfo[engine] = SmartInfo.Empty;
+                    LogService.DebugFile($"读 SMART 失败（已忽略，卡片显示不可读）：{ex.Message}");
+                }
+            }
+
+            RefreshStatus();   // 采样完立即重画，不必等下一个 1 秒节拍
+        }
+
+        #endregion
+
+        #region 主页：机械硬盘小知识（需求 5）
+
+        /// <summary>
+        /// 应用小知识状态：配置关掉或素材为空 ⇒ 整块隐藏；否则按当前语言重建轮换器（随机起点）。
+        /// </summary>
+        private void ApplyTriviaState()
+        {
+            string[] items = _config.ShowTrivia ? TriviaRotation.LoadFromLocale() : Array.Empty<string>();
+            bool show = items.Length > 0;
+            panelTrivia.Visible = show;
+
+            if (!show)
+            {
+                _trivia = null;
+                return;
+            }
+
+            _trivia = new TriviaRotation(items);
+            lblTriviaCaption.Text = Locale.T("trivia.caption");
+            lblTriviaBody.Text = _trivia.Current;
+        }
+
+        /// <summary>每秒节拍：只有本软件在前台时才计时（需求 5）；60 秒到点才换下一条</summary>
+        private void TickTrivia()
+        {
+            if (_trivia == null) return;
+
+            // 本软件是否有窗口在前台：Form.ActiveForm 为 null ⇒ 前台是别的程序
+            bool foreground = Form.ActiveForm != null && WindowState != FormWindowState.Minimized;
+            string text = _trivia.Tick(foreground);
+            if (!string.Equals(text, lblTriviaBody.Text, StringComparison.Ordinal))
+            {
+                lblTriviaBody.Text = text;
+            }
+        }
+
+        #endregion
+
 
         private void 检查器ToolStripMenuItem_Click(object? sender, EventArgs e)
         {
@@ -477,67 +1088,6 @@ namespace FlyDisk
             {
                 dialog.ShowDialog(this);
             }
-            RefreshStatus();
-        }
-
-        /// <summary>
-        /// 「重新联机源盘」：把本程序脱机的那块盘交回系统（等价于「磁盘管理 → 联机」）。
-        ///
-        /// 为什么要有它：停止加速后盘**刻意保持脱机**（盘归本程序管 ⇒ 跨重启的 L2 账本才敢直接采信），
-        /// 以前只能让用户自己去磁盘管理点。这里复用启动时的选盘对话框，**只列脱机盘**。
-        ///
-        /// 代价已当面说清（对话框的提示语就写着）：联机后该盘**脱离本程序控制**，
-        /// 下次加速时 L2 缓存会被判为过期而要求校验——因为它可能已被别的程序写过。
-        /// </summary>
-        private void 重新联机源盘ToolStripMenuItem_Click(object? sender, EventArgs e)
-        {
-            if (IsAnyTargetRunning || HasTargetWork)
-            {
-                Dialogs.Notice(this, Locale.T("dialog.notice.accelerating"), Locale.T("main.msg.reonlineRunningCannot"));
-                return;
-            }
-
-            // 联机哪一块由用户定（与启动/校验共用同一个选盘对话框与同一份清单）
-            PhysicalDiskInfo? picked;
-            try
-            {
-                List<PhysicalDiskInfo> disks = PhysicalDiskHandle.Enumerate();
-                if (disks.Count == 0)
-                {
-                    Dialogs.Notice(this, Locale.T("dialog.notice.noDisks"), Locale.T("main.msg.noDisks"));
-                    return;
-                }
-                using var pick = new PickerForm(disks, _state.PhysicalDiskIdentity, offlineOnly: true,
-                    okTextKey: "selectDisk.ok.reonline");
-                if (pick.ShowDialog(this) != DialogResult.OK || pick.SelectedDisk == null) return;
-                picked = pick.SelectedDisk;
-            }
-            catch (Exception ex)
-            {
-                Dialogs.Fail(this, Locale.T("dialog.fail.enumerateDisk"), Locale.T("main.msg.enumerateFailed", ex.Message));
-                return;
-            }
-
-            // 会话可以没有（未启动）：此时随便用一个临时引擎做只读状态判断即可，
-            // 真正的"能不能联机"判据在 TargetService 内部（未运行 + 没连接才允许）。
-            TargetService reonlineEngine = PrimarySession?.Engine ?? new TargetService(_config);
-            if (reonlineEngine.TryReonlineDisk(picked.DiskNumber, out string error))
-            {
-                // 联机成功后重新枚举一次：选盘时那块盘是脱机的（没有盘符），旧快照会把盘符槽写成「脱机」
-                PhysicalDiskInfo? refreshed = null;
-                try { refreshed = PhysicalDiskHandle.Enumerate().Find(d => d.DiskNumber == picked.DiskNumber); }
-                catch { /* 取不到就退回简称 */ }
-                Log(Locale.T("main.log.reonlineDone", refreshed != null
-                    ? DiskText.Full(refreshed)
-                    : DiskText.Short(picked.DiskNumber)));
-                Log(Locale.T("main.log.reonlineCacheWarn"));
-            }
-            else
-            {
-                Log(Locale.T("main.log.reonlineFailed", error));
-                Dialogs.Fail(this, Locale.T("dialog.fail.reonline"), error);
-            }
-
             RefreshStatus();
         }
 
@@ -665,7 +1215,7 @@ namespace FlyDisk
         /// **URL 末尾必须带 `.png`**：shields.io 默认回的是 SVG，WinForms 的 <see cref="PictureBox"/> 显示不了。
         /// </summary>
         private const string GitHubBadgeUrl =
-            "https://img.shields.io/github/stars/youke1686/FlyDisk.png?style=flat-square&logo=github&logoColor=white&color=blue";
+            "https://img.shields.io/github/stars/XuanJade/HDD-Supercharger.png?style=flat-square&logo=github&logoColor=white&color=blue";
 
         /// <summary>徽标下载用的客户端（与 <see cref="UpdateService"/> 那只分开：用途不同、互不影响）</summary>
         private static readonly HttpClient BadgeHttp = new() { Timeout = TimeSpan.FromSeconds(8) };
@@ -714,9 +1264,8 @@ namespace FlyDisk
         private void ShowBadgePlaceholder()
         {
             picGitHub.Visible = false;
-            lblBadgePlaceholder.Visible = true;
             lblStarHint.Visible = true;
-            PlaceBadgeRow();
+            CenterStarPanel();
         }
 
         /// <summary>把缓存里的徽标显示出来；缓存不存在或读坏了就返回 false（只落诊断日志）。</summary>
@@ -770,10 +1319,9 @@ namespace FlyDisk
             previous?.Dispose();
 
             // 卡片就位：把"（点击前往）"默认文字换掉（两者占同一个位置）
-            lblBadgePlaceholder.Visible = false;
             picGitHub.Visible = true;
             lblStarHint.Visible = true;
-            PlaceBadgeRow();
+            CenterStarPanel();
         }
 
         /// <summary>
@@ -782,22 +1330,17 @@ namespace FlyDisk
         ///
         /// 尺寸要等图片下完 / 文字量好才知道，故位置不在 Designer 里定，而在这一行显示之后在这里算。
         /// </summary>
-        private void PlaceBadgeRow()
+        private void CenterStarPanel()
         {
-            const int margin = 10;
-            const int gap = 6;
+            const int margin = 4;
 
-            // 行尾：有卡片图就用它，否则是"（点击前往）"默认文字
-            Control tail = picGitHub.Visible ? picGitHub : lblBadgePlaceholder;
+            // 提示语铺满侧栏底部这一行；徽标（下到了才有）挂在它下面居中
+            lblStarHint.Bounds = new Rectangle(0, 0, starPanel.ClientSize.Width, lblStarHint.Height);
 
-            tail.Location = new Point(
-                ClientSize.Width - tail.Width - margin,
-                statusStrip1.Top - tail.Height - margin);
+            if (!picGitHub.Visible) return;
 
-            // 提示贴在行尾左侧、与行尾垂直居中
-            lblStarHint.Location = new Point(
-                tail.Left - lblStarHint.Width - gap,
-                tail.Top + (tail.Height - lblStarHint.Height) / 2);
+            picGitHub.Left = Math.Max(0, (starPanel.ClientSize.Width - picGitHub.Width) / 2);
+            picGitHub.Top = lblStarHint.Bottom + margin;
         }
 
         /// <summary>
@@ -807,7 +1350,7 @@ namespace FlyDisk
         {
             try
             {
-                Process.Start(new ProcessStartInfo(UpdateService.RepoUrl) { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(StarUrl) { UseShellExecute = true });
             }
             catch (Exception ex)
             {
@@ -1998,15 +2541,19 @@ namespace FlyDisk
                     Log(Locale.T("main.log.stopLedger", DiskText.Full(session.Disk, forceOffline: true),
                         LedgerText(session.Engine.LastLedgerCommit)));
                     _sessions.Remove(session);
-                    if (session.Config.EnableSsdCache)
+
+                    // 停止后是否保持脱机：用了 L2 的盘默认**必须**保持（跨重启的账本才敢采信）；
+                    // 用户打开「停止加速后自动联机」（需求 2）后，连 L2 盘也交回系统，
+                    // 代价是下次加速要先校验这份缓存（重联页有红字警告）。
+                    bool usesL2 = session.Config.EnableSsdCache;
+                    bool keepOffline = usesL2 && !_config.AutoReonlineAfterStop;
+                    if (keepOffline)
                     {
-                        // 用了 L2：盘必须保持脱机，跨重启的账本才敢采信
                         anyLeftOffline = true;
                         Log(Locale.T("main.log.stoppedDiskOffline", DiskText.Short(session.Disk.DiskNumber)));
                     }
                     else
                     {
-                        // 没用 L2：没有"保持脱机"的必要，停止成功就还给系统。
                         // 只试一次（停止路径的重试只留给 iSCSI 登出）；失败只落主界面日志。
                         int diskNumber = session.Disk.DiskNumber;
                         string onlineError = string.Empty;
@@ -2014,7 +2561,9 @@ namespace FlyDisk
                             session.Engine.TryReonlineDisk(diskNumber, out onlineError));
                         if (online)
                         {
-                            Log(Locale.T("main.log.stoppedDiskAutoOnline", DiskText.Short(diskNumber)));
+                            Log(Locale.T(usesL2
+                                ? "main.log.stoppedDiskAutoOnlineL2"
+                                : "main.log.stoppedDiskAutoOnline", DiskText.Short(diskNumber)));
                         }
                         else
                         {
@@ -2200,26 +2749,6 @@ namespace FlyDisk
             : Locale.T("stop.ledger.clean");
 
         /// <summary>
-        /// 副标题：本地加速形态下的当前说法（见 后续待办.md 第一节的主界面表）。
-        ///
-        /// 主标题已移除，副标题直接占满窗体宽度并居中；位置只在真的变化时才写。
-        /// </summary>
-        private void SetSubtitle(string text)
-        {
-            PlaceSubtitle();
-
-            if (labelSubtitle.Text == text) return;
-            labelSubtitle.Text = text;
-        }
-
-        /// <summary>把副标题横向铺满并居中；只在真的变化时才碰控件，避免最小化恢复时跳动。</summary>
-        private void PlaceSubtitle()
-        {
-            if (labelSubtitle.Left != 0) labelSubtitle.Left = 0;
-            if (labelSubtitle.Width != ClientSize.Width) labelSubtitle.Width = ClientSize.Width;
-        }
-
-        /// <summary>
         /// 状态栏：每秒读一次引擎快照（单进程直连，不再有 IPC 连接状态可显示）。
         /// 多盘同时加速时：快照取**列表第一项**（UI 默认显示的那块盘），
         /// 但"在不在跑""能不能点某个菜单"一律用**聚合**判据（任一会话在跑就算在跑）。
@@ -2239,6 +2768,9 @@ namespace FlyDisk
                 stats = _lastStats;
             }
 
+            // 主页右列：硬盘状态卡片（需求 4：温度 / 状态 / 模式 / 命中 / 读速）
+            UpdateSessionCards(stats);
+
             bool anyRunning = IsAnyTargetRunning;
             bool multiSession = _sessions.Count > 1;
             bool sourceGuardFault = stats?.SourceGuardFaulted == true;
@@ -2247,15 +2779,12 @@ namespace FlyDisk
                 : ThemeManager.Palette.TextPrimary;
 
             // 校验要独占 L2 容器与源盘 ⇒ 目标运行中把入口置灰（弹出对话框前还会再兜一次）
-            设置ToolStripMenuItem.Enabled = !anyRunning && !HasTargetWork;
-            _verifyL2MenuItem.Enabled = !anyRunning && !HasTargetWork;
-
-            // 「重新联机源盘」同样只在非运行时可点：运行中那块盘是本程序的块源，联机 = 同签名双盘 + 双写
-            _reonlineMenuItem.Enabled = !anyRunning && !HasTargetWork;
-
-            // 「模式」：运行中 / 启停中都不可改（本轮口径：下次启动生效）
-            _modeMenuItem.Enabled = !anyRunning && !HasTargetWork;
-            _l2ManageMenuItem.Enabled = !anyRunning && !HasTargetWork;
+            // 运行中 / 启停中禁掉"改配置"的页（与原菜单口径一致）：配置在启动那一刻被读取，
+            // 模式与重联都要求盘此刻不归本程序管。
+            bool canEditConfig = !anyRunning && !HasTargetWork;
+            btnNavSettings.Enabled = canEditConfig;
+            btnNavMode.Enabled = canEditConfig;
+            btnNavReonline.Enabled = canEditConfig;
             lblModeStatus.Text = BuildModeStatusText();
 
             if (HasTargetWork)
@@ -2268,7 +2797,6 @@ namespace FlyDisk
             }
 
             // 本地加速（唯一形态）
-            SetSubtitle(Locale.T("main.subtitle.local"));
             btnStartStop.Enabled = true;
 
             if (multiSession)
@@ -2312,21 +2840,23 @@ namespace FlyDisk
 
         #endregion
 
-        /// <summary>状态栏右侧：运行中按会话策略汇总“安全 N · 极速 M”；无会话 = 未加速。</summary>
+        /// <summary>状态栏右侧：运行中按会话策略汇总三档；无会话 = 未加速。</summary>
         private string BuildModeStatusText()
         {
             int safe = 0;
             int speed = 0;
+            int speedProtected = 0;
             foreach (Session session in _sessions)
             {
-                CacheMode mode = session.Config.RuntimePolicy?.Mode ?? CacheMode.Safe;
-                if (mode == CacheMode.Speed) speed++;
-                else safe++;
+                CachePolicy? policy = session.Config.RuntimePolicy;
+                if (policy == null || policy.Mode != CacheMode.Speed) safe++;
+                else if (policy.JournalEnabled) speedProtected++;
+                else speed++;
             }
 
-            string text = safe + speed == 0
+            string text = safe + speed + speedProtected == 0
                 ? Locale.T("mode.status.none")
-                : Locale.T("mode.status.running", safe, speed);
+                : Locale.T("mode.status.running3", safe, speed, speedProtected);
 
             CacheStats? stats = _lastStats;
             if (stats?.PreheatActive == true && stats.PreheatTotalBlocks > 0)
@@ -2392,6 +2922,8 @@ namespace FlyDisk
             }
 
             _statusTimer.Stop();   // 先停状态节拍，避免收尾途中排队的刷新读到已释放的引擎对象
+            _smartTimer.Stop();    // SMART 采样也要停：它读的是即将释放的引擎句柄
+            _triviaTimer.Stop();
 
             // 关机 / 重启 / 注销：用户走不到"先点停止加速、再关窗口"那条路（Windows 直接关窗口），
             // 这里补一次收尾。发起程序登不出去时仍中止服务；只有在途 IO 已结束且 L2 无故障才提交账本，

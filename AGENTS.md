@@ -15,10 +15,14 @@
 **当前状态（2026-12-09）**
 
 - 分支 `feature/dual-mode` = `2451ca1`（仅文档提交）；`main` 已合并同一分支（`0590664`）；发布 tag `v0.2.0-beta` = `0247aab`。
-- 静态测试 **225/225**（以 `_build\UITests` 最新 RESULT 为准；对外报的数字必须实跑）。
+- 静态测试 **272/273 通过**（1 项失败是既有环境用例「缓冲排空后快路恢复」，系统内存越过 95% 水位时必现；以最新 RESULT 为准）。
 - 已完成：W2–W7、W8.0（真机 6 条用例 2026-12-09 全过）、W8.1 的 P0/P1a/P1b-1/无锁队列/发送攒批；远程功能已下线。
+- **界面重构（2026-12-09，7 项需求）已落地**：左导航 + 右内容区、主页双信息区 + 硬盘温度/状态卡片、机械硬盘小知识、
+  快捷工具（快速测速 / 详细报告 / SMART）、重联硬盘页（多选 / 全部 / 停止后自动联机）、三档模式、任务计划开机自启。
+  施工计划与逐批记录见 `docs/UI导航重构与主页改版_施工计划_20261209.md`。
 - **下一步**：W8.1 收口 → 多会话 iSCSI POC（先做 POC-0 生死判定，不写产品代码，见 `docs/多会话iSCSI_POC_施工计划.md`）。
-- 已定但未落地：掉电保护收成"三选一档位"（路线文件 §4.5）；W8.0「写入中」判据改为先测速率再刷写（`TODO.md`）。
+- 已定未落地：W8.0「写入中」判据改为先测速率再刷写（`TODO.md`）。
+- 界面重构的**真机验收**未做（SMART 读数 / 测速对比 / 自启重启 / 三档启动）；本机沙箱无法枚举物理盘。
 - 工作区可能领先远端：先 `git log --oneline origin/feature/dual-mode..HEAD` 看未推送提交。
 
 **三条最容易忘记的约束**
@@ -29,7 +33,8 @@
 
 ---
 
-> 当前进度：W2–W7 已完成；**W8.0 停止安全门真机 6 条用例全部跑完**（安全属性全过，容器截断后校验不可用的缺陷已修）；W8.1 的 P0、P1a、P1b-1、接收/发送无锁化与 fork 攒批已落地，静态测试 **225/225**；远程功能已整体下线（§2.5）。P1b-2（源盘 OVERLAPPED）见 §2.8。
+> 当前进度：W2–W7 已完成；**W8.0 停止安全门真机 6 条用例全部跑完**（安全属性全过，容器截断后校验不可用的缺陷已修）；W8.1 的 P0、P1a、P1b-1、接收/发送无锁化与 fork 攒批已落地；远程功能已整体下线（§2.5）；
+> **2026-12-09 界面重构 7 项需求已落地**（左导航 / 主页双信息区 / 小知识 / 快捷工具 / 重联硬盘 / 三档模式 / 开机自启），静态测试 **272/273**；P1b-2（源盘 OVERLAPPED）见 §2.8。
 
 > **最高优先工作规则（先计划、后动手）**：任何修改都必须**先给出书面修改计划，等待用户明确确认后再动手**。
 > 不得边想边改，不得未经确认改动任何文件。计划至少写清：改哪些功能、每处怎么改、为什么、影响面/风险、需要用户敲定的细节。
@@ -47,14 +52,16 @@
 - **为什么不用 WinFsp**：阶段一文件系统形态会被游戏启动器判定“不是正常本地卷”。iSCSI 块设备对外是 `disk.sys` 枚举出的真实磁盘。
 - **读缓存 + 极速模式 RAM 写回（W6-2/W6-3）**：安全模式写透传；极速模式写先确认到 RAM（默认 2 秒窗口、脏上限 `min(1/8 物理内存, 2 GiB)`），后台按 LBA 合并落盘，FLUSH/FUA 同步落盘。可选的**掉电保护**（每盘 `wb.journal`）需该盘有 L2 卷。
 - **停止后保持脱机是设计**：使用 L2 的盘停止后保持脱机；未使用 L2 的盘在用户主动停止成功后由界面层**自动尝试联机一次**。启动失败清理/克隆盘重试/关机路径不自动联机。
+  2026-12-09 起另有配置项 `AutoReonlineAfterStop`（需求 2，默认关，「重联硬盘」页的开关）：打开后**连使用 L2 的盘**停止后也自动联机，
+  代价是下次加速时该盘 L2 账本会被判过期、要先校验（界面红字警告，日志 `main.log.stoppedDiskAutoOnlineL2`）。默认口径不变。
 - 项目 Beta，GPL-3.0-or-later。
 
 ### 单进程分层
 
 | 层 | 命名空间 | 主要内容 |
 |---|---|---|
-| 界面层 | `FlyDisk` | `Form1`（启停/状态栏/菜单/日志/L2 预检）、`Settings`、`Inspector`、`PickerForm`、`L2Manage`、`ModeManage`、`L2Verify` UI、`HelpDocument`、`UpdateService`、`Program` |
-| 引擎层 | `FlyDisk.Engine` | `TargetService`、`CachedPhysicalDisk`、`PhysicalDiskHandle`、`IBlockSource`、`CacheService`（L1）、`SsdCacheService`（L2）、`IscsiInitiator`、`LogService`、`SystemMemory`、`L2Verifier`、`CloneVolumeFlush`/`CloneVolumeStopGate`、`ScsiParallelTarget`（W8.1） |
+| 界面层 | `FlyDisk` | `Form1`（左导航 + 页面宿主 + 启停/状态栏/日志/小知识）、`Settings`、`Inspector`、`PickerForm`、`L2Manage`、`ModeManage`、`L2Verify` UI、`HelpDocument`、`UpdateService`、`Program`、`TriviaRotation`（小知识轮换）、`AutostartService`（任务计划自启）、`Pages/ReonlinePage`、`Tools/`（SMART / 详细报告 / 快速测速） |
+| 引擎层 | `FlyDisk.Engine` | `TargetService`、`CachedPhysicalDisk`、`PhysicalDiskHandle`、`IBlockSource`、`CacheService`（L1）、`SsdCacheService`（L2）、`IscsiInitiator`、`LogService`、`SystemMemory`、`L2Verifier`、`CloneVolumeFlush`/`CloneVolumeStopGate`、`ScsiParallelTarget`（W8.1）、`SmartCounterReader`/`SmartInfoReader`（SMART 展示，不参与账本判据） |
 | 模型层 | `FlyDisk.Models` | `DiskConfig`/`DiskModeConfig`/`CachePolicy`、`CacheStats`、`ConfigService`、`ServiceConstants` |
 | 主题层 | `FlyDisk.Theming` | `ThemeManager`/`ThemePalette`/`ThemedForm`/`ThemedTabControl`/`AppIcon`/`ShortcutIcon` |
 | 本地化 | `FlyDisk.Localization` | `Locale`/`LocalizationManager`（zh-CN/en-US） |
@@ -145,7 +152,10 @@
 - 每盘 `DiskModes`：`DiskIdentity + Mode(safe/speed) + JournalEnabled + DeferredWindowMs`；无条目=安全。
 - 解析：`Form1.BuildSessionConfig` 按身份生成 `RuntimePolicy`，`TargetService` 传给 Cache/L2/Disk；无 policy 回落安全。
 - 读侧已生效：L1 水位、L2 保守线/ghost、顺序流采样、极速 read-around（只填 L1）。
-- 模式 UI：菜单“模式”和“L2 管理”；只写极速条目，未接旧条目保留；运行中菜单置灰，下次启动生效。状态栏“安全 N · 极速 M”；检查器列模式/读写策略/日志。
+- **三档模式（2026-12-09，需求 7）**：界面上是**三选一**——安全 / 极速 / 极速·断电保护（`ModeTier`，见 `DiskModeConfig.ResolveTier/ApplyTier`）；
+  内部仍是「Mode + JournalEnabled」两个字段，旧配置自动映射（safe→安全，speed+journal→极速·保护，speed→极速）。
+  「极速·断电保护」要求该盘启用 L2（`DiskModeConfig.RequiresL2`），没有 L2 时下拉会退回「极速」并在状态列说明原因（不静默改值）。
+- 模式 UI：左导航「模式选择」页（内嵌模式管理窗体，860×580，三档下拉）；只写极速条目，未接旧条目保留；运行中置灰，下次启动生效。状态栏“安全 N · 极速 M · 保护 K”；检查器列模式/读写策略/日志。
 - **未做**：运行中切换立即重启会话；设置页 L1/L2 调参只读化（极速由 policy 覆盖）。阈值：安全取 config；极速固定；`DeferredWindowMs` 夹 [500,10000]；`JournalEnabled` 只在极速+本次 L2+勾选时有效。`SchemaVersion` 不升（加法字段）。
 - 设计见 `docs/双模式设计_安全与极速.md`。
 
@@ -214,6 +224,9 @@ D:\机械增压\FlyDisk\
 │   ├── FlyDisk.slnx / FlyDisk.csproj / app.manifest
 │   ├── Form1.cs / Settings.cs / Inspector.cs / PickerForm.cs / L2Manage.cs / ModeManage.cs
 │   ├── L2Verify.cs / HelpDocument.cs / 帮助文档.html / UpdateService.cs / Program.cs
+│   ├── TriviaRotation.cs / AutostartService.cs     # 小知识轮换 / 任务计划自启
+│   ├── Pages/     # 左导航里的页面（ReonlinePage）
+│   ├── Tools/     # 快捷工具窗口（SmartInfoForm / ReportForm / BenchForm）
 │   ├── Engine/ Models/ Theming/ Localization/ Licenses/ icons/
 │   └── bin/ obj/ .vs/      # 生成产物，禁止手改
 └── third_party/            # 上游参考/许可证，不参与编译
@@ -242,7 +255,9 @@ D:\机械增压\FlyDisk\
   `dotnet build "D:\机械增压\FlyDisk\FlyDisk\FlyDisk.csproj" -c Debug -o "D:\机械增压\_build\UI" --nologo`
 - 测试：
   `dotnet build "D:\机械增压\_测试\UI\UI.Tests.csproj" -c Debug -o "D:\机械增压\_build\UITests" --nologo`
-  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **225/225**（W8.0 +18、W8.1 P0 +13、P1a +30、P1b-1 +9、写代次环形表 +5），以最新 RESULT 为准。
+  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **272/273**（W8.0 +18、W8.1 P0 +13、P1a +30、P1b-1 +9、写代次环形表 +5、界面重构 +47），以最新 RESULT 为准；
+  唯一失败项「缓冲排空后快路恢复」在系统内存 > 95% 时必现（L1 被水位保护关闭），空闲时复跑即过。
+  界面截图：`FlyDisk.UI.Tests.exe --shots` 会把主窗口各页与三个工具窗截图写到 `_build\UITests\shots\`。
 - 基准：`w81_bench.ps1 -Drive <盘符> -SizeMB 64 -Tag hit-on`（diskspd QD 扫描，结果落 `docs/测试报告/W8.1`）。
 - **测量口径（2026-12-08 踩过坑）**：`-WarmSeconds` **绝不能设 0**。QD1 下 10 秒只读约 9 MB，16 MiB 工作集热不起来，测到的是冷读盘（4K 4.3 ms/次 ≈ 231 IOPS），曾被误判成"代码回归"并回退了一次改动。基线一律 `-WarmSeconds 3`（diskspd 64K 顺序 `-Sh`），同一文件 `-ReuseFile`，三遍取中位。
 - 改核心路径（L1/L2/写回/停止/克隆盘）必须补测试并跑全量；不要只跑单个场景。
@@ -273,6 +288,8 @@ D:\机械增压\FlyDisk\
   - 只有 origin 的 PR 合并后，才把 `main` 快进到同一提交，再同步 `hdd` 的 `main`；不要长期让两个 main 分叉。
 - **禁止**：`git push upstream`、对 `main` 强推、把未测试的 W8.1 hazard 改动直接合 main。
 - **当前状态**：`feature/dual-mode` 可能领先远端；新窗口先 `git log --oneline origin/feature/dual-mode..HEAD` 看未推送提交，再决定 push/PR。
+  - **2026-12-10 例外**：本次界面重构（7 项需求）按用户要求**只推 `hdd`（HDD-Supercharger），不推 `origin`**；
+    两个 remote 会暂时分叉，下次同步前先确认用户意图。
 
 ### 4.4 单位
 

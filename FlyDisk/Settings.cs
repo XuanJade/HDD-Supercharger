@@ -56,6 +56,12 @@ namespace FlyDisk
             _onL2Committed = onL2Committed;
             _onModesCommitted = onModesCommitted;
 
+            // 界面开关：主页「机械硬盘小知识」（需求 5）
+            chkShowTrivia.Checked = _config.ShowTrivia;
+
+            // 开机自启（需求 6）：状态在系统任务计划里，不在 config.json 里，所以现场查一次
+            chkAutoStart.Checked = AutostartService.IsEnabled();
+
             // 静态文本全部登记在这里（Designer 里的中文初值随后被覆盖）；动态文本走 ApplyDynamicText
             Bind("settings.basicHeader", lblBasicHeader);
             Bind("settings.advancedHeader", lblAdvancedHeader);
@@ -65,6 +71,9 @@ namespace FlyDisk
             Bind("settings.l1Max", lblL1Max);
             Bind("settings.l1NoCap", chkL1NoCap);
             Bind("settings.preheat", chkPreheat);
+            Bind("settings.groupUi", groupBoxUi);
+            Bind("settings.showTrivia", chkShowTrivia);
+            Bind("settings.autoStart", chkAutoStart);
             Bind("settings.save", btnSave);
             Bind("settings.docs", btnDocs);
             Bind("settings.groupDisk", groupBoxDisk);
@@ -126,6 +135,7 @@ namespace FlyDisk
             _tips.SetToolTip(numL1Max, Locale.T("settings.tip.l1Max"));
             _tips.SetToolTip(chkL1NoCap, Locale.T("settings.tip.l1Max"));
             _tips.SetToolTip(chkPreheat, Locale.T("settings.tip.preheat"));
+            _tips.SetToolTip(chkAutoStart, Locale.T("settings.tip.autoStart"));
             _tips.SetToolTip(label2, Locale.T("settings.tip.listenAddress"));
             _tips.SetToolTip(txtListenAddress, Locale.T("settings.tip.listenAddress"));
             _tips.SetToolTip(lblListenPort, Locale.T("settings.tip.listenPort"));
@@ -346,6 +356,12 @@ namespace FlyDisk
                 string.Format(Locale.T("settings.msg.docsOpenFailed"), HelpDocument.FilePath));
         }
 
+        /// <summary>
+        /// 供「快速设置」页宿主调用：等同于点本窗体的「确定并保存」。
+        /// 页内空间比独立对话框矮，底部按钮可能落在滚动区外，宿主在页面顶部另给一个保存入口。
+        /// </summary>
+        internal void ApplyAndClose() => btnSave_Click(this, EventArgs.Empty);
+
         private void btnSave_Click(object sender, EventArgs e)
         {
             _config.ListenAddress = string.IsNullOrWhiteSpace(txtListenAddress.Text)
@@ -356,6 +372,23 @@ namespace FlyDisk
 
             _config.EnableMemoryCache = chkEnableCache.Checked;
             _config.EnablePreheat = chkPreheat.Checked;
+            _config.ShowTrivia = chkShowTrivia.Checked;
+
+            // 开机自启：与系统任务计划对齐（失败就停在这里，不关闭窗口）
+            bool wantAutostart = chkAutoStart.Checked;
+            if (wantAutostart != AutostartService.IsEnabled())
+            {
+                bool applied = wantAutostart
+                    ? AutostartService.TryEnable(out string autostartError)
+                    : AutostartService.TryDisable(out autostartError);
+                if (!applied)
+                {
+                    Dialogs.Fail(this, Locale.T("settings.autoStartFailedTitle"),
+                        Locale.T("settings.autoStartFailed", autostartError));
+                    chkAutoStart.Checked = AutostartService.IsEnabled();
+                    return;
+                }
+            }
             _config.EvictionThreshold = trackEviction.Value / 100.0;
             _config.StopCachingThreshold = trackStop.Value / 100.0;
             _config.L1MaxBytes = chkL1NoCap.Checked

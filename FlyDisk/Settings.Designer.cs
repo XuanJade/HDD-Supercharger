@@ -54,6 +54,9 @@ namespace FlyDisk
             trackStop = new TrackBar();
             btnSave = new Button();
             btnDocs = new Button();
+            groupBoxUi = new GroupBox();
+            chkShowTrivia = new CheckBox();
+            chkAutoStart = new CheckBox();
             lblEvictionVal = new Label();
             lblStopVal = new Label();
             lblL1Max = new Label();
@@ -471,9 +474,42 @@ namespace FlyDisk
             numGhostFraction.TabIndex = 4;
             numGhostFraction.Value = new decimal(new int[] { 1, 0, 0, 0 });
             // 
+            // groupBoxUi（界面：主页小知识开关等，需求 5）
+            // 
+            groupBoxUi.Controls.Add(chkShowTrivia);
+            groupBoxUi.Controls.Add(chkAutoStart);
+            groupBoxUi.Location = new Point(20, 484);
+            groupBoxUi.Name = "groupBoxUi";
+            groupBoxUi.Size = new Size(400, 96);
+            groupBoxUi.TabIndex = 9;
+            groupBoxUi.TabStop = false;
+            groupBoxUi.Text = "界面";
+            // 
+            // chkShowTrivia
+            // 
+            chkShowTrivia.AutoSize = true;
+            chkShowTrivia.Checked = true;
+            chkShowTrivia.CheckState = CheckState.Checked;
+            chkShowTrivia.Location = new Point(15, 28);
+            chkShowTrivia.Name = "chkShowTrivia";
+            chkShowTrivia.Size = new Size(340, 21);
+            chkShowTrivia.TabIndex = 0;
+            chkShowTrivia.Text = "主页显示「机械硬盘小知识」（每条 60 秒，仅窗口在前台时切换）";
+            chkShowTrivia.UseVisualStyleBackColor = true;
+            // 
+            // chkAutoStart（需求 6：开机自启，任务计划 + 最高权限）
+            // 
+            chkAutoStart.AutoSize = true;
+            chkAutoStart.Location = new Point(15, 54);
+            chkAutoStart.Name = "chkAutoStart";
+            chkAutoStart.Size = new Size(340, 21);
+            chkAutoStart.TabIndex = 1;
+            chkAutoStart.Text = "开机自动启动（登录后以管理员权限拉起，不弹 UAC）";
+            chkAutoStart.UseVisualStyleBackColor = true;
+            // 
             // 底部按钮
             // 
-            btnDocs.Location = new Point(20, 615);
+            btnDocs.Location = new Point(600, 500);
             btnDocs.Name = "btnDocs";
             btnDocs.Size = new Size(100, 35);
             btnDocs.TabIndex = 7;
@@ -481,7 +517,7 @@ namespace FlyDisk
             btnDocs.UseVisualStyleBackColor = true;
             btnDocs.Click += btnDocs_Click;
             // 
-            btnSave.Location = new Point(740, 615);
+            btnSave.Location = new Point(740, 500);
             btnSave.Name = "btnSave";
             btnSave.Size = new Size(100, 35);
             btnSave.TabIndex = 8;
@@ -493,12 +529,13 @@ namespace FlyDisk
             // 
             AutoScaleDimensions = new SizeF(7F, 17F);
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(860, 670);
+            ClientSize = new Size(860, 590);
             Controls.Add(lblBasicHeader);
             Controls.Add(lblAdvancedHeader);
             Controls.Add(groupBoxCache);
             Controls.Add(groupBoxSsd);
             Controls.Add(lblMemEstimate);
+            Controls.Add(groupBoxUi);
             Controls.Add(groupBoxDisk);
             Controls.Add(groupBoxAdvancedL1);
             Controls.Add(groupBoxAdvancedL2);
@@ -544,6 +581,9 @@ namespace FlyDisk
         private TrackBar trackStop;
         private Button btnSave;
         private Button btnDocs;
+        private GroupBox groupBoxUi;
+        private CheckBox chkShowTrivia;
+        private CheckBox chkAutoStart;
         private Label lblEvictionVal;
         private Label lblStopVal;
         private Label lblL1Max;
