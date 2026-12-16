@@ -201,7 +201,7 @@ dotnet publish FlyDisk\FlyDisk\FlyDisk.csproj -c Release -r win-x64 --self-conta
 
 本项目以 **GNU GPL v3 或更新**（GPL-3.0-or-later）发布，全文见 [LICENSE](LICENSE)。第三方组件与许可证清单见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)，随程序分发的许可证全文在 `FlyDisk/Licenses/` 下。
 
-FlyDisk 由 [youke1686](https://github.com/youke1686) 发起，原仓库为 [youke1686/FlyDisk](https://github.com/youke1686/FlyDisk)；本仓库 [XuanJade/HDD-Supercharger](https://github.com/XuanJade/HDD-Supercharger) 是镜像 / 发布仓库，发布包在 Releases 中提供。
+FlyDisk 由 [youke1686](https://github.com/youke1686) 发起，原仓库为 [youke1686/FlyDisk](https://github.com/youke1686/FlyDisk)；本仓库 [XuanJade/HDD-Supercharger](https://github.com/XuanJade/HDD-Supercharger) 是超前预览版发布仓库，发布包在 Releases 中提供。
 
 Copyright (C) 2026 youke1686
 
