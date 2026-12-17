@@ -2,7 +2,7 @@
 
 > 只记**还没做完 / 卡在哪 / 下一步动什么**；路线与 W8+ 顺序以 `D:\机械增压\FlyDisk_下一步工作清单与方案.md` 为准。
 > 已完成的 W2–W7、W8.0、W8.1、界面重构、AntdUI 并线、W8.2 非真机批次与停止方案 K、W8.3 组提交、2026-12-17 启动兜底修复 / `smoke_startup.ps1` / 独立救援工具 `FlyDisk.Rescue` 不再重复；历史见 `docs/` 与 Git 历史。
-> **最后更新：2026-12-17（W9 紧凑分帧日志/写放大方案 A 落地并真机复测通过 M1/M2；L1 方案 A 采用；静态测试基线 707/707）**。
+> **最后更新：2026-12-17（W8.4 强制 CHAP 与 W14 独立 EngineHost 落地、UI 稳定性/性能修复；静态测试基线 752/752 = 707 + W8.4 29 + W14 16；管理员权限真机端到端仍待补）**。
 
 ## 现在最该做的（发布后优先）
 
@@ -12,7 +12,9 @@
 | **Gate A（2026-12-17 完成，不写产品代码）** | POC-0 **判死**（同 target 第二次登录 `0xEFFF003F` 被拒；双 target 同一 LUN 触发 disk 158 + partmgr 59，第二块盘 Offline+ReadOnly；未装 MPIO）→ 多会话不进产品、不启动 POC-1。W11 无应用收益（热读 FlyDisk 缓存 156–219 MB/s < Windows 文件缓存 666 MB/s；写/复制慢于裸盘，极速·保护最慢）→ 不启动 POC-1/W12。E2 L1 独立价值 <10%（实测为负）→ 需出 L1/预热简化书面计划（不改默认值）。L2 RTO 5.35 GiB 占用崩溃后校验 43.9–95.4 s，推算 256 GiB 35–76 min/1 TiB 2.3–5.1 h → **W9 优先**。附带发现：L2 校验后直接启动触发 partmgr 59/克隆盘只读。反作弊快筛按用户指示暂缓。详见 `docs/GateA_低成本生死判定_记录_20261217.md`。 |
 | **W9 写放大方案 A 已落地并真机复测通过** | 2026-12-17 实现最终格式：v5 检查点 13 B/槽 + LogVersion=2 紧凑分帧日志（18 B/Insert，≤64 op/帧），静态 707/707。免管理员真机复测（`docs/测试报告/W9/raw_acceptance_20261217_compact.txt`）：700k 块（8 KiB，5.34 GiB）强杀 Recovered load 1.16 s / 进程 1.78 s，保留 99.9954%（未落帧尾批 32 op = 256 KiB miss）、2000/2000 正确；M1 12.87 MB vs v4 实际 14.70 MB = **0.875× 通过**；M2 多会话 10 轮 **0.0084–0.0136× 通过**；v4 迁移通过。**待做**：物理盘脱机/iSCSI/L2Verify/SMART/USB 无 SMART T6 真机（需管理员权限）；空闲窗口检查点优化。 |
 | **L1 方案 A 已采用** | 2026-12-17 用户确认：`EnableMemoryCache`/`EnablePreheat` 默认 `false`；预热同时要求 L1 开启；`ConfigSchemaVersion=4`，`TryMigrate` 把 v2/v3 配置迁移到 v4 并关闭旧默认的 L1/预热（给一次性提示，其它配置保留）。全量测试 702/702；方案 A 性能数据见 `docs/GateA_低成本生死判定_记录_20261217.md` §4.1/§4.2（热读约慢 2×但仍慢于 Windows 文件缓存；释放约 4 GiB）。方案 B 固定小上限仍为备选。原始日志 `docs/测试报告/GateA/raw/optionA/`。 |
-| **W8.4 本地 iSCSI 访问控制** | 公开发布前必做：本地 target 目前无认证/授权，同机任意进程都能连接；做 CHAP / 受鉴权本地通道，或书面记录风险接受。 |
+| **W8.4 本地 iSCSI 访问控制（已完成，管理员真机待补）** | 2026-12-17 落地：fork 服务端/客户端 RFC 3720 单向 CHAP（算法 5=MD5，失败 `AuthenticationFailure` 并先发后关，授权回调仅成功后触发；已有会话第二连接也要求 CHAP）；`TargetService` 启动强制 CHAP；`IscsiInitiator` 登录选项带凭据（ANSI 缓冲清零）；`IscsiCredentialStore` 16 位随机密钥 + DPAPI 本机加密 + ACL Admin/SYSTEM，存 `%ProgramData%\FlyDisk\iscsi-chap.dat`；设置页「本地 iSCSI 访问密钥…」显示/复制/重置；中英帮助文档手动挂载 CHAP 步骤；协议/凭据测试 29 项通过。**待补**：真实 Windows MSiSCSI 发起程序 + 真实盘端到端（需管理员）。 |
+| **W14 引擎/UI 分离（已完成，管理员真机待补）** | 2026-12-17 落地推荐方案：独立 `FlyDisk.EngineHost.exe`（控制台/受监护 + `--service` Windows 服务模式），命名管道 JSON 行 IPC + 管道 ACL（SYSTEM/Administrators/当前宿主用户）；`IEngineSession` 统一本机 `TargetService` 与 `RemoteEngineSession`；UI 关闭/崩溃不中断会话，重开自动 `listSessions` 重新附着；`LogService` 跨进程共享写+重试；宿主语言同步；W14 16 项进程/IPC 测试通过。**待补**：Windows 服务注册、真实脱机盘/iSCSI 端到端（需管理员）。 |
+| **UI 稳定性/性能修复（2026-12-17 已落地）** | Form1 日志有界队列+批量刷新、告警合并、SMART 重入保护、1 秒心跳合并、卡片仅变化刷新；Inspector 最小化速度方块继续刷新、聚焦/滚动不被重置；共享字体/图标缓存；NavItemsPanel 动画打断颜色；UiAnimationClock/LocalizationManager 安全遍历；SmartInfoForm/ReportForm/BenchForm/ReonlinePage/L2Manage/PickerForm 竞态、剪贴板异常、异步加载/关闭竞态、新行主题、磁盘环境快照缓存。 |
 | **界面真机验收** | 2026-12-16 已完成可执行项（三档启动/状态栏、重联动作、快速测速对比、自启任务创建/删除、120 DPI）；受硬件/重启限制未闭环：真实 SMART 温度读数（USB 桥不转发）、实际重启后的自启静默拉起、H 加速前后快速测速对比。 |
 | **未闭环的真机验收** | W6 写回（4K QD1 确认约 1.2 ms、仍高于 1 ms；100 GB 安装、drain 不丢）、W7 512 B / 非对齐压测、W2 L1 上限 32 GB 压测、W4 L2 守卫极端配置、W5 预热应用级量化、4Kn / 520 / 528 / 4104 字节扇区；W8.3 已完成进程强杀+日志重放 20 轮（见 `docs/W8.3_组提交_实现与真机验收_20261216.md`）。 |
 
@@ -56,7 +58,7 @@
 
 | 事项 | 现状 / 卡点 / 计划 |
 |---|---|
-| **测试工程在仓库外** | UI 测试源在 `D:\机械增压\_测试`（707 项），仓库内现有 `smoke_stress.py`（交互式 I/O 冒烟）与 2026-12-17 新增的 `smoke_startup.ps1`（管理员启动真实 exe，检查窗口与 `crash.log` 后关闭）；长期考虑把可公开的单元测试/CI 迁入仓库。 |
+| **测试工程在仓库外** | UI 测试源在 `D:\机械增压\_测试`（752 项，含 W8.4 CHAP 29 项与 W14 EngineHost 16 项），仓库内现有 `smoke_stress.py`（交互式 I/O 冒烟）与 2026-12-17 新增的 `smoke_startup.ps1`（管理员启动真实 exe，检查窗口与 `crash.log` 后关闭）；长期考虑把可公开的单元测试/CI 迁入仓库。 |
 | **FlyDisk.Rescue 发布打包** | 独立救援项目已在 `FlyDisk.Rescue/` 落地（自检 26 项通过，2026-12-17）；主程序当前自包含单文件，救援 exe 需单独 publish（或完整版改共享运行时目录布局），尚未并入两套发布 zip。 |
 | **发布流程自动化** | 目前手动构建两套包（自包含 + 框架依赖单文件）+ 打包 + 创建 Release；可加脚本 / GitHub Actions，统一版本号、zip 命名、校验和与 Release 说明（当前发布仓库 `XuanJade/HDD-Supercharger`）。 |
 | **贡献流程 / issue 模板** | 目前直接提 PR / Issue；需明确开发前 issue 确认、bug 报告模板（系统信息、盘型号、模式、日志片段）。 |
@@ -66,5 +68,6 @@
 
 - **极速模式（无断电保护）**：断电、蓝屏、强杀会丢写回窗口内已确认写——设计如此，启动前红字强确认。
 - **L2 失败关闭**：读不到 SMART 计数、没有基线、盘被外部写过的 L2 一律不可信，必须校验 / 清空 / 中止（风险接受需显式二次确认并审计）。
-- **本地 iSCSI 无认证**：见 W8.4，公开正式发布前必须解决或明确接受。
+- **本地 iSCSI 认证（W8.4 已完成）**：强制 CHAP，密钥在设置页「本地 iSCSI 访问密钥…」查看/复制/重置；管理员真机端到端仍待补。
+- **引擎宿主进程**：W14 起引擎在独立 `FlyDisk.EngineHost.exe` 中运行；不要在任务管理器直接结束它（等于强行中断加速）；请重新打开主界面停止加速。
 - **Beta**：不要把它当作重要数据的唯一保障。

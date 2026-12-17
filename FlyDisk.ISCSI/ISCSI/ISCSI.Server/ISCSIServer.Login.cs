@@ -20,7 +20,12 @@ namespace ISCSI.Server
             if (request.Continue)
             {
                 connection.AddTextToSequence(request.InitiatorTaskTag, request.LoginParametersText);
-                return GetPartialLoginResponsePDU(request, connection);
+                LoginResponsePDU partialResponse = GetPartialLoginResponsePDU(request, connection);
+                if (partialResponse.Status != LoginResponseStatusName.Success)
+                {
+                    CleanUpFailedLogin(connection);
+                }
+                return partialResponse;
             }
             else
             {
@@ -35,10 +40,18 @@ namespace ISCSI.Server
                         LoginResponsePDU response = GetLoginResponseTemplate(request);
                         response.Transit = request.Transit;
                         response.Status = status;
+                        // FlyDisk 增量（W8.4）：登录失败立即摘除本次新建的会话（不触发 OnSessionTermination）
+                        CleanUpFailedLogin(connection);
                         return response;
                     }
                 }
-                return GetFinalLoginResponsePDU(request, loginParameters, connection);
+                LoginResponsePDU finalResponse = GetFinalLoginResponsePDU(request, loginParameters, connection);
+                if (finalResponse.Status != LoginResponseStatusName.Success)
+                {
+                    // FlyDisk 增量（W8.4）：CHAP 失败等登录失败路径；失败响应仍由发送队列发出后再关闭连接
+                    CleanUpFailedLogin(connection);
+                }
+                return finalResponse;
             }
         }
 
@@ -78,6 +91,7 @@ namespace ISCSI.Server
                 // For a new session, the request TSIH is zero,
                 // As part of the response, the target generates a TSIH.
                 connection.Session = m_sessionManager.StartSession(initiatorName, request.ISID);
+                connection.SessionCreated = true;
                 connection.CID = request.CID;
                 Log(Severity.Verbose, "[{0}] Session has been started", connection.Session.SessionIdentifier);
                 connection.Session.CommandNumberingStarted = true;
@@ -129,6 +143,12 @@ namespace ISCSI.Server
                         }
                     }
                     connection.CID = request.CID;
+                    // FlyDisk 增量（W8.4）：已有会话的新连接 / 连接恢复也必须完成 CHAP
+                    if (existingSession.Target != null && existingSession.Target.RequireChap)
+                    {
+                        connection.ChapRequired = true;
+                        connection.PendingAuthorization = true;
+                    }
                 }
             }
             return LoginResponseStatusName.Success;
@@ -157,6 +177,15 @@ namespace ISCSI.Server
                 ISCSITarget target = m_targets.FindTarget(targetName);
                 if (target != null)
                 {
+                    if (target.RequireChap)
+                    {
+                        // FlyDisk 增量（W8.4）：CHAP 目标把 AuthorizeInitiator 延后到 CHAP 校验成功之后；
+                        // 此阶段失败不得触发 OnAuthorizationRequest / OnInitiatorConnected。
+                        session.Target = target;
+                        connection.ChapRequired = true;
+                        connection.PendingAuthorization = true;
+                        return LoginResponseStatusName.Success;
+                    }
                     if (!target.AuthorizeInitiator(session.InitiatorName, session.ISID, connection.InitiatorEndPoint))
                     {
                         Log(Severity.Warning, "[{0}] Initiator was not authorized to access {1}", connection.ConnectionIdentifier, targetName);
@@ -176,6 +205,12 @@ namespace ISCSI.Server
 
         private LoginResponsePDU GetFinalLoginResponsePDU(LoginRequestPDU request, KeyValuePairList<string, string> requestParameters, ConnectionParameters connection)
         {
+            if (connection.ChapRequired)
+            {
+                // FlyDisk 增量（W8.4）：CHAP 目标全程走安全协商状态机（含 CHAP 成功后的运营参数阶段）
+                return GetChapLoginResponsePDU(request, requestParameters, connection);
+            }
+
             LoginResponsePDU response = GetLoginResponseTemplate(request);
             response.Transit = request.Transit;
             response.TSIH = connection.Session.TSIH;
@@ -220,22 +255,7 @@ namespace ISCSI.Server
             }
             else if (request.CurrentStage == 1)
             {
-                UpdateOperationalParameters(requestParameters, connection);
-                response.LoginParameters = GetLoginResponseOperationalParameters(connection);
-
-                if (request.Transit)
-                {
-                    if (request.NextStage == 3)
-                    {
-                        connection.IsFullFeaturePhase = true;
-                        session.IsFullFeaturePhase = true;
-                    }
-                    else
-                    {
-                        Log(Severity.Warning, "[{0}] Initiator error: Received login request with Invalid NextStage", connectionIdentifier);
-                        response.Status = LoginResponseStatusName.InitiatorError;
-                    }
-                }
+                return GetOperationalStageLoginResponse(request, requestParameters, connection);
             }
             else
             {
@@ -245,6 +265,56 @@ namespace ISCSI.Server
             }
 
             return response;
+        }
+
+        /// <summary>
+        /// FlyDisk 增量（W8.4）：运营参数协商阶段（CSG=1）。CHAP 成功后的运营阶段与非 CHAP 登录共用，
+        /// 行为与上游 GetFinalLoginResponsePDU 的 stage 1 分支一致。
+        /// </summary>
+        private LoginResponsePDU GetOperationalStageLoginResponse(LoginRequestPDU request, KeyValuePairList<string, string> requestParameters, ConnectionParameters connection)
+        {
+            ISCSISession session = connection.Session;
+            LoginResponsePDU response = GetLoginResponseTemplate(request);
+            response.Transit = request.Transit;
+            response.TSIH = session.TSIH;
+            response.Status = LoginResponseStatusName.Success;
+
+            UpdateOperationalParameters(requestParameters, connection);
+            response.LoginParameters = GetLoginResponseOperationalParameters(connection);
+
+            if (request.Transit)
+            {
+                if (request.NextStage == 3)
+                {
+                    connection.IsFullFeaturePhase = true;
+                    session.IsFullFeaturePhase = true;
+                }
+                else
+                {
+                    Log(Severity.Warning, "[{0}] Initiator error: Received login request with Invalid NextStage", connection.ConnectionIdentifier);
+                    response.Status = LoginResponseStatusName.InitiatorError;
+                }
+            }
+            return response;
+        }
+
+        /// <summary>
+        /// FlyDisk 增量（W8.4）：登录失败时立即摘除本次连接新建的会话（避免失败登录留下幽灵会话 / 目标占用）。
+        /// 保留 connection.Session 引用供发送线程安全读取；由 SessionTerminated 阻止连接终结时再启动延迟清理。
+        /// 不触碰发送队列与 socket：失败响应仍由 ProcessSendQueue 发出后再关闭连接。
+        /// </summary>
+        private void CleanUpFailedLogin(ConnectionParameters connection)
+        {
+            connection.ClearChapSecrets();
+            ISCSISession session = connection.Session;
+            if (session == null || !connection.SessionCreated || connection.SessionTerminated)
+            {
+                return;
+            }
+            connection.SessionTerminated = true;
+            // 先清空 Target 再移除：失败登录不触发目标会话结束通知
+            session.Target = null;
+            m_sessionManager.RemoveSession(session, SessionTerminationReason.ConnectionFailure);
         }
 
         private LoginResponsePDU GetLoginResponseTemplate(LoginRequestPDU request)

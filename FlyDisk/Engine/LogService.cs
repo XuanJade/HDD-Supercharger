@@ -17,6 +17,8 @@
 
 using System;
 using System.IO;
+using System.Text;
+using System.Threading;
 using FlyDisk.Models;
 
 namespace FlyDisk.Engine
@@ -77,7 +79,23 @@ namespace FlyDisk.Engine
                     string oldPath = Path.Combine(ServiceConstants.DataDirectory, "debug-security.old.log");
                     if (File.Exists(DebugLogFilePath) && new FileInfo(DebugLogFilePath).Length > DebugFileRotateBytes)
                         File.Move(DebugLogFilePath, oldPath, true);
-                    File.AppendAllText(DebugLogFilePath, $"{DateTime.Now:HH:mm:ss.fff} {line}{Environment.NewLine}");
+                    // W14：UI 与 EngineHost 两个进程共用这份诊断日志；用 ReadWrite/Delete 共享
+                    // 打开并短暂重试，避免并发追加时因共享冲突静默丢日志。
+                    byte[] bytes = Encoding.UTF8.GetBytes($"{DateTime.Now:HH:mm:ss.fff} {line}{Environment.NewLine}");
+                    for (int attempt = 0; attempt < 4; attempt++)
+                    {
+                        try
+                        {
+                            using var stream = new FileStream(DebugLogFilePath, FileMode.Append,
+                                FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                            stream.Write(bytes, 0, bytes.Length);
+                            break;
+                        }
+                        catch (IOException) when (attempt < 3)
+                        {
+                            Thread.Sleep(5);
+                        }
+                    }
                 }
             }
             catch

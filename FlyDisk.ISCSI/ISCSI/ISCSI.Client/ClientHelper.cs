@@ -36,7 +36,8 @@ namespace ISCSI.Client
             request.VersionMin = 0;
             KeyValuePairList<string, string> loginParameters = new KeyValuePairList<string, string>();
             loginParameters.Add("InitiatorName", initiatorName);
-            loginParameters.Add("AuthMethod", "None");
+            // FlyDisk 增量（W8.4）：配置了 CHAP 凭据时首阶段报 CHAP，否则保持 None（默认行为不变）
+            loginParameters.Add("AuthMethod", connection.HasChapCredentials ? "CHAP" : "None");
             if (targetName == null)
             {
                 loginParameters.Add("SessionType", "Discovery");
@@ -47,6 +48,103 @@ namespace ISCSI.Client
                 loginParameters.Add("SessionType", "Normal");
                 loginParameters.Add("TargetName", targetName);
             }
+            request.LoginParameters = loginParameters;
+            return request;
+        }
+
+        /// <summary>FlyDisk 增量（W8.4）：目标第一个 Login Response 是否选择了 CHAP。</summary>
+        internal static bool IsChapSelected(LoginResponsePDU response)
+        {
+            if (response == null)
+            {
+                return false;
+            }
+            KeyValuePairList<string, string> responseParameters = KeyValuePairUtils.GetKeyValuePairList(response.LoginParametersText);
+            if (ChapHelper.ContainsAuthMethod(responseParameters.ValueOf("AuthMethod"), "CHAP"))
+            {
+                return true;
+            }
+            return responseParameters.ContainsKey("CHAP_A") || responseParameters.ContainsKey("CHAP_I") || responseParameters.ContainsKey("CHAP_C");
+        }
+
+        /// <summary>FlyDisk 增量（W8.4）：Login Response 是否已包含完整的 CHAP 挑战。</summary>
+        internal static bool ContainsChapChallenge(LoginResponsePDU response)
+        {
+            if (response == null)
+            {
+                return false;
+            }
+            KeyValuePairList<string, string> responseParameters = KeyValuePairUtils.GetKeyValuePairList(response.LoginParametersText);
+            return !String.IsNullOrEmpty(responseParameters.ValueOf("CHAP_A")) &&
+                   !String.IsNullOrEmpty(responseParameters.ValueOf("CHAP_I")) &&
+                   !String.IsNullOrEmpty(responseParameters.ValueOf("CHAP_C"));
+        }
+
+        /// <summary>FlyDisk 增量（W8.4）：CHAP 第一步（RFC 3720 §11.1.4）：发起端发送 CHAP_A=5（MD5）。</summary>
+        internal static LoginRequestPDU GetChapAlgorithmRequest(ConnectionParameters connection)
+        {
+            ISCSISession session = connection.Session;
+            LoginRequestPDU request = new LoginRequestPDU();
+            request.ISID = session.ISID;
+            request.TSIH = session.TSIH;
+            request.CID = connection.CID;
+            request.InitiatorTaskTag = session.GetNextTaskTag();
+            request.CmdSN = session.GetNextCmdSN(false);
+            request.CurrentStage = 0;
+            request.NextStage = 0;
+            request.Transit = false;
+            request.VersionMax = 0;
+            request.VersionMin = 0;
+            KeyValuePairList<string, string> loginParameters = new KeyValuePairList<string, string>();
+            loginParameters.Add("CHAP_A", ChapHelper.ChapAlgorithmMd5.ToString());
+            request.LoginParameters = loginParameters;
+            return request;
+        }
+
+        /// <summary>
+        /// FlyDisk 增量（W8.4）：CHAP 第三步：根据目标挑战计算 MD5 响应，发送 CHAP_N / CHAP_R，
+        /// 并请求从安全协商阶段过渡到运营参数协商阶段（CSG=0, NSG=1, T=1）。
+        /// 目标挑战不合法或未配置凭据时返回 null。
+        /// </summary>
+        internal static LoginRequestPDU GetChapResponseRequest(LoginResponsePDU challengeResponse, ConnectionParameters connection)
+        {
+            if (challengeResponse == null || connection == null || connection.Session == null || !connection.HasChapCredentials)
+            {
+                return null;
+            }
+            KeyValuePairList<string, string> challengeParameters = KeyValuePairUtils.GetKeyValuePairList(challengeResponse.LoginParametersText);
+            int algorithm;
+            if (!ChapHelper.TryParseChapAlgorithm(challengeParameters.ValueOf("CHAP_A"), out algorithm) || algorithm != ChapHelper.ChapAlgorithmMd5)
+            {
+                return null;
+            }
+            byte identifier;
+            if (!ChapHelper.TryParseChapIdentifier(challengeParameters.ValueOf("CHAP_I"), out identifier))
+            {
+                return null;
+            }
+            byte[] challenge;
+            if (!ChapHelper.TryParseHexConstant(challengeParameters.ValueOf("CHAP_C"), out challenge) || challenge.Length == 0)
+            {
+                return null;
+            }
+            byte[] response = ChapHelper.ComputeResponse(identifier, challenge, connection.ChapSecret);
+
+            ISCSISession session = connection.Session;
+            LoginRequestPDU request = new LoginRequestPDU();
+            request.ISID = session.ISID;
+            request.TSIH = session.TSIH;
+            request.CID = connection.CID;
+            request.InitiatorTaskTag = session.GetNextTaskTag();
+            request.CmdSN = session.GetNextCmdSN(false);
+            request.CurrentStage = 0;
+            request.NextStage = 1;
+            request.Transit = true;
+            request.VersionMax = 0;
+            request.VersionMin = 0;
+            KeyValuePairList<string, string> loginParameters = new KeyValuePairList<string, string>();
+            loginParameters.Add("CHAP_N", connection.ChapUsername);
+            loginParameters.Add("CHAP_R", ChapHelper.ToHexConstant(response));
             request.LoginParameters = loginParameters;
             return request;
         }

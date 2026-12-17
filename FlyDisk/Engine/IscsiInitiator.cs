@@ -19,6 +19,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
+using System.Text;
 using System.Threading;
 
 namespace FlyDisk.Engine
@@ -42,6 +43,10 @@ namespace FlyDisk.Engine
     /// 已定的两处语义约束：
     /// - `IsInformationalSession = false`：**必须**。真值只建"信息会话"，PnP 不会枚举 LUN，盘符不出现。
     /// - `IsPersistent = false`：**必须**。真值会写持久登录、跨重启自动重连，和"本程序全权管生管死"冲突。
+    ///
+    /// W8.4：正常登录（`LoginIScsiTargetW`）传单向 CHAP 选项（用户名 `FlyDisk` + 16 位随机密钥）；
+    /// 发现会话（`AddIScsiSendTargetPortalW`）保持无认证。密钥只以 ANSI 字节写入登录选项，
+    /// 用完立即清零释放；`detail` 与日志只记 `auth=CHAP(user=...)`，**绝不出现密钥原文**。
     /// </summary>
     internal sealed class IscsiInitiator
     {
@@ -68,18 +73,21 @@ namespace FlyDisk.Engine
         private const uint ISCSI_ANY_INITIATOR_PORT = 0xFFFFFFFF;     // 登录用
 
         private const uint ISCSI_LOGIN_OPTIONS_VERSION_0 = 0;
-        private const uint ISCSI_NO_AUTH_TYPE = 0;                    // ISCSI_AUTH_TYPES.ISCSI_NO_AUTH_TYPE
+        internal const uint ISCSI_NO_AUTH_TYPE = 0;                    // ISCSI_AUTH_TYPES.ISCSI_NO_AUTH_TYPE
+        internal const uint ISCSI_CHAP_AUTH_TYPE = 1;                  // ISCSI_AUTH_TYPES.ISCSI_CHAP_AUTH_TYPE
         private const uint ISCSI_DIGEST_NONE = 0;                     // ISCSI_DIGEST_TYPES.ISCSI_DIGEST_TYPE_NONE
 
         // ISCSI_LOGIN_OPTIONS. InformationSpecified 的位（**以 iscsidsc.h 为准**：
         // 0x01 HEADER_DIGEST、0x02 DATA_DIGEST、0x04 MAXIMUM_CONNECTIONS、0x08 TIME_2_WAIT、
         // 0x10 TIME_2_RETAIN、0x20 USERNAME、0x40 PASSWORD、0x80 AUTH_TYPE）
-        private const uint LOGIN_OPT_HEADER_DIGEST = 0x00000001;
-        private const uint LOGIN_OPT_DATA_DIGEST = 0x00000002;
-        private const uint LOGIN_OPT_MAXIMUM_CONNECTIONS = 0x00000004;
-        private const uint LOGIN_OPT_DEFAULT_TIME_2_WAIT = 0x00000008;
-        private const uint LOGIN_OPT_DEFAULT_TIME_2_RETAIN = 0x00000010;
-        private const uint LOGIN_OPT_AUTH_TYPE = 0x00000080;
+        internal const uint LOGIN_OPT_HEADER_DIGEST = 0x00000001;
+        internal const uint LOGIN_OPT_DATA_DIGEST = 0x00000002;
+        internal const uint LOGIN_OPT_MAXIMUM_CONNECTIONS = 0x00000004;
+        internal const uint LOGIN_OPT_DEFAULT_TIME_2_WAIT = 0x00000008;
+        internal const uint LOGIN_OPT_DEFAULT_TIME_2_RETAIN = 0x00000010;
+        internal const uint LOGIN_OPT_USERNAME = 0x00000020;
+        internal const uint LOGIN_OPT_PASSWORD = 0x00000040;
+        internal const uint LOGIN_OPT_AUTH_TYPE = 0x00000080;
 
         private const int MAX_ISCSI_PORTAL_NAME_LEN = 256;
         private const int MAX_ISCSI_PORTAL_ADDRESS_LEN = 256;
@@ -101,7 +109,7 @@ namespace FlyDisk.Engine
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct ISCSI_LOGIN_OPTIONS
+        internal struct ISCSI_LOGIN_OPTIONS
         {
             public uint Version;
             public uint InformationSpecified;
@@ -194,15 +202,41 @@ namespace FlyDisk.Engine
         /// <summary>
         /// 自动挂载：<paramref name="address"/>:<paramref name="port"/> 上名为 <paramref name="iqn"/> 的目标。
         ///
+        /// 旧签名（兼容）：不启用 CHAP。W8.4 起产品启动路径改用带凭据的重载；此重载保留给
+        /// 只读诊断 / 旧调用方，**不再用于 TargetService 的自动登录**。
+        ///
         /// 成功返回 true 并把 <paramref name="detail"/> 记为关键步骤；失败返回 false，<paramref name="detail"/>
-        /// 是**可读的英文诊断**（含错误码与失败的那一步），由界面负责翻译成用户提示。**不抛异常。**
+        /// 是**可读的英文诊断**（含错误码与失败的那一步），由界面负责翻译成用户提示。**不抛异常**；
+        /// detail / 日志里**永远不出现密钥原文**（只记认证方式与用户名）。
         /// </summary>
         public bool Connect(string iqn, string address, int port, out string detail)
+            => ConnectCore(iqn, address, port, null, null, out detail);
+
+        /// <summary>W8.4：带本地 CHAP 凭据的自动挂载（用户名固定 FlyDisk，密钥 16 位随机串）。</summary>
+        public bool Connect(string iqn, string address, int port, IscsiCredential credential, out string detail)
+            => ConnectCore(iqn, address, port, credential?.Username, credential?.Secret, out detail);
+
+        /// <summary>W8.4：带 CHAP 用户名 / 密钥的自动挂载（供测试与显式调用方）。</summary>
+        public bool Connect(string iqn, string address, int port, string username, string secret, out string detail)
+            => ConnectCore(iqn, address, port, username, secret, out detail);
+
+        private bool ConnectCore(string iqn, string address, int port, string? username, string? secret, out string detail)
         {
             // 幂等：重试路径上可能残留上一次的会话/门户，先清干净再挂
             Disconnect();
 
             var steps = new List<string>();
+
+            bool hasUsername = !string.IsNullOrEmpty(username);
+            bool hasSecret = !string.IsNullOrEmpty(secret);
+            if (hasUsername != hasSecret)
+            {
+                // 凭据不完整：宁可拒绝，也不要拿半套参数去试（避免把残缺状态带进 CHAP）
+                detail = "CHAP credentials are incomplete (username and secret must both be provided)";
+                LogService.DebugFile($"iSCSI initiator: mount aborted, {detail}");
+                return false;
+            }
+            bool useChap = hasUsername && hasSecret;
 
             if (!EnsureService(out string serviceDetail))
             {
@@ -217,67 +251,92 @@ namespace FlyDisk.Engine
             CleanupStale(iqn, address, port);
 
             ISCSI_TARGET_PORTALW portal = BuildPortal(address, port);
-            ISCSI_LOGIN_OPTIONS options = BuildLoginOptions();
 
-            uint rc = AddIScsiSendTargetPortalW(null, ISCSI_ALL_INITIATOR_PORTS, ref options, 0, ref portal);
-            steps.Add($"AddPortal=0x{rc:X8}");
-            // 门户已存在不算失败：紧接着的 Login 若撞 0xEFFF003F，会走下面的"清理 + 重试"分支。
-            if (rc != ERROR_SUCCESS && rc != ISDSC_TARGET_PORTAL_ALREADY_EXISTS)
+            // 发现会话（AddIScsiSendTargetPortalW）保持无认证；只有正常登录（LoginIScsiTargetW）用 CHAP 选项。
+            ISCSI_LOGIN_OPTIONS portalOptions = default;
+            ISCSI_LOGIN_OPTIONS loginOptions = default;
+            try
             {
-                detail = $"AddIScsiSendTargetPortalW failed, rc=0x{rc:X8}";
-                LogFailure(iqn, address, port, detail, steps);
-                return false;
-            }
-            _portal = portal;
-            _hasPortal = true;
+                portalOptions = BuildLoginOptions();
+                loginOptions = BuildLoginOptions(useChap ? username : null, useChap ? secret : null);
+                steps.Add(useChap ? $"auth=CHAP(user={username})" : "auth=none");
 
-            // 确认 IQN 已进入"已发现目标"列表（消竞态）。**非致命**：回环下几乎瞬时，探不到也照样试登录。
-            bool discovered = WaitForTarget(iqn, 2000);
-            steps.Add($"discovered={discovered}");
-
-            rc = LoginIScsiTargetW(iqn, false, null, ISCSI_ANY_INITIATOR_PORT, ref portal, 0,
-                IntPtr.Zero, ref options, 0, IntPtr.Zero, false, out _session, out _);
-            steps.Add($"Login=0x{rc:X8}");
-
-            // 会话清理有时会与上一次登录的登出竞态：再清一次门户/会话，重新注册后重试一次登录。
-            if (rc == ISDSC_TARGET_ALREADY_LOGGED_IN)
-            {
-                LogService.DebugFile(
-                    "iSCSI initiator: target already logged in (stale session), cleanup and retry login once");
-                CleanupStale(iqn, address, port);
-                Thread.Sleep(500);
-
-                uint readdRc = AddIScsiSendTargetPortalW(null, ISCSI_ALL_INITIATOR_PORTS, ref options, 0, ref portal);
-                steps.Add($"AddPortalRetry=0x{readdRc:X8}");
-                if (readdRc == ERROR_SUCCESS || readdRc == ISDSC_TARGET_PORTAL_ALREADY_EXISTS)
+                uint rc = AddIScsiSendTargetPortalW(null, ISCSI_ALL_INITIATOR_PORTS, ref portalOptions, 0, ref portal);
+                steps.Add($"AddPortal=0x{rc:X8}");
+                // 门户已存在不算失败：紧接着的 Login 若撞 0xEFFF003F，会走下面的"清理 + 重试"分支。
+                if (rc != ERROR_SUCCESS && rc != ISDSC_TARGET_PORTAL_ALREADY_EXISTS)
                 {
-                    _portal = portal;
-                    _hasPortal = true;
-                    WaitForTarget(iqn, 2000);
-                    rc = LoginIScsiTargetW(iqn, false, null, ISCSI_ANY_INITIATOR_PORT, ref portal, 0,
-                        IntPtr.Zero, ref options, 0, IntPtr.Zero, false, out _session, out _);
-                    steps.Add($"LoginRetry=0x{rc:X8}");
+                    detail = $"AddIScsiSendTargetPortalW failed, rc=0x{rc:X8}";
+                    LogFailure(iqn, address, port, detail, steps);
+                    return false;
                 }
-            }
+                _portal = portal;
+                _hasPortal = true;
 
-            if (rc != ERROR_SUCCESS)
+                // 确认 IQN 已进入"已发现目标"列表（消竞态）。**非致命**：回环下几乎瞬时，探不到也照样试登录。
+                bool discovered = WaitForTarget(iqn, 2000);
+                steps.Add($"discovered={discovered}");
+
+                rc = LoginIScsiTargetW(iqn, false, null, ISCSI_ANY_INITIATOR_PORT, ref portal, 0,
+                    IntPtr.Zero, ref loginOptions, 0, IntPtr.Zero, false, out _session, out _);
+                steps.Add($"Login=0x{rc:X8}");
+
+                // 会话清理有时会与上一次登录的登出竞态：再清一次门户/会话，重新注册后重试一次登录。
+                if (rc == ISDSC_TARGET_ALREADY_LOGGED_IN)
+                {
+                    LogService.DebugFile(
+                        "iSCSI initiator: target already logged in (stale session), cleanup and retry login once");
+                    CleanupStale(iqn, address, port);
+                    Thread.Sleep(500);
+
+                    uint readdRc = AddIScsiSendTargetPortalW(null, ISCSI_ALL_INITIATOR_PORTS, ref portalOptions, 0, ref portal);
+                    steps.Add($"AddPortalRetry=0x{readdRc:X8}");
+                    if (readdRc == ERROR_SUCCESS || readdRc == ISDSC_TARGET_PORTAL_ALREADY_EXISTS)
+                    {
+                        _portal = portal;
+                        _hasPortal = true;
+                        WaitForTarget(iqn, 2000);
+                        rc = LoginIScsiTargetW(iqn, false, null, ISCSI_ANY_INITIATOR_PORT, ref portal, 0,
+                            IntPtr.Zero, ref loginOptions, 0, IntPtr.Zero, false, out _session, out _);
+                        steps.Add($"LoginRetry=0x{rc:X8}");
+                    }
+                }
+
+                if (rc != ERROR_SUCCESS)
+                {
+                    _session = default;
+                    _hasSession = false;
+                    detail = rc == ISDSC_TARGET_ALREADY_LOGGED_IN
+                        ? "LoginIScsiTargetW failed: target already logged in (stale session could not be removed), rc=0xEFFF003F"
+                        : $"LoginIScsiTargetW failed, rc=0x{rc:X8}";
+                    // 登录失败就把刚注册的门户收回，别留脏状态（Disconnect 会处理）
+                    Disconnect();
+                    LogFailure(iqn, address, port, detail, steps);
+                    return false;
+                }
+
+                _hasSession = true;
+                detail = string.Join("; ", steps);
+                LogService.DebugFile(
+                    $"iSCSI initiator: mounted {iqn} at {address}:{port}, session={SessionText}; {detail}");
+                return true;
+            }
+            catch (Exception ex)
             {
+                // 本类承诺"不抛异常"：意外失败（DLL 缺失等）同样收成 false + 可读 detail，并清掉半套状态。
+                try { Disconnect(); } catch { /* 清理失败不掩盖原始错误 */ }
                 _session = default;
                 _hasSession = false;
-                detail = rc == ISDSC_TARGET_ALREADY_LOGGED_IN
-                    ? "LoginIScsiTargetW failed: target already logged in (stale session could not be removed), rc=0xEFFF003F"
-                    : $"LoginIScsiTargetW failed, rc=0x{rc:X8}";
-                // 登录失败就把刚注册的门户收回，别留脏状态（Disconnect 会处理）
-                Disconnect();
+                detail = $"iSCSI initiator exception ({DescribeException(ex)})";
                 LogFailure(iqn, address, port, detail, steps);
                 return false;
             }
-
-            _hasSession = true;
-            detail = string.Join("; ", steps);
-            LogService.DebugFile(
-                $"iSCSI initiator: mounted {iqn} at {address}:{port}, session={SessionText}; {detail}");
-            return true;
+            finally
+            {
+                // 先清零再释放非托管用户名 / 密钥缓冲（密钥不留在堆里）
+                FreeLoginOptions(ref loginOptions);
+                FreeLoginOptions(ref portalOptions);
+            }
         }
 
         /// <summary>
@@ -564,27 +623,138 @@ namespace FlyDisk.Engine
         };
 
         /// <summary>
-        /// 构造登录选项：信息位**显式**声明哪些字段有效（不置位时含义依赖注册表默认值，不可控）；
-        /// 全部取"无认证 / 无摘要 / 单连接"，`SecurityFlags = 0` ⇒ 不启用 IPsec（本机回环不需要）。
+        /// 构造登录选项：信息位**显式**声明哪些字段有效（不置位时含义依赖注册表默认值，不可控）。
+        /// 无凭据时取“无认证 / 无摘要 / 单连接”（发现会话与旧调用方用）；带凭据时启用单向 CHAP：
+        /// AuthType = ISCSI_CHAP_AUTH_TYPE(1)，InformationSpecified 追加 USERNAME | PASSWORD | AUTH_TYPE，
+        /// 用户名 / 密钥按 ANSI 字节写入非托管缓冲（长度 = 字节数，不要求 NUL）。
+        ///
+        /// **所有权**：带 CHAP 的返回值里 Username / Password 由本方法 Marshal.AllocHGlobal 分配，
+        /// 调用方必须用 <see cref="FreeLoginOptions"/> 释放（Connect 在 finally 里做）。临时托管字节数组
+        /// 在复制后立即清零。`SecurityFlags = 0` ⇒ 不启用 IPsec（本机回环不需要）。
         /// </summary>
-        private static ISCSI_LOGIN_OPTIONS BuildLoginOptions() => new()
+        internal static ISCSI_LOGIN_OPTIONS BuildLoginOptions() => BuildLoginOptionsCore(null, null);
+
+        /// <summary>带 CHAP 的登录选项（null / 空串 = 无认证）。见无参重载的所有权说明。</summary>
+        internal static ISCSI_LOGIN_OPTIONS BuildLoginOptions(string? username, string? secret)
+            => BuildLoginOptionsCore(username, secret);
+
+        private static ISCSI_LOGIN_OPTIONS BuildLoginOptionsCore(string? username, string? secret)
         {
-            Version = ISCSI_LOGIN_OPTIONS_VERSION_0,
-            InformationSpecified = LOGIN_OPT_AUTH_TYPE | LOGIN_OPT_HEADER_DIGEST | LOGIN_OPT_DATA_DIGEST
-                                   | LOGIN_OPT_MAXIMUM_CONNECTIONS | LOGIN_OPT_DEFAULT_TIME_2_WAIT
-                                   | LOGIN_OPT_DEFAULT_TIME_2_RETAIN,
-            LoginFlags = 0,
-            AuthType = ISCSI_NO_AUTH_TYPE,
-            HeaderDigest = ISCSI_DIGEST_NONE,
-            DataDigest = ISCSI_DIGEST_NONE,
-            MaximumConnections = 1,
-            DefaultTime2Wait = 0,
-            DefaultTime2Retain = 0,
-            UsernameLength = 0,
-            PasswordLength = 0,
-            Username = IntPtr.Zero,
-            Password = IntPtr.Zero,
-        };
+            bool useChap = !string.IsNullOrEmpty(username) && !string.IsNullOrEmpty(secret);
+            uint information = LOGIN_OPT_AUTH_TYPE | LOGIN_OPT_HEADER_DIGEST | LOGIN_OPT_DATA_DIGEST
+                               | LOGIN_OPT_MAXIMUM_CONNECTIONS | LOGIN_OPT_DEFAULT_TIME_2_WAIT
+                               | LOGIN_OPT_DEFAULT_TIME_2_RETAIN;
+            IntPtr usernamePtr = IntPtr.Zero;
+            IntPtr passwordPtr = IntPtr.Zero;
+            uint usernameLength = 0;
+            uint passwordLength = 0;
+
+            if (useChap)
+            {
+                byte[] usernameBytes = Encoding.ASCII.GetBytes(username!);
+                byte[] passwordBytes = Encoding.ASCII.GetBytes(secret!);
+                try
+                {
+                    usernamePtr = AllocAnsiBuffer(usernameBytes, out usernameLength);
+                    passwordPtr = AllocAnsiBuffer(passwordBytes, out passwordLength);
+                }
+                catch
+                {
+                    ZeroAndFree(ref usernamePtr, usernameLength);
+                    ZeroAndFree(ref passwordPtr, passwordLength);
+                    throw;
+                }
+                finally
+                {
+                    // 临时托管字节数组立刻清零（不把密钥留在托管堆里）
+                    Array.Clear(usernameBytes, 0, usernameBytes.Length);
+                    Array.Clear(passwordBytes, 0, passwordBytes.Length);
+                }
+                information |= LOGIN_OPT_USERNAME | LOGIN_OPT_PASSWORD;
+            }
+
+            return new ISCSI_LOGIN_OPTIONS
+            {
+                Version = ISCSI_LOGIN_OPTIONS_VERSION_0,
+                InformationSpecified = information,
+                LoginFlags = 0,
+                AuthType = useChap ? ISCSI_CHAP_AUTH_TYPE : ISCSI_NO_AUTH_TYPE,
+                HeaderDigest = ISCSI_DIGEST_NONE,
+                DataDigest = ISCSI_DIGEST_NONE,
+                MaximumConnections = 1,
+                DefaultTime2Wait = 0,
+                DefaultTime2Retain = 0,
+                UsernameLength = usernameLength,
+                PasswordLength = passwordLength,
+                Username = usernamePtr,
+                Password = passwordPtr,
+            };
+        }
+
+        private static IntPtr AllocAnsiBuffer(byte[] bytes, out uint length)
+        {
+            length = (uint)bytes.Length;
+            if (bytes.Length == 0) return IntPtr.Zero;
+            IntPtr buffer = Marshal.AllocHGlobal(bytes.Length);
+            try
+            {
+                Marshal.Copy(bytes, 0, buffer, bytes.Length);
+                return buffer;
+            }
+            catch
+            {
+                Marshal.FreeHGlobal(buffer);
+                throw;
+            }
+        }
+
+        /// <summary>释放 <see cref="BuildLoginOptions(string?, string?)"/> 分配的用户名 / 密钥非托管缓冲（先清零再释放）。</summary>
+        internal static void FreeLoginOptions(ref ISCSI_LOGIN_OPTIONS options)
+        {
+            IntPtr username = options.Username;
+            IntPtr password = options.Password;
+            uint usernameLength = options.UsernameLength;
+            uint passwordLength = options.PasswordLength;
+            ZeroAndFree(ref username, usernameLength);
+            ZeroAndFree(ref password, passwordLength);
+            options.Username = IntPtr.Zero;
+            options.Password = IntPtr.Zero;
+            options.UsernameLength = 0;
+            options.PasswordLength = 0;
+        }
+
+        private static void ZeroAndFree(ref IntPtr ptr, uint length)
+        {
+            if (ptr == IntPtr.Zero) return;
+            try
+            {
+                if (length > 0)
+                {
+                    int count = (int)Math.Min(length, 65536u);
+                    Marshal.Copy(new byte[count], 0, ptr, count);
+                }
+            }
+            catch
+            {
+                // 清零是尽力而为；释放必须执行
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ptr);
+                ptr = IntPtr.Zero;
+            }
+        }
+
+        /// <summary>测试 / 诊断用：只描述登录选项的位与长度，**绝不包含用户名或密钥原文**。</summary>
+        internal static string FormatLoginOptionsDetail(in ISCSI_LOGIN_OPTIONS options)
+        {
+            bool hasUsername = (options.InformationSpecified & LOGIN_OPT_USERNAME) != 0;
+            bool hasPassword = (options.InformationSpecified & LOGIN_OPT_PASSWORD) != 0;
+            return $"version={options.Version}, info=0x{options.InformationSpecified:X8}, authType={options.AuthType}, " +
+                   $"userLen={options.UsernameLength}, passLen={options.PasswordLength}, " +
+                   $"hasUserBit={hasUsername}, hasPassBit={hasPassword}, " +
+                   $"userPtrSet={options.Username != IntPtr.Zero}, passPtrSet={options.Password != IntPtr.Zero}";
+        }
 
         /// <summary>轮询"已发现目标"列表，等 <paramref name="iqn"/> 出现（消发现竞态）</summary>
         private static bool WaitForTarget(string iqn, int timeoutMs)

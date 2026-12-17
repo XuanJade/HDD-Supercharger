@@ -428,6 +428,8 @@ namespace FlyDisk
                 // 先收全部盘（含被硬拦的）：被硬拦但**已经有配置行**的盘仍要按真实格式显示出来，
                 // 否则它会掉进"已配置但没接上"的兜底分支，变成一条没有盘号 / 盘符的“未接上”记录。
                 var present = new List<DiskChoice>();
+                // 系统盘 / 本程序所在盘 / 分页文件盘只捕获一次；逐盘判定不再重扫全机卷（原本是 O(N×卷)）。
+                DiskEnvironmentSnapshot environment = PhysicalDiskHandle.CaptureDiskEnvironment();
 
                 foreach (PhysicalDiskInfo disk in PhysicalDiskHandle.Enumerate())
                 {
@@ -436,7 +438,7 @@ namespace FlyDisk
 
                     // 与启动校验同一判据：系统盘 / 本程序所在盘 / 分页文件所在盘**不能作为加速目标**。
                     // 这些盘在启动时会被硬拦，不应该先让用户在「L2 管理」里给它建一条注定失败的配置。
-                    string blockReason = PhysicalDiskHandle.DescribeTargetDiskBlockReason(disk.DiskNumber);
+                    string blockReason = PhysicalDiskHandle.DescribeTargetDiskBlockReason(disk.DiskNumber, environment);
                     var choice = new DiskChoice
                     {
                         Identity = identity,
@@ -1410,6 +1412,7 @@ namespace FlyDisk
             };
 
             RowView view = AddRowView(row);
+            UIThemeHelper.Apply(view.Container);   // 新加的行（AntdUI 控件）也要套统一外观
             ThemeManager.Apply(this);   // 新加的标准控件也要走现有主题
             foreach (RowView rowView in _rowViews)
             {

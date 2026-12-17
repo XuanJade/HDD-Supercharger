@@ -3,4 +3,5 @@
   <Project Path="FlyDisk.csproj" />
   <Project Path="..\FlyDisk.ISCSI\FlyDisk.ISCSI.csproj" />
   <Project Path="..\FlyDisk.Rescue\FlyDisk.Rescue.csproj" />
+  <Project Path="..\FlyDisk.EngineHost\FlyDisk.EngineHost.csproj" />
 </Solution>

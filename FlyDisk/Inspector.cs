@@ -32,7 +32,7 @@ namespace FlyDisk
 {
     /// <summary>
     /// 缓存检查器（见 后续待办.md 第七节）。单进程后**直接**每秒读一次引擎快照
-    /// （<see cref="TargetService.CreateSnapshot"/>），不再有 IPC 推送；只读计数器、不遍历集合，
+    /// （<see cref="IEngineSession.CreateSnapshot"/>），不再有 IPC 推送；只读计数器、不遍历集合，
     /// 所以每秒一次没有可观测开销。
     ///
     /// 两个页签分工：
@@ -44,19 +44,21 @@ namespace FlyDisk
     public partial class Inspector : AntdUI.Window, ILocalizable
     {
         /// <summary>取当前会话引擎列表（打开期间会话可能增减，所以每秒现取）</summary>
-        private readonly Func<IReadOnlyList<TargetService>> _getEngines;
+        private readonly Func<IReadOnlyList<IEngineSession>> _getEngines;
 
         /// <summary>上一次取到的引擎列表（用来判断"会话集合变没变"，只在变化时重建下拉项）</summary>
-        private List<TargetService> _engines = new();
+        private List<IEngineSession> _engines = new();
 
         /// <summary>简要页当前显示的引擎</summary>
-        private TargetService? _selected;
+        private IEngineSession? _selected;
 
         /// <summary>重建下拉项时压住 SelectedIndexChanged，避免递归 Render</summary>
         private bool _syncingPicker;
 
         private readonly Timer _timer;
         private bool _timerClosed;
+        private bool _resourcesDisposed;
+        private bool? _pickerVisible;
 
         /// <summary>控件登记表（见 <see cref="ILocalizable"/>）：静态文本键 → 控件</summary>
         public Dictionary<string, List<Control>> TextBindings { get; } = new();
@@ -84,9 +86,9 @@ namespace FlyDisk
             public double PeakSourceMBps;
         }
 
-        private readonly Dictionary<TargetService, SpeedState> _speedStates = new();
+        private readonly Dictionary<IEngineSession, SpeedState> _speedStates = new();
 
-        private SpeedState GetSpeedState(TargetService engine)
+        private SpeedState GetSpeedState(IEngineSession engine)
         {
             if (!_speedStates.TryGetValue(engine, out SpeedState? state))
             {
@@ -98,7 +100,7 @@ namespace FlyDisk
 
         private readonly AntdUI.PageHeader _header = new();
 
-        public Inspector(Func<IReadOnlyList<TargetService>> getEngines)
+        public Inspector(Func<IReadOnlyList<IEngineSession>> getEngines)
         {
             InitializeComponent();
             FormBorderStyle = FormBorderStyle.None;
@@ -112,7 +114,7 @@ namespace FlyDisk
             _header.MaximizeBox = true;
             _header.MinimizeBox = false;
             _header.DragMove = true;
-            try { _header.Icon = AppIcon.Current.ToBitmap(); } catch { /* 图标失败不影响 */ }
+            try { _header.Icon = AppIcon.CurrentBitmap; } catch { /* 图标失败不影响 */ }
             Controls.Add(_header);
             UIThemeHelper.ApplyDpiScale(this);
             _getEngines = getEngines;
@@ -127,9 +129,10 @@ namespace FlyDisk
             };
 
             _timer = new Timer { Interval = 1000 };
-            _timer.Tick += (s, e) => Render();
+            _timer.Tick += (s, e) => OnTimerTick();
             _timer.Start();
             SyncRefreshTimer();
+            Disposed += (s, e) => CleanupInspectorResources();
 
             Render();   // 打开即显示当前一帧
 
@@ -173,23 +176,32 @@ namespace FlyDisk
         }
 
         private readonly record struct Frame(
-            TargetService Engine, CacheStats? Stats, ReadSpeeds Speeds, string? Error);
+            IEngineSession Engine, CacheStats? Stats, ReadSpeeds Speeds, string? Error);
 
         /// <summary>下拉项：显示文字与引擎绑在一起（ComboBox 直接放引擎对象只会显示类型名）</summary>
         private sealed class DiskItem
         {
-            public required TargetService Engine { get; init; }
+            public required IEngineSession Engine { get; init; }
             public required string Text { get; init; }
             public override string ToString() => Text;
         }
 
         private void Render()
         {
-            List<TargetService> engines = _getEngines().ToList();
+            if (IsDisposed || _timerClosed) return;
+            // 最小化时不做隐藏页的全量渲染（下拉/简要页/详细页都不需要重画），
+            // 只轻量采样当前选中引擎的读速，供置顶的速度方块继续刷新。
+            if (WindowState == FormWindowState.Minimized)
+            {
+                RefreshMinimizedTile();
+                return;
+            }
+
+            List<IEngineSession> engines = _getEngines().ToList();
             SyncDiskPicker(engines);
 
             var frames = new List<Frame>(engines.Count);
-            foreach (TargetService engine in engines)
+            foreach (IEngineSession engine in engines)
             {
                 SpeedState state = GetSpeedState(engine);
                 CacheStats? stats = null;
@@ -208,7 +220,7 @@ namespace FlyDisk
             }
 
             // 已经消失的会话：丢掉它的采样状态，避免字典越攒越大
-            foreach (TargetService gone in _speedStates.Keys.Where(e => !engines.Contains(e)).ToList())
+            foreach (IEngineSession gone in _speedStates.Keys.Where(e => !engines.Contains(e)).ToList())
             {
                 _speedStates.Remove(gone);
             }
@@ -224,7 +236,8 @@ namespace FlyDisk
             if (selected == null && frames.Count > 0) selected = frames[0];
 
             _lastSpeeds = selected?.Speeds ?? new ReadSpeeds(0, 0, 0, 0);
-            SyncSpeedTile(_lastSpeeds);
+            // 正常状态下只有方块正显示时才需要同步（通常它已隐藏，跳过这次调用）
+            if (_tile is { IsDisposed: false, Visible: true }) SyncSpeedTile(_lastSpeeds);
 
             if (tabPages.SelectedIndex == 0)
             {
@@ -242,7 +255,7 @@ namespace FlyDisk
         /// <summary>
         /// 会话集合变化时重建「选择盘」下拉；只选中/显示一块盘，不改变任何引擎状态。
         /// </summary>
-        private void SyncDiskPicker(List<TargetService> engines)
+        private void SyncDiskPicker(List<IEngineSession> engines)
         {
             bool changed = engines.Count != _engines.Count;
             if (!changed)
@@ -257,7 +270,7 @@ namespace FlyDisk
             {
                 _syncingPicker = true;
                 cmbDisk.Items.Clear();
-                foreach (TargetService engine in engines)
+                foreach (IEngineSession engine in engines)
                 {
                     cmbDisk.Items.Add(new DiskItem { Engine = engine, Text = DescribeEngine(engine) });
                 }
@@ -270,14 +283,20 @@ namespace FlyDisk
                 _engines = engines;
             }
 
-            // 只有一块盘时把整条选择栏藏起来，界面与单盘时完全一致
+            // 只有一块盘时把整条选择栏藏起来，界面与单盘时完全一致；不变则不重复设置（设置 Visible 会触发布局）。
+            // 用字段记住上次设置值：构造期父窗体尚未显示时 Control.Visible 的有效值恒为 false，
+            // 直接拿它比较会漏设本地可见状态。
             bool showPicker = engines.Count > 1;
-            diskBar.Visible = showPicker;
-            lblDiskPicker.Visible = showPicker;
-            cmbDisk.Visible = showPicker;
+            if (_pickerVisible != showPicker)
+            {
+                _pickerVisible = showPicker;
+                diskBar.Visible = showPicker;
+                lblDiskPicker.Visible = showPicker;
+                cmbDisk.Visible = showPicker;
+            }
         }
 
-        private static string DescribeEngine(TargetService engine)
+        private static string DescribeEngine(IEngineSession engine)
         {
             BlockSourceInfo? info = engine.SourceInfo;
             if (engine.LocalDiskNumber < 0 || info == null)
@@ -320,7 +339,8 @@ namespace FlyDisk
         /// </summary>
         private void SyncSpeedTile(ReadSpeeds speeds)
         {
-            if (WindowState != FormWindowState.Minimized)
+            // 只有"最小化且窗体仍可见"时才显示置顶方块；隐藏（Visible=false）时也收掉，避免留在桌面上。
+            if (!Visible || WindowState != FormWindowState.Minimized)
             {
                 if (_tile is { IsDisposed: false, Visible: true }) _tile.Hide();
                 return;
@@ -401,22 +421,26 @@ namespace FlyDisk
         /// </summary>
         private void SetDetailText(string text)
         {
-            if (textBox1.SelectionLength > 0) return;
-            if (textBox1.Text == text) return;
+            // 用户正在聚焦（可能正在滚动/定位光标）或选中了文字时这一拍不更新，
+            // 否则每秒重设 Text 会把选区、光标和滚动位置一起重置。
+            if (textBox1.IsDisposed || textBox1.Focused || textBox1.SelectionLength > 0) return;
+            if (string.Equals(textBox1.Text, text, StringComparison.Ordinal)) return;
             textBox1.Text = text;
         }
 
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            SyncRefreshTimer();
             // 最小化/恢复要**立刻**反应，不能等下一个 1 秒节拍（那会看见方块晚一步才冒出来/消失）
+            // 先同步方块再决定定时器是否继续：最小化时方块建好后计时器要保持轻量轮询。
             SyncSpeedTile(_lastSpeeds);
+            SyncRefreshTimer();
         }
 
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
+            SyncSpeedTile(_lastSpeeds);
             SyncRefreshTimer();
         }
 
@@ -424,11 +448,16 @@ namespace FlyDisk
         private void SyncRefreshTimer()
         {
             if (_timerClosed || _timer is null || IsDisposed) return;
-            bool run = Visible && WindowState != FormWindowState.Minimized;
+            bool minimized = WindowState == FormWindowState.Minimized;
+            // 最小化且速度方块可见时仍保留 1 秒定时器，但 Tick 只走轻量采样（RefreshMinimizedTile），
+            // 不做隐藏页的全量渲染；完全隐藏（Visible=false）时照旧停止轮询。
+            bool tileActive = _tile is { IsDisposed: false, Visible: true };
+            bool run = Visible && (!minimized || tileActive);
             if (run)
             {
                 if (!_timer.Enabled) _timer.Start();
-                briefView.Invalidate();
+                if (minimized) briefView.ReleaseDrawingResources();
+                else briefView.Invalidate();
             }
             else
             {
@@ -437,13 +466,76 @@ namespace FlyDisk
             }
         }
 
+        /// <summary>1 秒节拍：正常显示时整页渲染；最小化时只轻量更新速度方块。</summary>
+        private void OnTimerTick()
+        {
+            if (_timerClosed || IsDisposed || !Visible) return;
+            if (WindowState == FormWindowState.Minimized)
+            {
+                RefreshMinimizedTile();
+                return;
+            }
+            Render();
+        }
+
+        /// <summary>
+        /// 最小化时的轻量刷新：只取当前选中引擎（没有则第一块）的快照、差分读速并喂给速度方块。
+        /// 不重建下拉、不拼接详细文本、不给隐藏的简要页 Invalidate。
+        /// </summary>
+        private void RefreshMinimizedTile()
+        {
+            if (_timerClosed || IsDisposed) return;
+
+            List<IEngineSession> engines = _getEngines().ToList();
+            IEngineSession? engine = _selected;
+            if (engine == null || !engines.Contains(engine)) engine = engines.Count > 0 ? engines[0] : null;
+
+            ReadSpeeds speeds;
+            if (engine == null)
+            {
+                speeds = new ReadSpeeds(0, 0, 0, 0);
+            }
+            else
+            {
+                SpeedState state = GetSpeedState(engine);
+                CacheStats? stats = null;
+                try
+                {
+                    stats = engine.CreateSnapshot();
+                }
+                catch
+                {
+                    // 读快照失败：沿用该引擎上一次的峰值，这一拍按 0 速显示
+                }
+                speeds = stats != null ? SampleReadSpeeds(stats, state) : CurrentSpeeds(state, 0, 0);
+            }
+
+            _lastSpeeds = speeds;
+            SyncSpeedTile(speeds);
+        }
+
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            _timerClosed = true;
-            _timer.Stop();
-            _timer.Dispose();
-            _tile?.Dispose();   // 检查器关掉时方块不能留在桌面上（它是置顶的，留着就没人收得掉）
+            CleanupInspectorResources();
             base.OnFormClosed(e);
+        }
+
+        /// <summary>释放定时器与置顶方块（OnFormClosed 与 Dispose 都会走，保证方块不会留在桌面上）。</summary>
+        private void CleanupInspectorResources()
+        {
+            _timerClosed = true;
+            if (_resourcesDisposed) return;
+            _resourcesDisposed = true;
+
+            try { _timer.Stop(); } catch { }
+            try { _timer.Dispose(); } catch { }
+
+            SpeedTile? tile = _tile;
+            _tile = null;
+            if (tile is { IsDisposed: false })
+            {
+                try { tile.Dispose(); } catch { }
+            }
         }
 
         /// <summary>
@@ -911,6 +1003,7 @@ namespace FlyDisk
         /// <summary>没有任何会话：显示"点启动"提示（与"正在读取快照"区分开）</summary>
         public void SetEmpty()
         {
+            if (_empty && _stats == null && _error == null) return;
             _stats = null;
             _error = null;
             _speeds = new ReadSpeeds(0, 0, 0, 0);
@@ -1289,6 +1382,7 @@ namespace FlyDisk
 
         public void SetSpeeds(ReadSpeeds speeds)
         {
+            if (_speeds == speeds) return;
             _speeds = speeds;
             Invalidate();
         }

@@ -21,11 +21,13 @@ using System.Diagnostics;
 using System.Drawing.Text;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using FlyDisk.Engine;
 using FlyDisk.Engine.HandleScan;
+using FlyDisk.EngineIpc;
 using FlyDisk.Localization;
 using FlyDisk.Models;
 using FlyDisk.Theming;
@@ -57,7 +59,7 @@ namespace FlyDisk
         {
             public required PhysicalDiskInfo Disk { get; init; }
             public required DiskConfig Config { get; init; }
-            public required TargetService Engine { get; init; }
+            public required IEngineSession Engine { get; init; }
         }
 
         /// <summary>本次已建立的会话（多盘按启动顺序）</summary>
@@ -114,7 +116,14 @@ namespace FlyDisk
         private bool HasTargetWork => _targetOperationPending || IsAnyTargetStopping;
 
         private Inspector? _inspector;
-        private readonly Timer _statusTimer;
+
+        /// <summary>主界面 1 秒心跳：状态栏/主页卡片每秒、SMART 每 10 拍、小知识每秒（见 <see cref="OnHeartbeatTick"/>）</summary>
+        private readonly Timer _heartbeatTimer;
+
+        /// <summary>心跳计数（用于 SMART 每 10 拍采样一次）</summary>
+        private int _heartbeatTicks;
+
+        private const int SmartSampleEveryTicks = 10;
 
         /// <summary>当前显示的主页面（左侧导航；见 ShowPage）</summary>
         private MainPage _currentPage = MainPage.Home;
@@ -145,20 +154,43 @@ namespace FlyDisk
         }
 
         /// <summary>主页右列每块盘的状态卡片（按会话引擎对象索引；会话增减时重建）</summary>
-        private readonly Dictionary<TargetService, HomeCard> _homeCards = new();
+        private readonly Dictionary<IEngineSession, HomeCard> _homeCards = new();
+
+        /// <summary>主页卡片区（含日志拖动条）上一次设置过的可见性；只在变化时改 Visible，避免每秒重排布局</summary>
+        private bool? _cardsAreaVisible;
 
         /// <summary>每块盘最近一次读到的 SMART（展示用；读不到就是 Valid=false）</summary>
-        private readonly Dictionary<TargetService, SmartInfo> _smartInfo = new();
+        private readonly Dictionary<IEngineSession, SmartInfo> _smartInfo = new();
 
-        /// <summary>SMART 采样节拍（10 秒；读盘 IOCTL 有毫秒级开销，不能跟状态栏一样每秒打）</summary>
-        private readonly Timer _smartTimer;
+        /// <summary>SMART 采样重入保护（异步读取尚未结束时下一拍跳过，避免叠加读盘）</summary>
+        private int _smartBusy;
 
         /// <summary>小知识轮换器（配置关掉 / 素材为空时为 null）</summary>
         private TriviaRotation? _trivia;
 
-        /// <summary>小知识节拍（1 秒一跳；是否真的切换由 <see cref="TriviaRotation"/> 按 60 秒 + 前台判定）</summary>
-        private readonly Timer _triviaTimer;
         private bool _timersStoppedForExit;
+        private bool _timersDisposed;
+
+        // ===== 主界面日志：线程安全有界队列 + UI 线程批量刷新（见 Log / FlushLog）=====
+        private const int LogMaxLines = 2000;
+        private const int LogMaxChars = 512 * 1024;
+        private const int LogFlushIntervalMs = 100;
+        private readonly object _logLock = new();
+        private readonly Queue<string> _logLines = new();
+        private int _logTotalChars;
+        private bool _logDirty;
+        private bool _logClosed;
+        private bool _logFlushing;
+        private readonly Timer _logTimer;
+        private int _logFlushScheduled;
+
+        // ===== 引擎告警弹窗：串行化 + 同类合并，避免弹窗风暴、也不向后台线程抛异常 =====
+        private int _engineAlertPumping;
+        private int _engineAlertScheduled;
+        private int _pendingWriteBackAlert;
+        private int _pendingSourceGuardAlert;
+        private string? _pendingWriteBackMessage;
+        private string? _pendingSourceGuardMessage;
 
         // ===== 托盘（加速期间关闭主窗口只是"缩到托盘"，程序与加速照常跑）=====
         /// <summary>
@@ -173,6 +205,8 @@ namespace FlyDisk
         public Form1()
         {
             InitializeComponent();
+            _logTimer = new Timer { Interval = LogFlushIntervalMs };
+            _logTimer.Tick += (s, e) => FlushLog();
             // 页面切换时整块内容区重绘；开双缓冲，避免先露白底再逐块画控件。
             typeof(Control).GetProperty("DoubleBuffered", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?.SetValue(pageHost, true);
@@ -180,7 +214,7 @@ namespace FlyDisk
             // 无边框窗口的图标：标题栏 / 任务栏 / 托盘仍用主题对应的那一枚。
             // PageHeader 需要 Image（不是 Icon），这里转一份位图给它。
             Icon = AppIcon.Current;
-            try { pageHeader.Icon = AppIcon.Current.ToBitmap(); } catch { /* 图标转换失败不影响启动 */ }
+            try { pageHeader.Icon = AppIcon.CurrentBitmap; } catch { /* 图标转换失败不影响启动 */ }
             pageHeader.Text = "FlyDisk";
             pageHeader.SubText = Locale.T("main.subtitle.local");
             pageHeader.Resize += (s, e) => PositionHeaderLanguage();
@@ -230,21 +264,14 @@ namespace FlyDisk
             ApplyDynamicText();   // 导航/语言/按钮文案按当前语言就位（状态栏首次刷新由 Load 负责）
             ShowPage(MainPage.Home);
 
-            _statusTimer = new Timer { Interval = 1000 };
-            _statusTimer.Tick += (s, e) => RefreshStatus();
-            _statusTimer.Start();
-
-            // 主页温度卡片（需求 4）：SMART 读取是 IOCTL，10 秒采样一次，读到的数据给卡片用
-            _smartTimer = new Timer { Interval = 10_000 };
-            _smartTimer.Tick += (s, e) => RefreshSmartInfo();
-            _smartTimer.Start();
-
-            // 主页小知识（需求 5）：每秒一跳；是否切换由 TriviaRotation 按「60 秒 + 前台」决定
-            _triviaTimer = new Timer { Interval = 1000 };
-            _triviaTimer.Tick += (s, e) => TickTrivia();
-            _triviaTimer.Start();
+            // 状态栏 / 主页卡片 / SMART / 小知识合并成一个 1 秒心跳，避免多个 Timer 各占一个消息定时器：
+            // 状态每秒刷、SMART 每 10 拍采样一次（读盘 IOCTL 有毫秒级开销）、小知识每秒判断是否轮换。
+            _heartbeatTimer = new Timer { Interval = 1000 };
+            _heartbeatTimer.Tick += (s, e) => OnHeartbeatTick();
+            _heartbeatTimer.Start();
             Resize += (s, e) => SyncPollingTimers();
             VisibleChanged += (s, e) => SyncPollingTimers();
+            Disposed += (s, e) => StopTimersAndRelease();
             SyncPollingTimers();
             ApplyTriviaState();
 
@@ -260,6 +287,7 @@ namespace FlyDisk
             Locale.SetLanguage(language);
             _config.Language = Locale.Current;
             ConfigService.Save(_config, out _);
+            EngineHostClient.NotifyLanguageInBackground(Locale.Current);
             LocalizationManager.ApplyAll();
         }
 
@@ -402,7 +430,7 @@ namespace FlyDisk
         public void OnThemeModeChanged()
         {
             Icon = AppIcon.Current;
-            try { pageHeader.Icon = AppIcon.Current.ToBitmap(); } catch { /* 图标转换失败不影响 */ }
+            try { pageHeader.Icon = AppIcon.CurrentBitmap; } catch { /* 图标转换失败不影响 */ }
             _tray.Icon = AppIcon.Current;
             ReleaseStaticPageCache();
             UpdateNavSelection();
@@ -645,7 +673,8 @@ namespace FlyDisk
                         Log(Locale.T("main.log.configSaveFailed", themeError));
                     }
                     UIThemeHelper.ApplyThemeMode(_config.ThemeMode);
-                });
+                },
+                () => IsAnyTargetRunning || HasTargetWork);
 
             EmbedPage(body, form);
             host.Controls.Add(body);
@@ -889,8 +918,12 @@ namespace FlyDisk
         private void UpdateSessionCards(CacheStats? stats)
         {
             bool hasCards = _sessions.Count > 0;
-            panelCards.Visible = hasCards;
-            splitterLogCards.Visible = hasCards;   // 没有会话时日志铺满，不留下无意义的拖动条
+            if (_cardsAreaVisible != hasCards)
+            {
+                _cardsAreaVisible = hasCards;
+                panelCards.Visible = hasCards;
+                splitterLogCards.Visible = hasCards;   // 没有会话时日志铺满，不留下无意义的拖动条
+            }
             if (!hasCards)
             {
                 ClearHomeCards();
@@ -921,7 +954,7 @@ namespace FlyDisk
         }
 
         /// <summary>某会话的引擎快照；取不到返回 null（调用方按"不知道"渲染）</summary>
-        private static CacheStats? TrySnapshot(TargetService engine)
+        private static CacheStats? TrySnapshot(IEngineSession engine)
         {
             try { return engine.CreateSnapshot(); }
             catch { return null; }
@@ -1008,63 +1041,69 @@ namespace FlyDisk
         /// <summary>刷新一张卡片：盘 / 温度 / 模式 / 状态 / 命中与读速</summary>
         private void UpdateHomeCard(HomeCard card, Session session, CacheStats? stats)
         {
-            card.Root.SuspendLayout();
-            try
+            // 标签都是固定尺寸（AutoSize=false），改文字/颜色不会影响布局：不再整卡 Suspend/ResumeLayout；
+            // 并且只在值真的变化时才赋值，避免每秒给 5 个标签重复发 OnTextChanged/重绘。
+            SetTextIfChanged(card.Title, "#" + session.Disk.DiskNumber + "  " +
+                (string.IsNullOrWhiteSpace(stats?.DeviceModel) ? session.Disk.Model : stats!.DeviceModel));
+
+            // 温度：SMART 每 10 秒采样一次；读不到就明说"不可读"，不要瞎猜
+            SmartInfo smart = _smartInfo.TryGetValue(session.Engine, out SmartInfo? info) ? info : SmartInfo.Empty;
+            if (smart.Valid && smart.TemperatureCelsius is int celsius)
             {
-                card.Title.Text = "#" + session.Disk.DiskNumber + "  " +
-                    (string.IsNullOrWhiteSpace(stats?.DeviceModel) ? session.Disk.Model : stats!.DeviceModel);
-
-                // 温度：SMART 每 10 秒采样一次；读不到就明说"不可读"，不要瞎猜
-                SmartInfo smart = _smartInfo.TryGetValue(session.Engine, out SmartInfo? info) ? info : SmartInfo.Empty;
-                if (smart.Valid && smart.TemperatureCelsius is int celsius)
-                {
-                    card.Temperature.Text = Locale.T("home.card.temp", celsius);
-                    card.Temperature.ForeColor = celsius >= 55 ? ThemeManager.Palette.DangerText
-                        : celsius >= 50 ? ThemeManager.Palette.WarningText
-                        : ThemeManager.Palette.TextPrimary;
-                }
-                else
-                {
-                    card.Temperature.Text = Locale.T("home.card.tempUnknown");
-                    card.Temperature.ForeColor = ThemeManager.Palette.TextSecondary;
-                }
-
-                card.Mode.Text = Locale.T("home.card.mode") + " " + BuildModeText(stats);
-
-                bool guard = stats?.SourceGuardFaulted == true;
-                string statusText = guard
-                    ? stats!.SourceGuardMessage
-                    : stats?.IsRunning == true
-                        ? Locale.T("home.card.status.running")
-                        : Locale.T("home.card.status.stopped");
-                if (smart.HasBadSectors) statusText += "  " + Locale.T("home.card.badSectors");
-                card.Status.Text = Locale.T("home.card.status") + " " + statusText;
-                card.Status.ForeColor = guard || smart.HasBadSectors
-                    ? ThemeManager.Palette.DangerText
-                    : ThemeManager.Palette.TextPrimary;
-
-                // 读速：按累计读扇区数差分（与检查器同一口径：窗口 ≈1 秒）
-                long sectors = stats?.ReadSectorsTotal ?? 0;
-                int bytesPerSector = stats?.BytesPerSector ?? 512;
-                DateTime now = DateTime.UtcNow;
-                double seconds = Math.Max(0.2, (now - card.PrevSampleAt).TotalSeconds);
-                long delta = Math.Max(0, sectors - card.PrevReadSectors);
-                card.PrevReadSectors = sectors;
-                card.PrevSampleAt = now;
-
-                double mbPerSecond = delta * (double)bytesPerSector / seconds / (1024.0 * 1024.0);
-                string speed = mbPerSecond >= 100 ? mbPerSecond.ToString("0") : mbPerSecond.ToString("0.0");
-                string hit = "—";
-                if (stats != null && stats.ReadCommandsTotal > 0)
-                {
-                    hit = (stats.ReadFullHitCommandsTotal * 100.0 / stats.ReadCommandsTotal).ToString("0.0");
-                }
-                card.Metrics.Text = Locale.T("home.card.metrics", hit, speed);
+                SetTextIfChanged(card.Temperature, Locale.T("home.card.temp", celsius));
+                SetForeColorIfChanged(card.Temperature, celsius >= 55 ? ThemeManager.Palette.DangerText
+                    : celsius >= 50 ? ThemeManager.Palette.WarningText
+                    : ThemeManager.Palette.TextPrimary);
             }
-            finally
+            else
             {
-                card.Root.ResumeLayout();
+                SetTextIfChanged(card.Temperature, Locale.T("home.card.tempUnknown"));
+                SetForeColorIfChanged(card.Temperature, ThemeManager.Palette.TextSecondary);
             }
+
+            SetTextIfChanged(card.Mode, Locale.T("home.card.mode") + " " + BuildModeText(stats));
+
+            bool guard = stats?.SourceGuardFaulted == true;
+            string statusText = guard
+                ? stats!.SourceGuardMessage
+                : stats?.IsRunning == true
+                    ? Locale.T("home.card.status.running")
+                    : Locale.T("home.card.status.stopped");
+            if (smart.HasBadSectors) statusText += "  " + Locale.T("home.card.badSectors");
+            SetTextIfChanged(card.Status, Locale.T("home.card.status") + " " + statusText);
+            SetForeColorIfChanged(card.Status, guard || smart.HasBadSectors
+                ? ThemeManager.Palette.DangerText
+                : ThemeManager.Palette.TextPrimary);
+
+            // 读速：按累计读扇区数差分（与检查器同一口径：窗口 ≈1 秒）
+            long sectors = stats?.ReadSectorsTotal ?? 0;
+            int bytesPerSector = stats?.BytesPerSector ?? 512;
+            DateTime now = DateTime.UtcNow;
+            double seconds = Math.Max(0.2, (now - card.PrevSampleAt).TotalSeconds);
+            long delta = Math.Max(0, sectors - card.PrevReadSectors);
+            card.PrevReadSectors = sectors;
+            card.PrevSampleAt = now;
+
+            double mbPerSecond = delta * (double)bytesPerSector / seconds / (1024.0 * 1024.0);
+            string speed = mbPerSecond >= 100 ? mbPerSecond.ToString("0") : mbPerSecond.ToString("0.0");
+            string hit = "—";
+            if (stats != null && stats.ReadCommandsTotal > 0)
+            {
+                hit = (stats.ReadFullHitCommandsTotal * 100.0 / stats.ReadCommandsTotal).ToString("0.0");
+            }
+            SetTextIfChanged(card.Metrics, Locale.T("home.card.metrics", hit, speed));
+        }
+
+        // 注意：AntdUI.Label / AntdUI.Button 用 new 隐藏了 Text 与 ForeColor（ForeColor 是 Color?），
+        // 必须用 AntdUI.Label 类型访问隐藏属性才能作用到实际绘制；用 Control 基类会写到不参与绘制的基类字段。
+        private static void SetTextIfChanged(AntdUI.Label label, string text)
+        {
+            if (!string.Equals(label.Text, text, StringComparison.Ordinal)) label.Text = text;
+        }
+
+        private static void SetForeColorIfChanged(AntdUI.Label label, Color color)
+        {
+            if (label.ForeColor != color) label.ForeColor = color;
         }
 
         /// <summary>清空卡片（会话停止 / 重建前）</summary>
@@ -1080,8 +1119,8 @@ namespace FlyDisk
             // SMART 缓存里已经不存在的引擎也一并丢掉，避免会话反复启停后无限增长
             if (_smartInfo.Count > 0)
             {
-                var alive = new HashSet<TargetService>(_sessions.ConvertAll(s => s.Engine));
-                foreach (TargetService engine in _smartInfo.Keys.ToList())
+                var alive = new HashSet<IEngineSession>(_sessions.ConvertAll(s => s.Engine));
+                foreach (IEngineSession engine in _smartInfo.Keys.ToList())
                 {
                     if (!alive.Contains(engine)) _smartInfo.Remove(engine);
                 }
@@ -1102,29 +1141,48 @@ namespace FlyDisk
         /// </summary>
         private async void RefreshSmartInfo()
         {
-            if (_sessions.Count == 0) return;
+            if (_timersStoppedForExit || IsDisposed) return;
+            if (Interlocked.Exchange(ref _smartBusy, 1) != 0) return;
 
-            foreach (Session session in _sessions.ToArray())
+            try
             {
-                TargetService engine = session.Engine;
-                try
+                if (_sessions.Count == 0) return;
+                Session[] sessions = _sessions.ToArray();
+                foreach (Session session in sessions)
                 {
-                    byte[] page = await Task.Run(() =>
+                    if (_timersStoppedForExit || IsDisposed) return;
+                    IEngineSession engine = session.Engine;
+                    try
                     {
-                        engine.TryReadSmartPage(out byte[] data);
-                        return data;
-                    });
+                        byte[] page = await Task.Run(() =>
+                        {
+                            engine.TryReadSmartPage(out byte[] data);
+                            return data ?? Array.Empty<byte>();
+                        });
 
-                    _smartInfo[engine] = page.Length > 0 ? SmartInfoReader.Parse(page) : SmartInfo.Empty;
+                        // 采样期间会话可能已停止/移除：结果只写回仍存在的引擎，避免缓存字典残留旧会话。
+                        if (_timersStoppedForExit || IsDisposed) return;
+                        if (!_sessions.Exists(s => ReferenceEquals(s.Engine, engine))) continue;
+                        _smartInfo[engine] = page.Length > 0 ? SmartInfoReader.Parse(page) : SmartInfo.Empty;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!_timersStoppedForExit && !IsDisposed &&
+                            _sessions.Exists(s => ReferenceEquals(s.Engine, engine)))
+                        {
+                            _smartInfo[engine] = SmartInfo.Empty;
+                        }
+                        LogService.DebugFile($"读 SMART 失败（已忽略，卡片显示不可读）：{ex.Message}");
+                    }
                 }
-                catch (Exception ex)
-                {
-                    _smartInfo[engine] = SmartInfo.Empty;
-                    LogService.DebugFile($"读 SMART 失败（已忽略，卡片显示不可读）：{ex.Message}");
-                }
+
+                // 采样完立即重画，不必等下一个 1 秒节拍
+                if (!_timersStoppedForExit && !IsDisposed && IsHandleCreated) RefreshStatus();
             }
-
-            RefreshStatus();   // 采样完立即重画，不必等下一个 1 秒节拍
+            finally
+            {
+                Interlocked.Exchange(ref _smartBusy, 0);
+            }
         }
 
         #endregion
@@ -1163,6 +1221,25 @@ namespace FlyDisk
             {
                 lblTriviaBody.Text = text;
             }
+        }
+
+        /// <summary>
+        /// 1 秒心跳统一入口：状态栏/卡片每秒；SMART 每 10 拍；小知识每秒判断是否轮换。
+        /// 隐藏/最小化时由 <see cref="SyncPollingTimers"/> 停表，恢复后继续；退出时不再启动。
+        /// </summary>
+        private void OnHeartbeatTick()
+        {
+            if (_timersStoppedForExit || IsDisposed) return;
+
+            RefreshStatus();
+
+            if (++_heartbeatTicks >= SmartSampleEveryTicks)
+            {
+                _heartbeatTicks = 0;
+                RefreshSmartInfo();
+            }
+
+            TickTrivia();
         }
 
         #endregion
@@ -1330,6 +1407,7 @@ namespace FlyDisk
             // 统一外观：遍历整棵控件树，给 AntdUI 控件 / 带 ui:* 角色的容器上色、圆角、字体。
             UIThemeHelper.Apply(this);
             UpdateNavSelection();
+            TryAttachExistingHostSessions();
 
             // 侧栏「机械硬盘小知识」卡片：填满"关于"按钮以下的剩余空间（窗口越高，卡片越大、文字越多）
             navRail.Resize += (s, e) => LayoutNavBottom();
@@ -1696,10 +1774,19 @@ namespace FlyDisk
         private Session CreateSession(PhysicalDiskInfo disk, int index)
         {
             DiskConfig config = BuildSessionConfig(disk, index);
-            var engine = new TargetService(config);
+            // W14：引擎默认运行在独立 EngineHost 进程（服务/受监护子进程），UI 通过 IPC 代理控制；
+            // 找不到宿主可执行文件时回退同进程 TargetService（旧环境可用）。
+            IEngineSession engine = EngineHostClient.CreateSession(config, disk);
+            AttachSessionEvents(engine);
+            return new Session { Disk = disk, Config = config, Engine = engine };
+        }
 
+        /// <summary>把引擎事件接到主界面日志/告警；本机会话与 EngineHost 远程代理共用。</summary>
+        private void AttachSessionEvents(IEngineSession engine)
+        {
             // 发起程序登录（iSCSI 连接成功）：引擎在工作线程上抛事件，这里直接交给 Log——
-            // Log 自身会切回 UI 线程（InvokeRequired），且文案在 UI 侧现取（Locale.T），跟随当前语言。
+            // Log 只写入线程安全有界队列（不阻塞后台线程），由 UI 线程定时批量刷新日志框；
+            // 文案在回调里现取（Locale.T），跟随当前语言。
             engine.OnInitiatorConnected += (initiator, endpoint) =>
                 Log(Locale.T("main.log.iscsiConnected", initiator, endpoint));
             // 手动挂载模式下克隆盘检查发现问题时，由引擎抛已本地化的说明，这里写进主日志。
@@ -1710,14 +1797,7 @@ namespace FlyDisk
             engine.OnWriteBackDegraded += message =>
             {
                 Log(message);
-                if (IsHandleCreated && !IsDisposed)
-                {
-                    BeginInvoke(new Action(() =>
-                    {
-                        if (IsDisposed) return;
-                        Dialogs.Fail(this, Locale.T("dialog.writebackDegraded"), message);
-                    }));
-                }
+                QueueEngineAlert(writeBack: true, message);
             };
 
             // 双写守卫：引擎已在后台冻结写路径；这里负责把“立即停止加速”明确告诉用户。
@@ -1725,17 +1805,46 @@ namespace FlyDisk
             engine.OnSourceGuardFault += message =>
             {
                 Log(message);
-                if (IsHandleCreated && !IsDisposed)
-                {
-                    BeginInvoke(new Action(() =>
-                    {
-                        if (IsDisposed) return;
-                        Dialogs.Fail(this, Locale.T("dialog.sourceGuard"), message);
-                    }));
-                }
+                QueueEngineAlert(writeBack: false, message);
             };
+        }
 
-            return new Session { Disk = disk, Config = config, Engine = engine };
+        /// <summary>
+        /// W14：UI 崩溃/退出后重新打开时，重新附着 EngineHost 中仍在运行的会话。
+        /// 没有宿主/没有会话时静默返回；查询只尝试连接已有管道，不会主动拉起新宿主。
+        /// </summary>
+        private void TryAttachExistingHostSessions()
+        {
+            if (EngineHostClient.IsLocalEngineForced) return;
+            try
+            {
+                List<SessionDescriptorWire> existing = EngineHostClient.TryListExistingSessions();
+                if (existing.Count == 0) return;
+                int attached = 0;
+                foreach (SessionDescriptorWire descriptor in existing)
+                {
+                    try
+                    {
+                        RemoteEngineSession engine = RemoteEngineSession.FromDescriptor(descriptor);
+                        PhysicalDiskInfo disk = descriptor.Disk.ToPhysicalDiskInfo();
+                        AttachSessionEvents(engine);
+                        _sessions.Add(new Session { Disk = disk, Config = engine.Config, Engine = engine });
+                        attached++;
+                    }
+                    catch (Exception ex)
+                    {
+                        LogService.DebugFile($"重新附着 EngineHost 会话失败（{descriptor.SessionId}）：{ex.Message}");
+                    }
+                }
+                if (attached > 0)
+                {
+                    Log(Locale.T("main.log.attachedHostSessions", attached));
+                }
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"查询 EngineHost 既有会话失败（已忽略）：{ex.Message}");
+            }
         }
 
         /// <summary>
@@ -2644,7 +2753,7 @@ namespace FlyDisk
         /// 真异常（例如 L2 初始化失败、克隆盘检查不通过）直接上抛，由编排层按类型分流。
         /// </summary>
         private async Task<(bool ok, string failure)> StartTargetCore(
-            TargetService engine, PhysicalDiskInfo target, bool allowOnlineLedger, bool ledgerTrustConfirmed)
+            IEngineSession engine, PhysicalDiskInfo target, bool allowOnlineLedger, bool ledgerTrustConfirmed)
         {
             EngineResult result = await Task.Run(() =>
                 engine.Start(target, allowOnlineLedger, ledgerTrustConfirmed));
@@ -2679,7 +2788,7 @@ namespace FlyDisk
         /// 清理不能被"卷上还在写"挡住（否则"全成或全不成"会退化成"停不下来"）。
         /// </param>
         /// <returns>停下来了返回 (true, 空串)；否则 (false, 最后一次错误)</returns>
-        private async Task<(bool ok, string error)> StopEngineWithRetryAsync(TargetService engine,
+        private async Task<(bool ok, string error)> StopEngineWithRetryAsync(IEngineSession engine,
             bool verifyVolumes = true)
         {
             string error = string.Empty;
@@ -2735,7 +2844,7 @@ namespace FlyDisk
                         _stopRoundCount = p.RoundCount;
                         try
                         {
-                            if (IsHandleCreated) BeginInvoke(new Action(RefreshStatus));
+                            if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(RefreshStatus));
                         }
                         catch { }
                     };
@@ -3202,7 +3311,7 @@ namespace FlyDisk
         /// 走不到这里）；关着就提示到「iSCSI 发起程序」手动挂。
         /// 最后统一补一句**位置说明**：盘不会出现在系统「网络」位置——用户常去那儿找盘，找不到会以为加速失败。
         /// </summary>
-        private void LogAutoMountResult(TargetService engine, bool isPrimary)
+        private void LogAutoMountResult(IEngineSession engine, bool isPrimary)
         {
             Log(engine.Config.EnableAutoIscsiLogin
                 ? Locale.T("main.log.iscsiAutoMounted")
@@ -3213,35 +3322,244 @@ namespace FlyDisk
             if (isPrimary) Log(Locale.T("main.log.diskPlacementHint"));
         }
 
+        /// <summary>
+        /// 主界面日志：**任意线程可调用、不阻塞、不碰控件**。
+        ///
+        /// 以前在后台线程里用 txtLog.BeginInvoke(Log) 逐条切回 UI 线程，且每次把整个 txtLog.Text
+        /// 取出来拼接再写回——日志越多越慢（O(n²)），且文本无限增长。现在：
+        /// * 只往线程安全的有界队列里追加（最多 2000 行或 512 KiB，超出丢最旧）；
+        /// * UI 线程用 100ms 定时器批量把**保留的整段日志**刷进 txtLog（文本本身也被同一上限约束）；
+        /// * Form1 关闭/释放后直接丢弃，不再访问任何控件；BeginInvoke 全有 IsDisposed/IsHandleCreated/try-catch 保护。
+        /// 必须异步（不能同步 Invoke）：日志的调用方有 iSCSI 目标端的登录线程——
+        /// 它在登录握手中间回调（Target_OnAuthorizationRequest → OnInitiatorConnected → 这里），
+        /// 而"启动加速"是同步跑在 UI 线程上的：UI 线程正卡在 LoginIScsiTargetW 等登录应答。
+        /// 同步 Invoke 会让登录线程等 UI 线程、UI 线程等登录应答 —— 双向死锁。
+        /// </summary>
         private void Log(string message)
         {
-            if (txtLog.InvokeRequired)
-            {
-                // **必须异步**（BeginInvoke 而非 Invoke）：日志的调用方有 iSCSI 目标端的登录线程——
-                // 它在登录握手中间回调（Target_OnAuthorizationRequest → OnInitiatorConnected → 这里），
-                // 而"启动加速"是同步跑在 UI 线程上的：UI 线程正卡在 LoginIScsiTargetW 等登录应答。
-                // 用同步 Invoke 会让登录线程等 UI 线程、UI 线程等登录应答 —— 双向死锁，
-                // 直到发起端内部登录超时（rc=0xEFFF0012）才解开（现象：卡很久 + 看不到盘）。
-                txtLog.BeginInvoke(new Action<string>(Log), message);
-                return;
-            }
+            if (message == null || _logClosed) return;
 
             // 日志框是**普通 TextBox**：它只认 \r\n 为换行，单独一个 \n 会被吞掉（文字挤在一行）。
             // 而语言字典里的多行文案写作 "\n"（JSON 转义），所以在这里统一归一化到 Environment.NewLine。
             string normalized = message.Replace("\r\n", "\n").Replace('\r', '\n')
                                        .Replace("\n", Environment.NewLine);
+            string line = $"[{DateTime.Now:HH:mm:ss}] {normalized}";
+            if (line.Length > LogMaxChars)
+            {
+                line = line.Substring(0, LogMaxChars - 3) + "...";
+            }
 
-            // AntdUI.Input 没有 AppendText：拼 Text 后把插入点放到末尾，AutoScroll=true 会跟到底部。
-            string line = $"[{DateTime.Now:HH:mm:ss}] {normalized}{Environment.NewLine}";
-            txtLog.Text = (txtLog.Text ?? string.Empty) + line;
-            txtLog.SelectionStart = (txtLog.Text ?? string.Empty).Length;
-            txtLog.SelectionLength = 0;
+            lock (_logLock)
+            {
+                if (_logClosed) return;
+                _logLines.Enqueue(line);
+                _logTotalChars += line.Length + Environment.NewLine.Length;
+                while (_logLines.Count > 1 && (_logLines.Count > LogMaxLines || _logTotalChars > LogMaxChars))
+                {
+                    string dropped = _logLines.Dequeue();
+                    _logTotalChars -= dropped.Length + Environment.NewLine.Length;
+                }
+                _logDirty = true;
+            }
+
+            RequestLogFlush();
+        }
+
+        /// <summary>请求 UI 线程在下一个 100ms 拍批量刷新日志；后台线程只投递一次 BeginInvoke（合并）。</summary>
+        private void RequestLogFlush()
+        {
+            if (_logClosed || IsDisposed) return;
+            if (!IsHandleCreated) return;   // 句柄还没建好：队列先留着，显示/OnHandleCreated 时再刷
+
+            if (!InvokeRequired)
+            {
+                EnsureLogFlush();
+                return;
+            }
+
+            if (Interlocked.Exchange(ref _logFlushScheduled, 1) != 0) return;
+            try
+            {
+                BeginInvoke(new Action(OnLogFlushRequested));
+            }
+            catch
+            {
+                // 窗体正在关闭/句柄销毁：不向后台线程抛异常，清掉标记即可
+                Interlocked.Exchange(ref _logFlushScheduled, 0);
+            }
+        }
+
+        private void OnLogFlushRequested()
+        {
+            Interlocked.Exchange(ref _logFlushScheduled, 0);
+            EnsureLogFlush();
+        }
+
+        private void EnsureLogFlush()
+        {
+            if (_logClosed || _timersDisposed || IsDisposed || !IsHandleCreated) return;
+            // 隐藏/最小化时先攒着，恢复显示时由 SyncPollingTimers 补刷（不在不可见窗口上做无谓重绘）
+            if (!Visible || WindowState == FormWindowState.Minimized) return;
+            bool pending;
+            lock (_logLock) pending = _logDirty && _logLines.Count > 0;
+            if (!pending) return;
+            if (!_logTimer.Enabled) _logTimer.Start();
+        }
+
+        /// <summary>UI 线程批量刷新：把队列里保留的日志一次性写进 txtLog（有界、避免 O(n²) 逐条拼接）。</summary>
+        private void FlushLog()
+        {
+            if (_logClosed || _timersDisposed || IsDisposed || !IsHandleCreated || txtLog.IsDisposed)
+            {
+                if (!_timersDisposed)
+                {
+                    try { _logTimer.Stop(); } catch { }
+                }
+                return;
+            }
+            if (_logFlushing) return;
+            _logFlushing = true;
+            try
+            {
+                string text;
+                lock (_logLock)
+                {
+                    if (!_logDirty || _logLines.Count == 0)
+                    {
+                        _logTimer.Stop();
+                        return;
+                    }
+                    _logDirty = false;
+                    var sb = new StringBuilder(_logTotalChars + _logLines.Count);
+                    foreach (string line in _logLines)
+                    {
+                        sb.Append(line).Append(Environment.NewLine);
+                    }
+                    text = sb.ToString();
+                }
+
+                if (!string.Equals(txtLog.Text ?? string.Empty, text, StringComparison.Ordinal))
+                {
+                    // AntdUI.Input 没有 AppendText：整段写回后把插入点放到末尾，AutoScroll=true 会跟到底部。
+                    txtLog.Text = text;
+                    txtLog.SelectionStart = text.Length;
+                    txtLog.SelectionLength = 0;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("FlushLog failed: " + ex);
+            }
+            finally
+            {
+                _logFlushing = false;
+                bool hasMore;
+                lock (_logLock) hasMore = _logDirty;
+                if (!hasMore && !_timersDisposed)
+                {
+                    try { _logTimer.Stop(); } catch { }
+                }
+            }
+        }
+
+        // ===== 引擎告警弹窗（串行化 + 同类合并）=====
+
+        /// <summary>
+        /// 后台线程上的引擎告警入口：先入队（同类只保留最新一条消息），再在 UI 线程串行弹窗。
+        /// 同一时刻最多一个告警对话框；弹窗期间到达的同类告警合并为一次后续弹窗（不漏报、不风暴）。
+        /// 任何 BeginInvoke / 弹窗异常都不会抛回引擎线程。
+        /// </summary>
+        private void QueueEngineAlert(bool writeBack, string message)
+        {
+            if (writeBack)
+            {
+                Volatile.Write(ref _pendingWriteBackMessage, message);
+                Interlocked.Exchange(ref _pendingWriteBackAlert, 1);
+            }
+            else
+            {
+                Volatile.Write(ref _pendingSourceGuardMessage, message);
+                Interlocked.Exchange(ref _pendingSourceGuardAlert, 1);
+            }
+
+            if (Volatile.Read(ref _engineAlertPumping) == 0) ScheduleEngineAlertPump();
+        }
+
+        private void ScheduleEngineAlertPump()
+        {
+            if (_timersStoppedForExit || _logClosed || IsDisposed || !IsHandleCreated) return;
+            if (Interlocked.Exchange(ref _engineAlertScheduled, 1) != 0) return;
+
+            // 统一异步投递到 UI 线程再弹窗（与原实现一致）：即使事件恰好来自 UI 线程，
+            // 也不在引擎回调栈里同步弹模态框、避免重入/死锁；BeginInvoke 失败只吞掉，不向引擎线程抛。
+            try
+            {
+                BeginInvoke(new Action(OnEngineAlertPumpRequested));
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _engineAlertScheduled, 0);
+            }
+        }
+
+        private void OnEngineAlertPumpRequested()
+        {
+            Interlocked.Exchange(ref _engineAlertScheduled, 0);
+            PumpEngineAlerts();
+        }
+
+        private void PumpEngineAlerts()
+        {
+            if (_timersStoppedForExit || _logClosed || IsDisposed) return;
+            if (Interlocked.Exchange(ref _engineAlertPumping, 1) != 0) return;
+            try
+            {
+                while (!_timersStoppedForExit && !_logClosed && !IsDisposed)
+                {
+                    if (Volatile.Read(ref _pendingWriteBackAlert) != 0)
+                    {
+                        Interlocked.Exchange(ref _pendingWriteBackAlert, 0);
+                        string message = Volatile.Read(ref _pendingWriteBackMessage) ?? string.Empty;
+                        Dialogs.Fail(this, Locale.T("dialog.writebackDegraded"), message);
+                        continue;
+                    }
+                    if (Volatile.Read(ref _pendingSourceGuardAlert) != 0)
+                    {
+                        Interlocked.Exchange(ref _pendingSourceGuardAlert, 0);
+                        string message = Volatile.Read(ref _pendingSourceGuardMessage) ?? string.Empty;
+                        Dialogs.Fail(this, Locale.T("dialog.sourceGuard"), message);
+                        continue;
+                    }
+                    break;
+                }
+            }
+            catch (Exception ex)
+            {
+                // 弹窗本身失败也不能把异常抛回引擎线程
+                LogService.DebugFile($"引擎告警弹窗失败：{ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _engineAlertPumping, 0);
+                // 收尾缝隙里可能又有新告警（之前看到 pumping=1 没投递）：补投一次，确保不漏报。
+                if (!_timersStoppedForExit && !_logClosed && !IsDisposed &&
+                    (Volatile.Read(ref _pendingWriteBackAlert) != 0 ||
+                     Volatile.Read(ref _pendingSourceGuardAlert) != 0))
+                {
+                    ScheduleEngineAlertPump();
+                }
+            }
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
             WindowCorners.Apply(this);
+            EnsureLogFlush();
+            if (Volatile.Read(ref _pendingWriteBackAlert) != 0 || Volatile.Read(ref _pendingSourceGuardAlert) != 0)
+            {
+                ScheduleEngineAlertPump();
+            }
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -3258,9 +3576,9 @@ namespace FlyDisk
             }
 
             _timersStoppedForExit = true;
-            _statusTimer.Stop();   // 先停状态节拍，避免收尾途中排队的刷新读到已释放的引擎对象
-            _smartTimer.Stop();    // SMART 采样也要停：它读的是即将释放的引擎句柄
-            _triviaTimer.Stop();
+            _logClosed = true;     // 关闭后日志只丢不写控件：后台登录线程/异步回调仍可能继续调 Log
+            _heartbeatTimer.Stop();   // 先停节拍，避免收尾途中排队的刷新读到已释放的引擎对象
+            _logTimer.Stop();
 
             // 关机 / 重启 / 注销：用户走不到"先点停止加速、再关窗口"那条路（Windows 直接关窗口），
             // 这里补一次收尾。发起程序登不出去时仍中止服务；只有在途 IO 已结束且 L2 无故障才提交账本，
@@ -3285,21 +3603,33 @@ namespace FlyDisk
         /// </summary>
         private void SyncPollingTimers()
         {
-            if (_timersStoppedForExit || IsDisposed) return;
+            if (_timersStoppedForExit || _timersDisposed || IsDisposed) return;
             bool run = Visible && WindowState != FormWindowState.Minimized;
             if (!run) ReleaseStaticPageCache();
-            Timer[] timers = { _statusTimer, _smartTimer, _triviaTimer };
-            foreach (Timer timer in timers)
+            if (run)
             {
-                if (run)
-                {
-                    if (!timer.Enabled) timer.Start();
-                }
-                else if (timer.Enabled)
-                {
-                    timer.Stop();
-                }
+                if (!_heartbeatTimer.Enabled) _heartbeatTimer.Start();
+                EnsureLogFlush();   // 隐藏/最小化期间攒下的日志在恢复显示时补刷
             }
+            else
+            {
+                if (_heartbeatTimer.Enabled) _heartbeatTimer.Stop();
+                if (_logTimer.Enabled) _logTimer.Stop();
+            }
+        }
+
+        /// <summary>退出/释放时停掉并释放本窗体的定时器（OnFormClosed 与 Disposed 事件都会调用，幂等）。</summary>
+        private void StopTimersAndRelease()
+        {
+            _timersStoppedForExit = true;
+            _logClosed = true;
+            if (_timersDisposed) return;
+            _timersDisposed = true;
+
+            try { _heartbeatTimer.Stop(); } catch { }
+            try { _logTimer.Stop(); } catch { }
+            try { _heartbeatTimer.Dispose(); } catch { }
+            try { _logTimer.Dispose(); } catch { }
         }
 
         /// <summary>把主窗口从托盘叫回来（单击托盘图标；或第二个实例请我们到前台）</summary>
@@ -3335,6 +3665,7 @@ namespace FlyDisk
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            StopTimersAndRelease();
             ReleaseStaticPageCache();
             _tray.Dispose();   // Dispose 会一并把图标从通知区撤掉：进程退出后不该残留一个点不动的死图标
             _inspector?.Dispose();

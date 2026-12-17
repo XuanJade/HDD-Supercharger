@@ -88,12 +88,14 @@ namespace FlyDisk
         private readonly Dictionary<string, int> _l2CacheDiskByTarget = new(StringComparer.Ordinal);
 
         /// <summary>
-        /// 承载分页文件（pagefile.sys）的物理盘号集合，用于拦下"拿分页文件所在盘去加速"——
-        /// 整盘脱机会让内核换页失败、当场蓝屏（KERNEL_DATA_INPAGE_ERROR 0x7A）。
-        /// **一次性算好**：<see cref="BlockReasons"/> 要对清单里每块盘判一次，若在循环里各调一次
-        /// <see cref="PhysicalDiskHandle.GetPageFileDiskNumbers"/> 就成了"每块盘各扫一遍全机卷"的重复探测。
+        /// 构造时一次性捕获的磁盘环境快照（系统盘 / 本程序所在盘 / 分页文件所在盘）。
+        ///
+        /// <see cref="BaseBlockReasons"/> 要对清单里每块盘判一次；若在循环里逐盘调
+        /// <see cref="PhysicalDiskHandle.GetSystemDiskNumber"/> / <see cref="PhysicalDiskHandle.GetProgramDiskNumber"/>
+        /// / <see cref="PhysicalDiskHandle.GetPageFileDiskNumbers"/>，就成了"每块盘各扫一遍全机卷"的重复探测。
+        /// 快照只在本次对话框生命周期内有效，不跨操作缓存（用户改了分页文件配置后下次打开即生效）。
         /// </summary>
-        private readonly HashSet<int> _pageFileDiskNumbers = new();
+        private readonly DiskEnvironmentSnapshot _diskEnvironment = new(-1, -1);
 
         /// <summary>列表为空时的文案键（按过滤条件给不同空态说法）</summary>
         private string _emptyTextKey = "selectDisk.noDisks";
@@ -207,7 +209,7 @@ namespace FlyDisk
                 if (pair.Value >= 0 && !string.IsNullOrEmpty(pair.Key)) _l2CacheDiskByTarget[pair.Key] = pair.Value;
             }
             // offlineOnly（重新联机）模式下用不到，但算一次也无妨：分页文件盘恰恰是最该联机回来的那块
-            _pageFileDiskNumbers = PhysicalDiskHandle.GetPageFileDiskNumbers();
+            _diskEnvironment = PhysicalDiskHandle.CaptureDiskEnvironment();
 
             for (int i = 0; i < disks.Count; i++)
             {
@@ -218,7 +220,7 @@ namespace FlyDisk
                 // 系统盘恰恰是最需要联机回来的那块；占用查询本来就不是加速。
                 List<string> baseReasons = offlineOnly || occupancyMode
                     ? new List<string>()
-                    : BaseBlockReasons(info, _pageFileDiskNumbers);
+                    : BaseBlockReasons(info, _diskEnvironment);
 
                 List<DetailLine> detail = BuildLocalDetail(info, baseReasons, showAccelerationHints: multiSelect);
                 if (offlineOnly)
@@ -416,9 +418,10 @@ namespace FlyDisk
         ///
         /// 系统盘 / 程序盘 / 分页文件盘三者与引擎启动校验、L2 校验/修复共用
         /// <see cref="PhysicalDiskHandle.DescribeTargetDiskBlockReason"/> 的同一条判据
-        /// （<paramref name="pageFileDiskNumbers"/> 由调用方一次性算好再传进来，避免逐盘重复全机扫描）。
+        /// （<paramref name="environment"/> 由调用方一次性捕获再传进来，避免逐盘重复全机扫描；
+        /// 判定顺序与文案与原逐项查询完全一致）。
         /// </summary>
-        private static List<string> BaseBlockReasons(PhysicalDiskInfo info, HashSet<int> pageFileDiskNumbers)
+        private static List<string> BaseBlockReasons(PhysicalDiskInfo info, DiskEnvironmentSnapshot environment)
         {
             var reasons = new List<string>();
 
@@ -427,15 +430,15 @@ namespace FlyDisk
             if (!PhysicalDiskHandle.HasStableIdentity(info))
                 reasons.Add(Locale.T("selectDisk.reason.noStableIdentity"));
 
-            int system = PhysicalDiskHandle.GetSystemDiskNumber();
+            int system = environment.SystemDiskNumber;
             if (system >= 0 && info.DiskNumber == system)
                 reasons.Add(Locale.T("selectDisk.reason.systemDisk"));
 
-            int program = PhysicalDiskHandle.GetProgramDiskNumber();
+            int program = environment.ProgramDiskNumber;
             if (program >= 0 && info.DiskNumber == program)
                 reasons.Add(Locale.T("selectDisk.reason.programDisk"));
 
-            if (pageFileDiskNumbers.Contains(info.DiskNumber))
+            if (environment.PageFileDiskNumbers.Contains(info.DiskNumber))
                 reasons.Add(Locale.T("selectDisk.reason.pageFile"));
 
             return reasons;

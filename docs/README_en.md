@@ -147,7 +147,7 @@ The Chinese [5-minute tutorial](教程_5分钟上手.md) has the same steps with
 - **Game anti-cheat**: there is a very small theoretical risk. Verify with a throwaway account for at least a week of intensive play before using it on an account you care about.
 - **Administrator rights required** (the exe manifest declares `requireAdministrator`).
 - **L2 disk boundary**: with L2 the disk stays offline after stop; manual re-online, another PC, or a dual-boot OS can make the cache stale. Verify L2 before trusting it.
-- **Local iSCSI has no authentication yet** (W8.4 not done): any local process could connect to the loopback target. Use only on a trusted single-user machine.
+- **Local iSCSI enforces CHAP authentication** (W8.4): the target accepts only user name `FlyDisk` + a random 16-character key. The key is generated on the first acceleration start and can be viewed, copied or reset in "Settings → Local iSCSI access key…". It is encrypted with Windows DPAPI (local machine) at `%ProgramData%\FlyDisk\iscsi-chap.dat`, readable only by Administrators and SYSTEM, and is **never written to logs or diagnostic reports**. If you turn automatic login off and mount manually, tick "Enable CHAP log-on" in the iSCSI Initiator's "Advanced…" dialog and enter that user name and key.
 - **Not supported**: system disk, program disk, page-file disk, disks without a stable identity. 4Kn / 520 / 528-byte sectors and SMR drives are not fully validated yet.
 - **Sequential writes do not beat the source disk.** Expect gains in random I/O and hot-data access, not higher numbers across the board.
 - **Close programs holding files before stopping**; the stop gate locks the clone volumes and refuses busy stops.

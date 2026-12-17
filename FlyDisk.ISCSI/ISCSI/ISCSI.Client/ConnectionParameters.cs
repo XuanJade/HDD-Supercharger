@@ -18,6 +18,18 @@ namespace ISCSI.Client
         public int InitiatorMaxRecvDataSegmentLength = ISCSIClient.DeclaredParameters.MaxRecvDataSegmentLength;
         public int TargetMaxRecvDataSegmentLength = DefaultParameters.Connection.MaxRecvDataSegmentLength;
 
+        // FlyDisk 增量（W8.4）：可选 CHAP 凭据（仅内存保存，不落日志；默认 null 表示不认证）
+        public string ChapUsername;
+        public string ChapSecret;
+
+        public bool HasChapCredentials
+        {
+            get
+            {
+                return !String.IsNullOrEmpty(ChapUsername) && !String.IsNullOrEmpty(ChapSecret);
+            }
+        }
+
         public bool StatusNumberingStarted;
         public uint ExpStatSN;
 

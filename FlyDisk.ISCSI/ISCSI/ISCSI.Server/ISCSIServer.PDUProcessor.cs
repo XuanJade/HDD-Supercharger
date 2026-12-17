@@ -64,7 +64,8 @@ namespace ISCSI.Server
                     string loginIdentifier = String.Format("ISID={0},TSIH={1},CID={2}", request.ISID.ToString("x"), request.TSIH.ToString("x"), request.CID.ToString("x"));
                     Log(Severity.Verbose, "[{0}] Login Request, current stage: {1}, next stage: {2}, parameters: {3}", loginIdentifier, request.CurrentStage, request.NextStage, FormatNullDelimitedText(request.LoginParametersText));
                     LoginResponsePDU response = GetLoginResponsePDU(request, state.ConnectionParameters);
-                    if (state.Session != null && state.Session.IsFullFeaturePhase)
+                    // FlyDisk 增量（W8.4）：以“本连接”完成登录为准（多连接会话时避免第二条连接在 CHAP 未完成前就被登记）
+                    if (state.Session != null && state.ConnectionParameters.IsFullFeaturePhase)
                     {
                         m_connectionManager.AddConnection(state);
                     }
@@ -204,12 +205,30 @@ namespace ISCSI.Server
 
         private static string FormatNullDelimitedText(string text)
         {
-            string result = String.Join(", ", text.Split('\0'));
-            if (result.EndsWith(", "))
+            // FlyDisk 增量（W8.4）：CHAP_C（挑战）与 CHAP_R（响应）不落日志；CHAP_I 为挑战标识符，一并脱敏
+            string[] entries = text.Split('\0');
+            List<string> parts = new List<string>(entries.Length);
+            foreach (string entry in entries)
             {
-                result = result.Remove(result.Length - 2);
+                if (entry.Length == 0)
+                {
+                    continue;
+                }
+                int separatorIndex = entry.IndexOf('=');
+                if (separatorIndex >= 0)
+                {
+                    string key = entry.Substring(0, separatorIndex);
+                    if (String.Equals(key, "CHAP_C", StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(key, "CHAP_R", StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(key, "CHAP_I", StringComparison.OrdinalIgnoreCase))
+                    {
+                        parts.Add(key + "=<redacted>");
+                        continue;
+                    }
+                }
+                parts.Add(entry);
             }
-            return result;
+            return String.Join(", ", parts);
         }
     }
 }

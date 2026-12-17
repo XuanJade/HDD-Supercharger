@@ -35,7 +35,6 @@ namespace FlyDisk
         private const double EaseRate = 24d;
 
         private AntdUI.Button? _selected;
-        private AntdUI.Button? _previous;
         private IDisposable? _animation;
         private float _y;
         private float _h;
@@ -53,13 +52,12 @@ namespace FlyDisk
         {
             if (ReferenceEquals(_selected, button) && _hasIndicator) return;
 
-            AntdUI.Button? old = _selected;
             _selected = button;
             if (button == null || button.IsDisposed)
             {
                 StopAnimation(snap: false);
-                _previous = null;
                 _hasIndicator = false;
+                ResetTextColors();
                 Invalidate();
                 return;
             }
@@ -72,17 +70,13 @@ namespace FlyDisk
                 _y = _targetY;
                 _h = _targetH;
                 _hasIndicator = true;
-                _previous = null;
-                SetButtonTextColor(button, active: true);
-                if (old != null && !old.IsDisposed) SetButtonTextColor(old, active: false);
+                FinishTextColors();
                 Invalidate();
                 return;
             }
 
             // 高亮胶囊还在移动时，让新旧两项文字都保持可读：
             // 胶囊压住谁谁就用白字，离开后恢复正文色；动画结束再收口成新选中项白字。
-            _previous = old;
-            if (!ReferenceEquals(_previous, button)) SetButtonTextColor(button, active: false);
             _hasIndicator = true;
             UpdateTextColors();
             if (_animation == null) _animation = UiAnimationClock.Shared.Subscribe(OnFrame);
@@ -91,29 +85,45 @@ namespace FlyDisk
 
         private void SetButtonTextColor(AntdUI.Button button, bool active)
         {
+            if (button.IsDisposed) return;
             Color color = active ? Color.White : ThemeManager.Palette.TextPrimary;
             if (button.ForeColor != color) button.ForeColor = color;
         }
 
+        /// <summary>
+        /// 按胶囊**当前**位置刷新所有导航项文字色（白色 = 被胶囊压住）。
+        /// 必须遍历全部导航项而不是只看"当前/上一次"两项：快速连续切页时旧动画可能被打断，
+        /// 上一轮留下白字的项不在 _selected 里，只刷两项会永远残留白字。
+        /// </summary>
         private void UpdateTextColors()
         {
-            if (_selected == null || _selected.IsDisposed) return;
             float center = _y + _h / 2f;
-            SetButtonTextColor(_selected, center >= _selected.Top && center <= _selected.Bottom);
-            if (_previous != null && !_previous.IsDisposed && !ReferenceEquals(_previous, _selected))
+            foreach (Control child in Controls)
             {
-                SetButtonTextColor(_previous, center >= _previous.Top && center <= _previous.Bottom);
+                if (child is not AntdUI.Button button) continue;
+                bool active = _hasIndicator && center >= button.Top && center <= button.Bottom;
+                SetButtonTextColor(button, active);
             }
         }
 
+        /// <summary>动画收口 / 直接切换：只有当前选中项是白字，其余所有导航项恢复正文色。</summary>
         private void FinishTextColors()
         {
-            if (_selected is { IsDisposed: false }) SetButtonTextColor(_selected, active: true);
-            if (_previous is { IsDisposed: false } old && !ReferenceEquals(old, _selected))
+            foreach (Control child in Controls)
             {
-                SetButtonTextColor(old, active: false);
+                if (child is not AntdUI.Button button) continue;
+                SetButtonTextColor(button, ReferenceEquals(button, _selected));
             }
-            _previous = null;
+        }
+
+        /// <summary>没有选中项（或选中项失效）时把所有导航项恢复正文色。</summary>
+        private void ResetTextColors()
+        {
+            foreach (Control child in Controls)
+            {
+                if (child is not AntdUI.Button button) continue;
+                SetButtonTextColor(button, active: false);
+            }
         }
 
         private bool OnFrame(double dt)
@@ -121,6 +131,11 @@ namespace FlyDisk
             if (IsDisposed || !Visible || _selected == null || _selected.IsDisposed)
             {
                 _animation = null;
+                if (!IsDisposed)
+                {
+                    if (_selected is { IsDisposed: false }) FinishTextColors();
+                    else ResetTextColors();
+                }
                 return false;
             }
 

@@ -61,6 +61,8 @@ namespace FlyDisk
         private readonly Timer _timer;
         private readonly Stopwatch _stopwatch = new();
         private readonly List<Subscription> _subscriptions = new();
+        private Subscription[] _tickSnapshot = Array.Empty<Subscription>();
+        private bool _ticking;
         private long _lastTicks;
         private bool _periodActive;
 
@@ -111,6 +113,21 @@ namespace FlyDisk
 
         private void OnTick(object? sender, EventArgs e)
         {
+            // 回调里若嵌套 DoEvents 等方式重入消息循环，跳过重入的这一次（快照数组正在使用中）
+            if (_ticking) return;
+            _ticking = true;
+            try
+            {
+                TickFrame();
+            }
+            finally
+            {
+                _ticking = false;
+            }
+        }
+
+        private void TickFrame()
+        {
             long now = _stopwatch.ElapsedTicks;
             double dt = _lastTicks == 0
                 ? 1d / 60d
@@ -118,23 +135,44 @@ namespace FlyDisk
             _lastTicks = now;
             dt = Math.Clamp(dt, 0.001d, 0.05d);
 
-            // 倒序遍历，允许回调在内部退订自己；回调抛异常时只退订该订阅，不拖垮整个 UI。
-            for (int i = _subscriptions.Count - 1; i >= 0; i--)
+            // 先拍一份快照再遍历：回调里退订自己 / 退订别的订阅 / 新加订阅都不会让索引错位，
+            // 既不会跳过谁也不会重复调用；已退订的订阅在快照里 Active=false，直接跳过。
+            // 快照数组复用，不产生每帧临时对象。
+            int count = _subscriptions.Count;
+            if (count == 0)
             {
-                if (i >= _subscriptions.Count) continue;
-                Subscription sub = _subscriptions[i];
-                if (!sub.Active) continue;
-                bool keep;
-                try
+                StopTimer();
+                return;
+            }
+            if (_tickSnapshot.Length < count)
+            {
+                _tickSnapshot = new Subscription[Math.Max(count, _tickSnapshot.Length * 2)];
+            }
+            _subscriptions.CopyTo(_tickSnapshot, 0);
+
+            try
+            {
+                for (int i = 0; i < count; i++)
                 {
-                    keep = sub.Callback(dt);
+                    Subscription sub = _tickSnapshot[i];
+                    if (!sub.Active) continue;
+
+                    bool keep;
+                    try
+                    {
+                        keep = sub.Callback(dt);
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine("UiAnimationClock callback failed: " + ex);
+                        keep = false;
+                    }
+                    if (!keep && sub.Active) sub.Dispose();
                 }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine("UiAnimationClock callback failed: " + ex);
-                    keep = false;
-                }
-                if (!keep && sub.Active) sub.Dispose();
+            }
+            finally
+            {
+                Array.Clear(_tickSnapshot, 0, count);
             }
 
             if (_subscriptions.Count == 0) StopTimer();

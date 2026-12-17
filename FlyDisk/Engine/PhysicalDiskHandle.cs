@@ -122,6 +122,46 @@ namespace FlyDisk.Engine
     }
 
     /// <summary>
+    /// 一次性捕获的**磁盘环境快照**（系统盘 / 本程序所在盘 / 分页文件所在盘）。
+    ///
+    /// 这些判据在「选择硬盘」「L2 管理」里要对清单中的每块盘各查一次；若逐盘直接调
+    /// <see cref="PhysicalDiskHandle.DescribeTargetDiskBlockReason(int)"/>，每块盘都会重扫一遍
+    /// 注册表 + 全部固定卷的 <c>pagefile.sys</c>（O(N×卷)）。调用方在**一次界面操作开始时**捕获一份快照，
+    /// 再逐盘调用 <see cref="PhysicalDiskHandle.DescribeTargetDiskBlockReason(int, DiskEnvironmentSnapshot)"/>，
+    /// 判定与文案完全相同，但只扫描一次。
+    ///
+    /// **不做跨操作/跨启动的进程级缓存**：分页文件配置可能在运行中被用户改掉，快照生命周期只应覆盖
+    /// 当前这一次枚举/校验。快照构造后不可变，可安全跨线程只读（但仍建议由 UI 线程捕获后传入）。
+    /// </summary>
+    public sealed class DiskEnvironmentSnapshot
+    {
+        /// <summary>承载系统盘的物理盘号（查不到为 -1）</summary>
+        public int SystemDiskNumber { get; }
+
+        /// <summary>承载本程序自身的物理盘号（查不到为 -1）</summary>
+        public int ProgramDiskNumber { get; }
+
+        /// <summary>承载分页文件的物理盘号集合（只读视图，可能为空）</summary>
+        public IReadOnlySet<int> PageFileDiskNumbers { get; }
+
+        public DiskEnvironmentSnapshot(int systemDiskNumber, int programDiskNumber,
+            IEnumerable<int>? pageFileDiskNumbers = null)
+        {
+            SystemDiskNumber = systemDiskNumber;
+            ProgramDiskNumber = programDiskNumber;
+            var pageFileDisks = new HashSet<int>();
+            if (pageFileDiskNumbers != null)
+            {
+                foreach (int diskNumber in pageFileDiskNumbers) pageFileDisks.Add(diskNumber);
+            }
+            PageFileDiskNumbers = pageFileDisks;
+        }
+
+        /// <summary>该盘是否承载分页文件（快照内判定，不再触发扫描）</summary>
+        public bool IsPageFileDisk(int diskNumber) => PageFileDiskNumbers.Contains(diskNumber);
+    }
+
+    /// <summary>
     /// 物理盘的**原始扇区**访问：整盘脱机 → 独占句柄 → 按字节偏移读写。
     ///
     /// 独占是两层（见 阶段二-iSCSI块设备形态.md §3.6），缺一不可：
@@ -957,17 +997,36 @@ namespace FlyDisk.Engine
         public static string DescribeTargetDiskBlockReason(int diskNumber)
         {
             if (diskNumber < 0) return string.Empty;
+            return DescribeTargetDiskBlockReason(diskNumber, CaptureDiskEnvironment());
+        }
+
+        /// <summary>
+        /// 与 <see cref="DescribeTargetDiskBlockReason(int)"/> **同一判据、同一返回文本**，
+        /// 但使用调用方预先捕获的 <see cref="DiskEnvironmentSnapshot"/>，不再每次重扫系统盘 / 程序盘 / 分页文件。
+        /// 适合对多块盘循环判定（「选择硬盘」「L2 管理」等）时在循环外只捕获一次。
+        /// </summary>
+        public static string DescribeTargetDiskBlockReason(int diskNumber, DiskEnvironmentSnapshot environment)
+        {
+            if (environment == null) throw new ArgumentNullException(nameof(environment));
+            if (diskNumber < 0) return string.Empty;
 
             var reasons = new List<string>();
-            if (GetSystemDiskNumber() == diskNumber)
+            if (environment.SystemDiskNumber == diskNumber)
                 reasons.Add(Locale.T("selectDisk.block.systemDisk", Environment.SystemDirectory));
-            if (GetProgramDiskNumber() == diskNumber)
+            if (environment.ProgramDiskNumber == diskNumber)
                 reasons.Add(Locale.T("selectDisk.block.programDisk", AppContext.BaseDirectory));
-            if (GetPageFileDiskNumbers().Contains(diskNumber))
+            if (environment.PageFileDiskNumbers.Contains(diskNumber))
                 reasons.Add(Locale.T("selectDisk.block.pageFile"));
 
             return string.Join(", ", reasons);
         }
+
+        /// <summary>
+        /// 捕获一份当前磁盘环境快照（系统盘 / 程序盘各查一次，分页文件扫描一次）。
+        /// 快照只用于本次界面操作/校验，不缓存到进程级——用户改了分页文件配置后下一次操作即生效。
+        /// </summary>
+        public static DiskEnvironmentSnapshot CaptureDiskEnvironment()
+            => new(GetSystemDiskNumber(), GetProgramDiskNumber(), GetPageFileDiskNumbers());
 
         #endregion
 

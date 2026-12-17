@@ -47,7 +47,7 @@ namespace FlyDisk.Engine
     /// 关句柄（盘保持脱机）**。
     /// 关句柄不联机是刻意选择（盘归本程序管，见 <see cref="PhysicalDiskHandle"/> 类注释）。
     /// </summary>
-    public sealed class TargetService
+    public sealed class TargetService : IEngineSession
     {
         private readonly DiskConfig _config;
 
@@ -550,6 +550,27 @@ namespace FlyDisk.Engine
 
             var target = new ISCSITarget(_config.TargetIqn, scsiTarget);
             target.WriteCacheEnabled = writeBack;
+
+            // W8.4：本地 iSCSI 访问控制。每次启动都加载（首次自动生成）CHAP 凭据并**强制**启用；
+            // 读取 / 保存 / 设置失败一律抛异常中止启动（绝不静默退回无认证）。凭据加载只在启动链里，
+            // TryReonlineDisk 等未启动路径不会创建文件。
+            IscsiCredential credential;
+            try
+            {
+                credential = IscsiCredentialStore.LoadOrCreate();
+                target.SetChapAuthentication(credential.Username, credential.Secret);
+            }
+            catch (IscsiCredentialException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                throw new IscsiCredentialException(
+                    Locale.T("engine.iscsiCredential.chapSetupFailed", ex.Message), ex);
+            }
+            LogService.DebugFile($"启动：本地 iSCSI 已强制启用 CHAP 认证（用户名 {credential.Username}）");
+
             target.OnStandardInquiry += Target_OnStandardInquiry;
             target.OnUnitSerialNumberInquiry += Target_OnUnitSerialNumberInquiry;
             target.OnAuthorizationRequest += Target_OnAuthorizationRequest;
@@ -589,7 +610,7 @@ namespace FlyDisk.Engine
             if (_config.EnableAutoIscsiLogin)
             {
                 bool mounted = _initiator.Connect(_config.TargetIqn, _config.ListenAddress, _config.ListenPort,
-                    out string mountError);
+                    credential, out string mountError);
                 if (!mounted)
                 {
                     throw new IscsiAutoLoginException(
@@ -608,7 +629,7 @@ namespace FlyDisk.Engine
             else
             {
                 _manualDisksBeforeMount = disksBeforeMount;
-                LogService.DebugFile("自动 iSCSI 登录已关闭（由用户手动挂载；登录后会在 OnAuthorizationRequest 里检查克隆盘）");
+                LogService.DebugFile("自动 iSCSI 登录已关闭（由用户手动挂载；需启用 CHAP 登录：用户名 FlyDisk，密钥见「设置 → 本地 iSCSI 访问密钥…」；登录后会在 OnAuthorizationRequest 里检查克隆盘）");
             }
 
             return EngineResult.Success;
@@ -2042,7 +2063,8 @@ namespace FlyDisk.Engine
             if (info.SerialNumber.Length > 0) args.Page.ProductSerialNumber = Truncate(info.SerialNumber, 252);
         }
 
-        /// <summary>发起程序登录：放行并记一笔（本机回环、无 CHAP，一律放行）。
+        /// <summary>发起程序登录：放行并记一笔。W8.4 起 CHAP 已由库在登录阶段校验（失败不会走到这里）；
+        /// 本机回环会话通过认证后一律放行。
         /// 这也是"iSCSI 连接成功"的信号，顺带抛给 UI 展示。</summary>
         private void Target_OnAuthorizationRequest(object? sender, AuthorizationRequestArgs args)
         {
@@ -2272,6 +2294,12 @@ namespace FlyDisk.Engine
         /// <summary>停止被拒：带上可区分的原因，供界面拼分支框正文</summary>
         public static EngineResult RejectStop(StopFailureKind kind, string message, int connections, uint logoutRc) =>
             new(EngineOutcome.Rejected, message, kind, connections, logoutRc);
+
+        /// <summary>W14：从 EngineHost 的跨进程线缆数据还原结果（字段与私有构造一致）。</summary>
+        public static EngineResult FromParts(EngineOutcome outcome, string message,
+            StopFailureKind failureKind = StopFailureKind.None, int connections = 0, uint logoutRc = 0,
+            DrainResult? drain = null)
+            => new(outcome, message ?? string.Empty, failureKind, connections, logoutRc, drain);
     }
 
     /// <summary>停止失败的原因分类（界面据此决定正文与可选出口）</summary>

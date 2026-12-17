@@ -44,6 +44,10 @@ namespace FlyDisk.Theming
         // Lazy：没用到就不构造（浅色系统整个进程不会碰深色那枚）。
         private static readonly Lazy<Icon> _light = new(() => Load(dark: false));
         private static readonly Lazy<Icon> _dark = new(() => Load(dark: true));
+        // PageHeader / 托盘等需要 Image 而不是 Icon；缓存位图，避免每次 ToBitmap() 新分配一张不释放的位图。
+        // 与 Icon 一样是进程级共享对象，调用方不得 Dispose。
+        private static readonly Lazy<Bitmap> _lightBitmap = new(() => CreateBitmap(_light.Value));
+        private static readonly Lazy<Bitmap> _darkBitmap = new(() => CreateBitmap(_dark.Value));
 
         /// <summary>当前主题对应的应用图标（深色取 dark，浅色取 light）</summary>
         public static Icon Current => ThemeManager.IsDark ? _dark.Value : _light.Value;
@@ -56,6 +60,30 @@ namespace FlyDisk.Theming
 
         /// <summary>按主题取"该用的那一枚"（与 <see cref="Current"/> 同义，供落盘方显式表达意图）</summary>
         public static Icon For(bool dark) => dark ? _dark.Value : _light.Value;
+
+        /// <summary>当前主题图标对应的共享位图（供 PageHeader.Icon 等 Image 属性用；**调用方不得 Dispose**）</summary>
+        public static Bitmap CurrentBitmap => ThemeManager.IsDark ? _darkBitmap.Value : _lightBitmap.Value;
+
+        /// <summary>浅色共享位图（调用方不得 Dispose）</summary>
+        public static Bitmap LightBitmap => _lightBitmap.Value;
+
+        /// <summary>深色共享位图（调用方不得 Dispose）</summary>
+        public static Bitmap DarkBitmap => _darkBitmap.Value;
+
+        /// <summary>按主题取共享位图（调用方不得 Dispose）</summary>
+        public static Bitmap ForBitmap(bool dark) => dark ? _darkBitmap.Value : _lightBitmap.Value;
+
+        private static Bitmap CreateBitmap(Icon icon)
+        {
+            try
+            {
+                return icon.ToBitmap();
+            }
+            catch (Exception)
+            {
+                return new Bitmap(1, 1);
+            }
+        }
 
         /// <summary>
         /// 取某一枚 ico 的**原始字节**。`ShortcutIcon` 要把图标落盘给桌面快捷方式引用，

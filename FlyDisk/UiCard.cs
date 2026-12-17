@@ -31,7 +31,7 @@ namespace FlyDisk
     /// </summary>
     internal sealed class UiCard : AntdUI.Panel
     {
-        /// <summary>卡片标题字体（构造一次，避免每次 OnPaint 新建字体句柄）</summary>
+        /// <summary>卡片标题字体（进程级共享缓存，见 <see cref="UIThemeHelper.UiFont"/>；不能 Dispose）</summary>
         private readonly Font _titleFont = UIThemeHelper.UiFont(14.5f, FontStyle.Bold);
 
         public UiCard()
@@ -66,10 +66,5 @@ namespace FlyDisk
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) _titleFont.Dispose();
-            base.Dispose(disposing);
-        }
     }
 }

@@ -23,6 +23,8 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using FlyDisk.Engine;
 using FlyDisk.Localization;
@@ -35,7 +37,7 @@ namespace FlyDisk
     /// 「生成详细报告」窗口（需求 1）：把版本 / 系统 / 磁盘 / 配置 / 会话 / 日志尾部汇总成一份文本，
     /// 供用户反馈问题时直接贴出来。**序列号只留后 4 位、路径只留盘符**（施工计划决策 7）。
     /// </summary>
-    public sealed class ReportForm : AntdUI.Window
+    public sealed class ReportForm : AntdUI.Window, ILocalizable
     {
         /// <summary>日志尾部行数（够定位问题，又不至于让报告过长）</summary>
         private const int LogTailLines = 120;
@@ -49,6 +51,18 @@ namespace FlyDisk
         private readonly AntdUI.Button _save = new();
         private readonly AntdUI.Label _status = new();
         private readonly AntdUI.PageHeader _header = new();
+
+        /// <summary>递增的报告生成代号：刷新防重入，只接受最新一次后台生成结果。</summary>
+        private int _refreshVersion;
+
+        /// <summary>报告正在后台生成（刷新/复制/保存暂时禁用，避免操作占位内容）。</summary>
+        private bool _loading;
+
+        private string _statusKey = string.Empty;
+        private object?[] _statusArgs = Array.Empty<object?>();
+
+        /// <summary>静态文本登记表（见 <see cref="ILocalizable"/>）</summary>
+        public Dictionary<string, List<Control>> TextBindings { get; } = new();
 
         public ReportForm(DiskConfig config, Func<IReadOnlyList<CacheStats>> snapshots)
         {
@@ -68,6 +82,7 @@ namespace FlyDisk
             Icon = AppIcon.Current;
 
             BuildLayout();
+            BindStaticText();
             ThemeManager.Apply(this);
             UIThemeHelper.Apply(this);
             UIThemeHelper.ApplyDpiScale(this);
@@ -98,9 +113,17 @@ namespace FlyDisk
             _copy.Text = Locale.T("report.copy");
             _copy.Click += (s, e) =>
             {
-                if (string.IsNullOrEmpty(_body.Text)) return;
-                Clipboard.SetText(_body.Text);
-                _status.Text = Locale.T("report.copied");
+                if (_loading || string.IsNullOrEmpty(_body.Text)) return;
+                try
+                {
+                    Clipboard.SetText(_body.Text);
+                    SetStatus("report.copied");
+                }
+                catch (Exception ex)
+                {
+                    // 剪贴板被别的进程占用/拒绝时不能把异常抛到 UI 线程
+                    SetStatus("report.failed", ex.Message);
+                }
             };
 
             _save.Dock = DockStyle.Right;
@@ -133,24 +156,109 @@ namespace FlyDisk
             Controls.Add(_header);
         }
 
-        private void RefreshReport()
+        private void BindStaticText()
         {
+            Bind("report.title", this, _header);
+            Bind("report.refresh", _refresh);
+            Bind("report.copy", _copy);
+            Bind("report.save", _save);
+        }
+
+        private void Bind(string key, params Control[] controls)
+        {
+            if (!TextBindings.TryGetValue(key, out List<Control>? list))
+            {
+                list = new List<Control>();
+                TextBindings[key] = list;
+            }
+            list.AddRange(controls);
+        }
+
+        /// <summary>语言切换后由 <see cref="LocalizationManager"/> 调用：静态文本由登记表刷新，这里重生成报告正文。</summary>
+        public void ApplyDynamicText()
+        {
+            if (IsDisposed || Disposing) return;
+            Text = Locale.T("report.title");
+            _header.Text = Locale.T("report.title");
+            RefreshReport();
+        }
+
+        private void SetStatus(string key, params object?[] args)
+        {
+            _statusKey = key;
+            _statusArgs = args;
+            _status.Text = Locale.T(key, args);
+        }
+
+        /// <summary>
+        /// 后台生成报告：构造/刷新立即返回（先显示占位与状态），由 <see cref="Task.Run(Func{string})"/>
+        /// 生成后回到 UI 线程设置 <c>_body</c>。UI 线程相关的数据（调用方快照、配置副本）先在 UI 线程取好，
+        /// 后台线程不再回调 <c>_snapshots</c>（它可能访问主窗体会话列表）。
+        /// </summary>
+        private async void RefreshReport()
+        {
+            if (IsDisposed || Disposing) return;
+
+            int version = ++_refreshVersion;
+            _loading = true;
             try
             {
-                _body.Text = BuildReport();
-                _status.Text = Locale.T("report.ready", (_body.Text ?? string.Empty).Length);
+                _refresh.Enabled = false;
+                _copy.Enabled = false;
+                _save.Enabled = false;
+                _body.Text = Locale.T("report.heading") + Environment.NewLine + Environment.NewLine +
+                             Locale.T("page.loading");
+                SetStatus("page.loading");
+
+                // 有 UI 同步上下文时先让出：构造函数/按钮事件立即返回，不阻塞打开；
+                // 随后仍在 UI 线程取快照与配置副本（_snapshots 会访问主窗体会话列表），再丢给后台。
+                if (SynchronizationContext.Current != null)
+                {
+                    await Task.Yield();
+                    if (version != _refreshVersion || IsDisposed || Disposing) return;
+                }
+
+                DiskConfig configSnapshot = SnapshotConfig();
+                IReadOnlyList<CacheStats> snapshots = _snapshots() ?? Array.Empty<CacheStats>();
+                string report = await Task.Run(() => BuildReport(configSnapshot, snapshots));
+
+                if (version != _refreshVersion || IsDisposed || Disposing) return;
+                _body.Text = report;
+                SetStatus("report.ready", report.Length);
             }
             catch (Exception ex)
             {
+                if (version != _refreshVersion || IsDisposed || Disposing) return;
                 _body.Text = Locale.T("report.failed", ex.Message);
-                _status.Text = Locale.T("report.failed", ex.Message);
+                SetStatus("report.failed", ex.Message);
+            }
+            finally
+            {
+                if (version == _refreshVersion && !IsDisposed && !Disposing)
+                {
+                    _loading = false;
+                    _refresh.Enabled = true;
+                    _copy.Enabled = true;
+                    _save.Enabled = true;
+                }
             }
         }
+
+        /// <summary>复制一份配置快照给后台线程读：字符串/值字段用 Clone，列表逐项复制，避免 UI 线程同时改配置。</summary>
+        private DiskConfig SnapshotConfig()
+        {
+            DiskConfig copy = _config.Clone();
+            copy.DiskModes = _config.DiskModes.Select(entry => entry.Clone()).ToList();
+            copy.L2Disks = _config.L2Disks.Select(entry => entry.Clone()).ToList();
+            copy.RuntimeJournalVolumes = new List<string>(_config.RuntimeJournalVolumes);
+            copy.RuntimeJournalCacheDirectories = new List<string>(_config.RuntimeJournalCacheDirectories);
+            return copy;
+        }
+
         /// <summary>生成报告正文</summary>
-        private string BuildReport()
+        private static string BuildReport(DiskConfig config, IReadOnlyList<CacheStats> snapshots)
         {
             var sb = new StringBuilder();
-            IReadOnlyList<CacheStats> snapshots = _snapshots();
 
             sb.AppendLine(Locale.T("report.heading"));
             sb.AppendLine(Locale.T("report.generatedAt", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
@@ -162,27 +270,27 @@ namespace FlyDisk
             sb.AppendLine();
 
             sb.AppendLine(Locale.T("report.section.cache"));
-            sb.AppendLine(Locale.T("report.cache.memory", _config.EnableMemoryCache,
-                _config.EvictionThreshold, _config.StopCachingThreshold,
-                _config.L1MaxBytes == 0 ? Locale.T("report.cache.auto")
-                    : _config.L1MaxBytes < 0 ? Locale.T("report.cache.watermark") : _config.L1MaxBytes.ToString()));
-            sb.AppendLine(Locale.T("report.cache.preheat", _config.EnablePreheat,
-                _config.PreheatDelaySeconds, _config.PreheatRateMBps));
-            sb.AppendLine(Locale.T("report.cache.iscsi", _config.ListenAddress, _config.ListenPort,
-                _config.EnableAutoIscsiLogin));
-            sb.AppendLine(Locale.T("report.cache.ui", _config.Language, _config.ShowTrivia,
-                _config.AutoReonlineAfterStop));
-            sb.AppendLine(Locale.T("report.cache.ledger", _config.AllowRiskBypass));
+            sb.AppendLine(Locale.T("report.cache.memory", config.EnableMemoryCache,
+                config.EvictionThreshold, config.StopCachingThreshold,
+                config.L1MaxBytes == 0 ? Locale.T("report.cache.auto")
+                    : config.L1MaxBytes < 0 ? Locale.T("report.cache.watermark") : config.L1MaxBytes.ToString()));
+            sb.AppendLine(Locale.T("report.cache.preheat", config.EnablePreheat,
+                config.PreheatDelaySeconds, config.PreheatRateMBps));
+            sb.AppendLine(Locale.T("report.cache.iscsi", config.ListenAddress, config.ListenPort,
+                config.EnableAutoIscsiLogin));
+            sb.AppendLine(Locale.T("report.cache.ui", config.Language, config.ShowTrivia,
+                config.AutoReonlineAfterStop));
+            sb.AppendLine(Locale.T("report.cache.ledger", config.AllowRiskBypass));
             sb.AppendLine();
 
             sb.AppendLine(Locale.T("report.section.l2"));
-            if (_config.L2Disks.Count == 0)
+            if (config.L2Disks.Count == 0)
             {
                 sb.AppendLine(Locale.T("report.none"));
             }
             else
             {
-                foreach (L2DiskConfig entry in _config.L2Disks)
+                foreach (L2DiskConfig entry in config.L2Disks)
                 {
                     sb.AppendLine(Locale.T("report.l2Line", MaskIdentity(entry.DiskIdentity), entry.Enabled,
                         entry.CacheVolume, ServiceConstants.FormatBytes(entry.MaxBytes), entry.SectorsPerBlock));
@@ -191,13 +299,13 @@ namespace FlyDisk
             sb.AppendLine();
 
             sb.AppendLine(Locale.T("report.section.modes"));
-            if (_config.DiskModes.Count == 0)
+            if (config.DiskModes.Count == 0)
             {
                 sb.AppendLine(Locale.T("report.none"));
             }
             else
             {
-                foreach (DiskModeConfig entry in _config.DiskModes)
+                foreach (DiskModeConfig entry in config.DiskModes)
                 {
                     sb.AppendLine(Locale.T("report.modeLine", MaskIdentity(entry.DiskIdentity), entry.Mode,
                         entry.JournalEnabled, entry.DeferredWindowMs));
@@ -263,16 +371,96 @@ namespace FlyDisk
                 string path = LogService.DebugLogFilePath;
                 if (!File.Exists(path)) return Locale.T("report.logMissing");
 
-                string[] lines = File.ReadAllLines(path);
-                IEnumerable<string> tail = lines.Length <= LogTailLines
-                    ? lines
-                    : lines.Skip(lines.Length - LogTailLines);
-                return string.Join(Environment.NewLine, tail);
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                long length = stream.Length;
+                if (length <= 0) return string.Empty;
+
+                // 只从尾部读：先向前找第 LogTailLines 个换行，再从行边界开始解码（不会截断 UTF-8 多字节字符）。
+                long start = FindTailStart(stream, length, LogTailLines);
+                long tailBytes = length - start;
+                if (tailBytes <= 0) return string.Empty;
+                if (tailBytes > int.MaxValue) start = length - int.MaxValue;
+
+                byte[] buffer = new byte[(int)(length - start)];
+                stream.Position = start;
+                ReadExactly(stream, buffer, buffer.Length);
+
+                string text = Encoding.UTF8.GetString(buffer);
+                if (start == 0 && text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
+                string[] lines = SplitLines(text);
+                int take = Math.Min(LogTailLines, lines.Length);
+                return string.Join(Environment.NewLine, lines, lines.Length - take, take);
             }
             catch (Exception ex)
             {
                 return Locale.T("report.failed", ex.Message);
             }
+        }
+
+        /// <summary>
+        /// 从文件尾向前找「最后 LogTailLines 行」的起始字节偏移。
+        /// 末尾那个换行只是最后一行的终止符，不算额外空行（与 <see cref="File.ReadAllLines(string)"/> 口径一致）；
+        /// 找到第 LogTailLines 个换行后返回它后一个字节（行边界）；不足则返回 0。
+        /// </summary>
+        private static long FindTailStart(FileStream stream, long length, int lineCount)
+        {
+            const int chunkSize = 16 * 1024;
+            byte[] buffer = new byte[chunkSize];
+
+            long scanEnd = length;
+            if (scanEnd > 0)
+            {
+                stream.Position = scanEnd - 1;
+                if (stream.ReadByte() == '\n') scanEnd--;
+            }
+
+            long position = scanEnd;
+            int newlines = 0;
+            while (position > 0)
+            {
+                int toRead = (int)Math.Min(chunkSize, position);
+                long readStart = position - toRead;
+                stream.Position = readStart;
+                ReadExactly(stream, buffer, toRead);
+                for (int i = toRead - 1; i >= 0; i--)
+                {
+                    if (buffer[i] != (byte)'\n') continue;
+                    newlines++;
+                    if (newlines == lineCount) return readStart + i + 1;
+                }
+                position = readStart;
+            }
+            return 0;
+        }
+
+        private static void ReadExactly(Stream stream, byte[] buffer, int count)
+        {
+            int offset = 0;
+            while (offset < count)
+            {
+                int read = stream.Read(buffer, offset, count - offset);
+                if (read <= 0) throw new EndOfStreamException();
+                offset += read;
+            }
+        }
+
+        /// <summary>按 \r\n / \n / \r 切行；文件末尾换行不产生额外空行（与 ReadAllLines 一致）。</summary>
+        private static string[] SplitLines(string text)
+        {
+            var lines = new List<string>();
+            if (text.Length == 0) return Array.Empty<string>();
+            int lineStart = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (ch != '\r' && ch != '\n') continue;
+                lines.Add(text.Substring(lineStart, i - lineStart));
+                if (ch == '\r' && i + 1 < text.Length && text[i + 1] == '\n') i++;
+                lineStart = i + 1;
+            }
+            if (lineStart < text.Length) lines.Add(text.Substring(lineStart));
+            return lines.ToArray();
         }
 
         /// <summary>身份串脱敏：型号|序列号 ⇒ 型号保留、序列号只留后 4 位</summary>
@@ -294,6 +482,7 @@ namespace FlyDisk
 
         private void SaveReport()
         {
+            if (_loading) return;
             using var dialog = new SaveFileDialog
             {
                 Title = Locale.T("report.save"),
@@ -306,12 +495,18 @@ namespace FlyDisk
             try
             {
                 File.WriteAllText(dialog.FileName, _body.Text, new UTF8Encoding(false));
-                _status.Text = Locale.T("report.saved", dialog.FileName);
+                SetStatus("report.saved", dialog.FileName);
             }
             catch (Exception ex)
             {
-                _status.Text = Locale.T("report.failed", ex.Message);
+                SetStatus("report.failed", ex.Message);
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _refreshVersion++;   // 作废在途生成，避免异步结果回到已释放的窗体
+            base.Dispose(disposing);
         }
     }
 }

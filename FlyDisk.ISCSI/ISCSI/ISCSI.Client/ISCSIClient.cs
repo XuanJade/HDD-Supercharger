@@ -23,6 +23,9 @@ namespace ISCSI.Client
         private ConnectionParameters m_connection = new ConnectionParameters();
 
         private string m_initiatorName;
+        // FlyDisk 增量（W8.4）：可选 CHAP 凭据（默认均未设置 -> 行为与上游完全一致）
+        private string m_chapUsername;
+        private string m_chapSecret;
         private IPAddress m_targetAddress;
         private int m_targetPort;
         private int m_responseTimeoutInMilliseconds;
@@ -39,6 +42,65 @@ namespace ISCSI.Client
         public ISCSIClient(string initiatorName)
         {
             m_initiatorName = initiatorName;
+        }
+
+        /// <summary>FlyDisk 增量（W8.4）：构造时同时配置可选的单向 CHAP 凭据（用户名 + 密钥）。</summary>
+        public ISCSIClient(string initiatorName, string chapUsername, string chapSecret) : this(initiatorName)
+        {
+            SetChapAuthentication(chapUsername, chapSecret);
+        }
+
+        /// <summary>
+        /// FlyDisk 增量（W8.4）：配置 CHAP 用户名 / 密钥。未调用时（或两者均为空）保持原有 AuthMethod=None 行为。
+        /// 凭据只保存在内存中，不会被写入日志。
+        /// </summary>
+        public void SetChapAuthentication(string username, string secret)
+        {
+            if (String.IsNullOrEmpty(username))
+            {
+                throw new ArgumentException("CHAP username must not be empty", nameof(username));
+            }
+            if (String.IsNullOrEmpty(secret))
+            {
+                throw new ArgumentException("CHAP secret must not be empty", nameof(secret));
+            }
+            if (username.IndexOf('\0') >= 0 || username.IndexOf('=') >= 0)
+            {
+                throw new ArgumentException("CHAP username must not contain NUL or '='", nameof(username));
+            }
+            if (secret.IndexOf('\0') >= 0)
+            {
+                throw new ArgumentException("CHAP secret must not contain NUL", nameof(secret));
+            }
+            m_chapUsername = username;
+            m_chapSecret = secret;
+        }
+
+        /// <summary>FlyDisk 增量（W8.4）：关闭 CHAP（恢复 AuthMethod=None 的默认行为）。</summary>
+        public void ClearChapAuthentication()
+        {
+            m_chapUsername = null;
+            m_chapSecret = null;
+        }
+
+        /// <summary>FlyDisk 增量（W8.4）：CHAP 用户名（未配置时为 null）。</summary>
+        public string ChapUsername
+        {
+            get { return m_chapUsername; }
+            set { m_chapUsername = value; }
+        }
+
+        /// <summary>FlyDisk 增量（W8.4）：CHAP 密钥（未配置时为 null；不要在日志中输出）。</summary>
+        public string ChapSecret
+        {
+            get { return m_chapSecret; }
+            set { m_chapSecret = value; }
+        }
+
+        /// <summary>FlyDisk 增量（W8.4）：是否已配置完整的 CHAP 凭据。</summary>
+        public bool IsChapEnabled
+        {
+            get { return !String.IsNullOrEmpty(m_chapUsername) && !String.IsNullOrEmpty(m_chapSecret); }
         }
 
         public bool Connect(IPAddress targetAddress, int targetPort)
@@ -93,10 +155,19 @@ namespace ISCSI.Client
             {
                 throw new InvalidOperationException("iSCSI client is not connected");
             }
+
+            // FlyDisk 增量（W8.4）：可选 CHAP 凭据校验；未配置时 useChap=false，后续流程与上游完全一致
+            bool useChap = !String.IsNullOrEmpty(m_chapUsername) || !String.IsNullOrEmpty(m_chapSecret);
+            if (useChap && (String.IsNullOrEmpty(m_chapUsername) || String.IsNullOrEmpty(m_chapSecret)))
+            {
+                throw new InvalidOperationException("CHAP authentication requires both ChapUsername and ChapSecret");
+            }
             m_connection.Session = new ISCSISession();
             m_connection.Session.ISID = isid ?? ClientHelper.GetRandomISID();
             m_connection.Session.TSIH = tsih ?? 0; // 0 is used on the first connection for a new session
             m_connection.CID = cid ?? m_connection.Session.GetNextCID();
+            m_connection.ChapUsername = useChap ? m_chapUsername : null;
+            m_connection.ChapSecret = useChap ? m_chapSecret : null;
             // p.s. It's possible to perform a single stage login (stage 1 to stage 3, tested against Microsoft iSCSI Target v3.1)
             LoginRequestPDU request = ClientHelper.GetFirstStageLoginRequest(m_initiatorName, targetName, m_connection);
             SendPDU(request);
@@ -107,6 +178,25 @@ namespace ISCSI.Client
                 // Status numbering starts with the Login response to the first Login request of the connection
                 m_connection.StatusNumberingStarted = true;
                 m_connection.ExpStatSN = response.StatSN + 1;
+
+                if (useChap && ClientHelper.IsChapSelected(response))
+                {
+                    // FlyDisk 增量（W8.4）：RFC 3720 单向 CHAP 三轮交换（CHAP_A -> 挑战 -> CHAP_N/CHAP_R）
+                    LoginResponsePDU authenticatedResponse;
+                    if (!PerformChapAuthentication(response, out authenticatedResponse))
+                    {
+                        return false;
+                    }
+                    response = authenticatedResponse;
+                }
+
+                if (response.Transit && response.NextStage == 3)
+                {
+                    // 目标直接把登录收尾（单阶段登录）
+                    KeyValuePairList<string, string> finalLoginParameters = KeyValuePairUtils.GetKeyValuePairList(response.LoginParametersText);
+                    ClientHelper.UpdateOperationalParameters(finalLoginParameters, m_connection);
+                    return true;
+                }
 
                 request = ClientHelper.GetSecondStageLoginRequest(response, m_connection, targetName == null);
                 SendPDU(request);
@@ -119,6 +209,41 @@ namespace ISCSI.Client
                 }
             }
             return false;
+        }
+
+        /// <summary>
+        /// FlyDisk 增量（W8.4）：执行 CHAP 交换。targetResponse 是第一个 Login Response
+        /// （AuthMethod=CHAP，或已带 CHAP_A/CHAP_I/CHAP_C 的合并形式）。
+        /// 成功后 authenticatedResponse 为目标的 CHAP 成功响应（CSG=0,NSG=1,T=1）。
+        /// </summary>
+        private bool PerformChapAuthentication(LoginResponsePDU targetResponse, out LoginResponsePDU authenticatedResponse)
+        {
+            authenticatedResponse = null;
+            LoginResponsePDU challengeResponse = targetResponse;
+            if (!ClientHelper.ContainsChapChallenge(challengeResponse))
+            {
+                LoginRequestPDU algorithmRequest = ClientHelper.GetChapAlgorithmRequest(m_connection);
+                SendPDU(algorithmRequest);
+                challengeResponse = WaitForPDU<LoginResponsePDU>(algorithmRequest.InitiatorTaskTag);
+                if (challengeResponse == null || challengeResponse.Status != LoginResponseStatusName.Success)
+                {
+                    return false;
+                }
+            }
+
+            LoginRequestPDU responseRequest = ClientHelper.GetChapResponseRequest(challengeResponse, m_connection);
+            if (responseRequest == null)
+            {
+                return false;
+            }
+            SendPDU(responseRequest);
+            LoginResponsePDU finalResponse = WaitForPDU<LoginResponsePDU>(responseRequest.InitiatorTaskTag);
+            if (finalResponse == null || finalResponse.Status != LoginResponseStatusName.Success)
+            {
+                return false;
+            }
+            authenticatedResponse = finalResponse;
+            return true;
         }
 
         public bool Logout()

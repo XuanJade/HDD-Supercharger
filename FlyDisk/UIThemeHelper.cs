@@ -85,21 +85,33 @@ namespace FlyDisk.Theming
         /// </summary>
         public static void ApplyThemeMode(string? mode)
         {
+            bool wasDark = ThemeManager.IsDark;
             bool dark = ThemeManager.SetThemeMode(mode);
             AntdUI.Config.IsDark = dark;
 
+            // 生效的深浅色没变（例如 system 与 light 在当前系统下都是浅色）⇒ 没有需要重绘的变化，
+            // 跳过整棵控件树遍历，避免无谓的反复上色与 Invalidate。
+            if (dark == wasDark) return;
+
             // 复制一份，避免 Apply 过程中窗体集合变化
             Form[] forms = Application.OpenForms.Cast<Form>().ToArray();
+            FlyDisk.Form1? main = null;
             foreach (Form form in forms)
             {
-                if (form.IsDisposed) continue;
+                if (form.IsDisposed || form.Disposing) continue;
                 ThemeManager.Apply(form);
                 Apply(form);
+                if (form is FlyDisk.Form1 form1)
+                {
+                    // 主窗体的导航选中态、Logo/托盘图标、卡片颜色不归控件树管，
+                    // 由 OnThemeModeChanged 统一重刷并重绘（见下方），这里不再重复 Invalidate。
+                    main ??= form1;
+                    continue;
+                }
                 form.Invalidate(true);
             }
 
-            // 主窗体的导航选中态、Logo/托盘图标、卡片颜色不归控件树管，单独重刷。
-            if (forms.OfType<FlyDisk.Form1>().FirstOrDefault() is FlyDisk.Form1 main)
+            if (main is { IsDisposed: false })
             {
                 main.OnThemeModeChanged();
             }
@@ -163,13 +175,40 @@ namespace FlyDisk.Theming
         /// <summary>已经显式缩放过的容器（防止同一窗体被放大两次）。</summary>
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ContainerControl, object> DpiScaledRoots = new();
 
-        /// <summary>正文/标题字体（按逻辑字号）</summary>
-        public static Font UiFont(float size, FontStyle style = FontStyle.Regular)
-            => new(UiFontFamily, size, style, GraphicsUnit.Point);
+        // ===== 共享字体缓存 =====
+        // 以前每次 UiFont/MonoFont 都 new 一个 Font，主题切换/重建控件时反复创建 GDI+ 字体句柄且没人释放。
+        // 现在按 (字体族, 规范化字号, 样式) 缓存为进程级共享对象：**调用方不得 Dispose**
+        // （UiCard 等原先 Dispose 字体的位置已同步移除）。
+        private static readonly object FontCacheLock = new();
+        private static readonly Dictionary<(string Family, int Size100, FontStyle Style), Font> FontCache = new();
 
-        /// <summary>数据/日志等宽字体（数字不跳动）</summary>
+        /// <summary>正文/标题字体（按逻辑字号；进程级共享缓存，调用方不得 Dispose）</summary>
+        public static Font UiFont(float size, FontStyle style = FontStyle.Regular)
+            => GetCachedFont(UiFontFamily, size, style);
+
+        /// <summary>数据/日志等宽字体（数字不跳动；进程级共享缓存，调用方不得 Dispose）</summary>
         public static Font MonoFont(float size, FontStyle style = FontStyle.Regular)
-            => new(MonoFontFamily, size, style, GraphicsUnit.Point);
+            => GetCachedFont(MonoFontFamily, size, style);
+
+        /// <summary>
+        /// 取共享字体。字号按 0.01pt 取整规范化（调用方会传 9.5f * 96/120 之类的浮点运算结果，
+        /// 直接拿 float 做 key 会因尾数噪声产生重复项）；同一 key 只构造一次，永不释放。
+        /// </summary>
+        private static Font GetCachedFont(string family, float size, FontStyle style)
+        {
+            if (float.IsNaN(size) || float.IsInfinity(size) || size <= 0f) size = 9.5f;
+            int size100 = Math.Max(1, (int)Math.Round((double)size * 100d, MidpointRounding.AwayFromZero));
+            var key = (Family: family, Size100: size100, Style: style);
+
+            lock (FontCacheLock)
+            {
+                if (FontCache.TryGetValue(key, out Font? cached)) return cached;
+
+                var font = new Font(family, size100 / 100f, style, GraphicsUnit.Point);
+                FontCache[key] = font;
+                return font;
+            }
+        }
 
         private static string PickFamily(params string[] candidates)
         {

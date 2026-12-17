@@ -48,7 +48,7 @@ namespace FlyDisk
     /// 为什么直接 P/Invoke 而不用 FileStream：.NET 的 FileStream 不暴露 NO_BUFFERING；
     /// 而 NO_BUFFERING 要求缓冲区按扇区对齐、长度是扇区整数倍，所以这里自己分配对齐缓冲区。
     /// </summary>
-    public sealed class BenchForm : AntdUI.Window
+    public sealed class BenchForm : AntdUI.Window, ILocalizable
     {
         /// <summary>顺序块大小（1 MiB）</summary>
         private const int SequentialBlockBytes = 1024 * 1024;
@@ -64,6 +64,8 @@ namespace FlyDisk
 
         private readonly AntdUI.Select _volumeBox = new();
         private readonly AntdUI.Select _sizeBox = new();
+        private readonly AntdUI.Input _volumeLabel = new();
+        private readonly AntdUI.Input _sizeLabel = new();
         private readonly AntdUI.Button _start = new();
         private readonly AntdUI.Input _results = new();
         private readonly ProgressBar _progress = new();
@@ -74,6 +76,20 @@ namespace FlyDisk
         private BenchResult? _lastResult;
 
         private CancellationTokenSource? _cts;
+
+        /// <summary>正在跑测速（后台任务尚未收尾）：关闭窗口时先取消并阻止关闭，等收尾完再关。</summary>
+        private bool _running;
+
+        /// <summary>运行中用户已经请求关窗；后台任务收尾后自动 Close。</summary>
+        private bool _closeRequested;
+
+        private string _statusKey = string.Empty;
+        private object?[] _statusArgs = Array.Empty<object?>();
+
+        /// <summary>静态文本登记表（见 <see cref="ILocalizable"/>）</summary>
+        public Dictionary<string, List<Control>> TextBindings { get; } = new();
+
+        private bool CanTouchUi => !IsDisposed && !Disposing;
 
         public BenchForm()
         {
@@ -90,6 +106,7 @@ namespace FlyDisk
             Icon = AppIcon.Current;
 
             BuildLayout();
+            BindStaticText();
             ThemeManager.Apply(this);
             UIThemeHelper.Apply(this);
             UIThemeHelper.ApplyDpiScale(this);
@@ -110,30 +127,24 @@ namespace FlyDisk
 
             var top = new Panel { Dock = DockStyle.Top, Height = 132, Padding = new Padding(12, 14, 12, 8) };
 
-            var volumeLabel = new AntdUI.Input
-            {
-                Text = Locale.T("bench.volume"),
-                Size = new Size(140, 30),
-                Location = new Point(0, 36),
-                ReadOnly = true,
-                BorderWidth = 0f,
-                TabStop = false,
-                Tag = "ui:field-label",
-            };
+            _volumeLabel.Text = Locale.T("bench.volume");
+            _volumeLabel.Size = new Size(140, 30);
+            _volumeLabel.Location = new Point(0, 36);
+            _volumeLabel.ReadOnly = true;
+            _volumeLabel.BorderWidth = 0f;
+            _volumeLabel.TabStop = false;
+            _volumeLabel.Tag = "ui:field-label";
 
             _volumeBox.Location = new Point(0, 70);
             _volumeBox.Size = new Size(300, 36);
 
-            var sizeLabel = new AntdUI.Input
-            {
-                Text = Locale.T("bench.size"),
-                Size = new Size(120, 30),
-                Location = new Point(320, 36),
-                ReadOnly = true,
-                BorderWidth = 0f,
-                TabStop = false,
-                Tag = "ui:field-label",
-            };
+            _sizeLabel.Text = Locale.T("bench.size");
+            _sizeLabel.Size = new Size(120, 30);
+            _sizeLabel.Location = new Point(320, 36);
+            _sizeLabel.ReadOnly = true;
+            _sizeLabel.BorderWidth = 0f;
+            _sizeLabel.TabStop = false;
+            _sizeLabel.Tag = "ui:field-label";
 
             _sizeBox.Location = new Point(320, 70);
             _sizeBox.Size = new Size(120, 36);
@@ -144,11 +155,11 @@ namespace FlyDisk
             _start.Size = new Size(140, 40);
             _start.Location = new Point(470, 68);
             _start.Text = Locale.T("bench.start");
-            _start.Click += async (s, e) => await RunBenchAsync();
+            _start.Click += OnStartClick;
 
-            top.Controls.Add(volumeLabel);
+            top.Controls.Add(_volumeLabel);
             top.Controls.Add(_volumeBox);
-            top.Controls.Add(sizeLabel);
+            top.Controls.Add(_sizeLabel);
             top.Controls.Add(_sizeBox);
             top.Controls.Add(_start);
 
@@ -170,13 +181,50 @@ namespace FlyDisk
             _status.TextAlign = ContentAlignment.TopLeft;
             _status.Padding = new Padding(6, 8, 6, 0);
             _status.Tag = "ui:secondary";
-            _status.Text = Locale.T("bench.idle");
+            SetStatus("bench.idle");
 
             Controls.Add(_results);
             Controls.Add(_status);
             Controls.Add(_progress);
             Controls.Add(top);
             Controls.Add(_header);
+        }
+
+        private void BindStaticText()
+        {
+            Bind("bench.title", this, _header);
+            Bind("bench.volume", _volumeLabel);
+            Bind("bench.size", _sizeLabel);
+            Bind("bench.start", _start);
+        }
+
+        private void Bind(string key, params Control[] controls)
+        {
+            if (!TextBindings.TryGetValue(key, out List<Control>? list))
+            {
+                list = new List<Control>();
+                TextBindings[key] = list;
+            }
+            list.AddRange(controls);
+        }
+
+        /// <summary>语言切换后由 <see cref="LocalizationManager"/> 调用：刷新标题/标签/按钮/当前状态文本。</summary>
+        public void ApplyDynamicText()
+        {
+            if (IsDisposed || Disposing) return;
+            Text = Locale.T("bench.title");
+            _header.Text = Locale.T("bench.title");
+            _volumeLabel.Text = Locale.T("bench.volume");
+            _sizeLabel.Text = Locale.T("bench.size");
+            _start.Text = Locale.T("bench.start");
+            if (_statusKey.Length > 0) _status.Text = Locale.T(_statusKey, _statusArgs);
+        }
+
+        private void SetStatus(string key, params object?[] args)
+        {
+            _statusKey = key;
+            _statusArgs = args;
+            _status.Text = Locale.T(key, args);
         }
 
         private void AppendResults(string text)
@@ -219,9 +267,10 @@ namespace FlyDisk
 
         private async Task RunBenchAsync()
         {
+            if (_running || !CanTouchUi) return;
             if (_volumeBox.SelectedIndex < 0 || _sizeBox.SelectedIndex < 0)
             {
-                _status.Text = Locale.T("bench.pickVolume");
+                SetStatus("bench.pickVolume");
                 return;
             }
 
@@ -235,7 +284,7 @@ namespace FlyDisk
                 var drive = new DriveInfo(root);
                 if (drive.AvailableFreeSpace < totalBytes + (512L * 1024 * 1024))
                 {
-                    _status.Text = Locale.T("bench.noSpace", ServiceConstants.FormatBytes(drive.AvailableFreeSpace));
+                    SetStatus("bench.noSpace", ServiceConstants.FormatBytes(drive.AvailableFreeSpace));
                     return;
                 }
             }
@@ -246,33 +295,89 @@ namespace FlyDisk
 
             string path = Path.Combine(root, "FlyDisk-bench-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp");
             _start.Enabled = false;
-            _status.Text = Locale.T("bench.running");
+            SetStatus("bench.running");
             AppendResults(Locale.T("bench.started", path) + Environment.NewLine);
             _cts = new CancellationTokenSource();
+            CancellationToken token = _cts.Token;
+            // 运行期间进度条走 Marquee：阶段无法精确量化，至少让用户看到"正在干活"
+            _progress.Style = ProgressBarStyle.Marquee;
+            _progress.MarqueeAnimationSpeed = 30;
+            _running = true;
+            _closeRequested = false;
 
             try
             {
-                BenchResult result = await Task.Run(() => RunCore(path, totalBytes, sizeMiB, _cts.Token));
-                result.Volume = root;
-                AppendResult(result);
-                _lastResult = result;
+                BenchResult result = await Task.Run(() =>
+                {
+                    try
+                    {
+                        return RunCore(path, totalBytes, sizeMiB, token);
+                    }
+                    finally
+                    {
+                        // 后台任务真正结束时立刻清理临时文件：即使窗体已释放/消息循环不再处理也尽量不留垃圾
+                        TryDelete(path);
+                    }
+                });
+                if (CanTouchUi)
+                {
+                    result.Volume = root;
+                    AppendResult(result);
+                    _lastResult = result;
+                }
             }
             catch (OperationCanceledException)
             {
-                _status.Text = Locale.T("bench.cancelled");
+                if (CanTouchUi) SetStatus("bench.cancelled");
             }
             catch (Exception ex)
             {
-                _status.Text = Locale.T("bench.failed", ex.Message);
-                AppendResults(Locale.T("bench.failed", ex.Message) + Environment.NewLine);
+                if (CanTouchUi)
+                {
+                    SetStatus("bench.failed", ex.Message);
+                    AppendResults(Locale.T("bench.failed", ex.Message) + Environment.NewLine);
+                }
             }
             finally
             {
-                _start.Enabled = true;
-                _cts?.Dispose();
+                _running = false;
+                try { _cts?.Dispose(); } catch { /* 已释放/已取消的 CTS 不影响收尾 */ }
                 _cts = null;
-                _progress.Value = 0;
                 TryDelete(path);
+                if (CanTouchUi)
+                {
+                    _start.Enabled = true;
+                    _progress.Style = ProgressBarStyle.Continuous;
+                    _progress.MarqueeAnimationSpeed = 0;
+                    _progress.Value = 0;
+                }
+                if (_closeRequested && CanTouchUi)
+                {
+                    _closeRequested = false;
+                    Close();
+                }
+            }
+        }
+
+        /// <summary>开始按钮事件（async void）：兜底 RunBenchAsync 之外的异常，避免未处理异常打断 UI 线程。</summary>
+        private async void OnStartClick(object? sender, EventArgs e)
+        {
+            try
+            {
+                await RunBenchAsync();
+            }
+            catch (Exception ex)
+            {
+                if (!CanTouchUi) return;
+                _running = false;
+                try { _cts?.Dispose(); } catch { /* 忽略 */ }
+                _cts = null;
+                SetStatus("bench.failed", ex.Message);
+                AppendResults(Locale.T("bench.failed", ex.Message) + Environment.NewLine);
+                _start.Enabled = true;
+                _progress.Style = ProgressBarStyle.Continuous;
+                _progress.MarqueeAnimationSpeed = 0;
+                _progress.Value = 0;
             }
         }
 
@@ -351,7 +456,7 @@ namespace FlyDisk
             }
 
             AppendResults(sb.ToString() + Environment.NewLine);
-            _status.Text = Locale.T("bench.done");
+            SetStatus("bench.done");
         }
 
         /// <summary>相对上一次的百分比变化（+12.3% / -4.5%）</summary>
@@ -379,8 +484,33 @@ namespace FlyDisk
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            _cts?.Cancel();
+            if (_running)
+            {
+                // 后台还在写临时文件：先取消，阻止本次关闭；等 RunBenchAsync 收尾后由它调用 Close()
+                e.Cancel = true;
+                _closeRequested = true;
+                try { _cts?.Cancel(); } catch { /* 忽略已释放的 CTS */ }
+                if (CanTouchUi) SetStatus("occupy.progress.cancelling");
+                base.OnFormClosing(e);
+                return;
+            }
             base.OnFormClosing(e);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            try { _cts?.Cancel(); } catch { /* 关闭时尽力取消 */ }
+            base.OnFormClosed(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                // 直接 Dispose（未经 Close / 异常退出）时也通知后台任务尽快停下
+                try { _cts?.Cancel(); } catch { /* 忽略 */ }
+            }
+            base.Dispose(disposing);
         }
 
         #region 对齐缓冲区

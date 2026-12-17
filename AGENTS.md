@@ -16,7 +16,7 @@
 
 - 分支 `feature/dual-mode`（**领先 `origin`，未推送**，见 `git log --oneline origin/feature/dual-mode..HEAD`）；**0.9.0-beta 已发布到 `hdd`（HDD-Supercharger）**：`main` 与 `feature/dual-mode` 已同步，tag `v0.9.0-beta`，发布包两套：`FlyDisk-v0.9.0-beta-win-x64.zip`（自包含）与 `FlyDisk-v0.9.0-beta-win-x64-lite.zip`（框架依赖，需 .NET 10 Desktop Runtime x64）。`origin` 未同步：`origin/feature/dual-mode` 仍在 `2451ca1`，`origin/main` 仍为 `0590664`；旧发布 tag `v0.2.0-beta` = `0247aab`。
 - **0.9.0-beta 文档面（2026-12-16）**：README / README_en 重写并换新跑分截图，新增 `docs/教程_5分钟上手.md` 与 `docs/发布说明_v0.9.0-beta.md`，`TODO.md` 按剩余事项重写，读缓存 `原理演示.html` 补 L1/L2 标签与入口，新增 `原理演示_写入.html`；`UpdateService` 的版本与仓库地址改为 `XuanJade/HDD-Supercharger`；`FlyDisk.csproj` 版本升至 `0.9.0-beta`；帮助文档修正“只支持读缓存”等旧文案。测试 593/593。
-- **静态测试 707/707 通过**（2026-12-17：W8.3 36 项 + W9 紧凑分帧日志/重放与写放大方案 A + L1 方案 A 默认值/迁移/预热测试；含 W8.2-4 K 停止安全门与 B-1/C-6；既有环境用例「缓冲排空后快路恢复」在系统内存越过 95% 水位时仍可能失败，以最新 RESULT 为准）。
+- **静态测试 752/752 通过**（2026-12-17：原 707 项 + W8.4 CHAP/凭据 29 项 + W14 EngineHost 进程/IPC 16 项；含 W8.3 36 项、W9 紧凑分帧日志/重放与写放大方案 A、L1 方案 A、既有环境用例「缓冲排空后快路恢复」在系统内存越过 95% 水位时仍可能失败，以最新 RESULT 为准）。
 - **Gate A 已完成（2026-12-17，不写产品代码；反作弊快筛按用户指示暂缓）**：POC-0 **判死**（同 target 第二次登录 `0xEFFF003F` 被拒；双 target 同一 LUN 触发 disk 158 + **partmgr 59**，第二块盘 Offline+ReadOnly；未装 MPIO）；W11 应用级基准无收益（热读 FlyDisk 缓存 156–219 MB/s < Windows 文件缓存 666 MB/s；写/复制慢于裸盘，极速·保护最慢）；E2 判定 L1 独立价值 <10%（实测为负）→ 需出 L1/预热简化书面计划（不改默认值）；L2 RTO 5.35 GiB 占用崩溃后全量校验 43.9–95.4 s，推算 256 GiB 约 35–76 min/1 TiB 约 2.3–5.1 h → **W9 优先**；附带发现 L2 校验后直接启动触发 partmgr 59/克隆盘只读（先联机再 `TryOffline` 脱机可恢复）。记录见 `docs/GateA_低成本生死判定_记录_20261217.md`，原始数据在 `docs/测试报告/GateA/`（git 忽略）。
 - **启动兜底修复 + 启动冒烟（2026-12-17）**：`Program.Main` 改为顶层 try/catch + `Run()`；`SetUnhandledExceptionMode` / `ThreadException` / `AppDomain.UnhandledException` 提前到 `ApplicationConfiguration.Initialize()` 之后、`UIThemeHelper.Initialize()` 之前（后者在部分机器上会提前建出窗口句柄，原先必抛 `InvalidOperationException` 导致启动即崩）；`ReportCrash` 同时写 `debug-security.log`。新增仓库内 `smoke_startup.ps1`（管理员：启动真实 exe，断言窗口出现且不新增 `crash.log`，自动关闭；`-DryRun` 可非管理员验证路径）。构建 0 错误，593/593。
 - **独立救援工具 FlyDisk.Rescue（2026-12-17）**：新增独立控制台项目 `FlyDisk.Rescue/`（不引用主程序 `FlyDisk.dll` / WinForms / AntdUI，仅依赖 `DiskAccessLibrary.Win32` 与 `ServiceController`）。提供 `--status`（只读状态）、`--restore` / `--cleanup` / `--online`（FlyDisk 运行中拒绝；只清理配置 IQN 会话与门户；联机 `persist=true`）、`--show-commands` / `--check` / `--repair`（默认 `chkdsk /scan`，`/f` 与 `/r` 强确认、拒绝系统盘）、`--self-test`。不改 `wb.journal` / `cache.dat` / `index.bin` / `config.json` / `state.json`；构建 0 错误、自检 26 项通过；**尚未并入发布 zip**。
@@ -36,7 +36,10 @@
   （AntdUI 并回主线已于 2026-12-14 完成：构建 0 错误、298/298，方案见归档 `归档/docs_20261214/AntdUI并回主线_施工计划_20261214.md`。）
 - **W9 核心实现 + 写放大方案 A + L1 方案 A（2026-12-17 用户确认后落地，707/707）**：L2 账本升级 v5（检查点 13 B/条）+ LogVersion=2 紧凑分帧日志（24 B 帧头、最多 64 op/帧、Insert/Update 18 B、数据校验 32 位，批内顺序 flush；崩溃丢未落帧尾批仅缓存 miss）；v4 只读兼容并首次加载后迁移 v5；`L2Verify` 支持 v5/v4；`TryClear` 清日志但保留 `wb.journal`；Recovered 与 Clean 同等走 W8.2-3 可信门（联机/SMART 计数 Unknown 或 Changed 仍 T6/中止）。L1 方案 A：`EnableMemoryCache`/`EnablePreheat` 默认 false，预热要求 L1 开启；`ConfigSchemaVersion=4`，v2/v3 旧配置迁移时关闭 L1/预热并提示。免管理员/UAC 真机复测见下条；管理员权限的物理盘/iSCSI/L2Verify/SMART/USB T6 真机待补。
 - **W9 写放大方案 A 真机复测（2026-12-17，`docs/测试报告/W9/raw_acceptance_20261217_compact.txt`）**：700k 块（8 KiB，5.34 GiB）强杀后 Recovered 重放 699,968 op、droppedTail=0、保留 99.9954%（未落帧尾批 32 op = 256 KiB 缓存 miss）、抽样 2000/2000 正确，load/重放 1.16 s、recover 进程 wall 1.78 s；M1 元数据写入 12,866,216 B / v4 同状态实际快照约 14,700,136 B = **0.875×（≤1.0× 通过）**；M2 多会话 10 轮写放大 **0.0084–0.0136×（≤0.1× 通过）**；v4 迁移通过。管理员权限的物理盘脱机/iSCSI/L2Verify/SMART/USB T6 真机待补。
-- 已定未落地：Gate A 结论 POC-0 判死 → 不启动多会话 POC-1/W12；W9 管理员权限真机补测（物理盘校验/iSCSI/SMART/USB T6）与空闲窗口检查点优化；反作弊快筛暂缓；W8.4 本地 iSCSI 访问控制仍为公开发布前必做。
+- **W8.4 强制 CHAP（2026-12-17，752/752）**：fork 实现 RFC 3720 单向 CHAP（算法 5=MD5）；`ISCSITarget` 默认关闭 CHAP、`TargetService` 启动强制 `SetChapAuthentication` + 自动登录携带凭据；`IscsiCredentialStore` 16 位随机密钥 + DPAPI 本机加密 + ACL Admin/SYSTEM；设置页「本地 iSCSI 访问密钥…」窗口；无/错凭据 `AuthenticationFailure` 先发后关、授权回调仅成功后触发；中英帮助文档手动挂载 CHAP 步骤；协议/凭据 29 项测试通过；真实 Windows MSiSCSI 管理员真机待补。详见 `docs/W8.4_W14_实施记录_20261217.md`。
+- **W14 独立 EngineHost（2026-12-17，752/752）**：新增 `FlyDisk.EngineHost` 独立项目（`FlyDisk.EngineHost.exe`，控制台/受监护 + `--service` Windows 服务模式）；命名管道 JSON 行 IPC + 管道 ACL（SYSTEM/Administrators/当前宿主用户）；`IEngineSession` 统一本机 `TargetService` 与 `RemoteEngineSession`；UI 关闭/崩溃不中断会话，重开自动 `listSessions` 重新附着；`LogService` 跨进程共享写+重试；宿主语言同步；找不到宿主 exe 回退同进程（`FLYDISK_LOCAL_ENGINE=1` 强制本地）；EngineHost 16 项测试通过；Windows 服务注册/真实盘端到端需管理员真机。详见 `docs/W8.4_W14_实施记录_20261217.md`。
+- **2026-12-17 UI 稳定性/性能修复**：Form1 日志有界队列批量刷新+跨线程保护、告警串行去重、SMART 重入保护、三定时器合并为 1 秒心跳、卡片仅变化刷新；Inspector 最小化速度方块轻量刷新、详细页聚焦/滚动不重置；UIThemeHelper 共享字体缓存、AppIcon 共享位图；NavItemsPanel 动画打断颜色修复；UiAnimationClock/LocalizationManager 安全遍历；SmartInfoForm/ReportForm/BenchForm/ReonlinePage/L2Manage/PickerForm 的异步竞态、剪贴板异常、关闭竞态、新行主题、磁盘环境快照缓存等。
+- 已定未落地：Gate A 结论 POC-0 判死 → 不启动多会话 POC-1/W12；W9 管理员权限真机补测（物理盘校验/iSCSI/SMART/USB T6）与空闲窗口检查点优化；W8.4/W14 管理员真机端到端（Windows MSiSCSI CHAP、服务注册、真实盘/脱机盘）；W10B 兼容性矩阵与 partmgr 59 专项；反作弊快筛暂缓；W8.4 访问控制不再列为未做。
 - **UI 动画/资源调度（2026-12-15）**：新增 `UiAnimationClock`（单一计时器、真实 dt、空闲自动停）；Inspector/Form1 隐藏或最小化时停 UI 轮询；`BriefView`/`SpeedTile` 复用绘图画刷并在隐藏时释放；快捷工具/关于页做静态页复用（隐藏/主题/语言时清缓存）；左侧导航高亮改为 `NavItemsPanel` 滑动胶囊；`RoundedCheckbox` 缩为 22 逻辑像素；About 页去掉重复主题应用并批量布局。
 - 界面重构的**真机验收**可执行项已于 2026-12-16 执行（三档启动与状态栏 / 测速对比 / 自启任务创建删除 / 重联 / 120 DPI）；仍受硬件与重启限制：真实 SMART 温度读数、实际重启后的自启静默拉起、H 加速前后快速测速对比。
 - 工作区可能领先远端：先 `git log --oneline origin/feature/dual-mode..HEAD` 看未推送提交。
@@ -64,7 +67,7 @@
 
 **FlyDisk** 是面向机械硬盘（HDD）的块级缓存加速器：内存 L1 + 另一块盘 L2（推荐 SSD）两级缓存，对上层仍是一块普通本地固定盘。
 
-- **形态**：单进程 WinForms（`FlyDisk.exe`，`requireAdministrator`），界面与引擎同程序集。
+- **形态**：WinForms 界面（`FlyDisk.exe`，`requireAdministrator`）+ 独立引擎宿主（`FlyDisk.EngineHost.exe`，W14；默认由 UI 拉起为受监护子进程，也可安装为 Windows 服务；命名管道 IPC）；引擎代码仍同项目 `FlyDisk.dll`，活动会话与物理盘句柄在宿主进程中。
 - **接管**：启动时整盘脱机 + 独占打开，用自研 iSCSI target 把盘重新暴露给 Windows（只监听 `127.0.0.1`）；Windows 挂回原有 NTFS 卷，读写先过缓存层。
 - **为什么不用 WinFsp**：阶段一文件系统形态会被游戏启动器判定“不是正常本地卷”。iSCSI 块设备对外是 `disk.sys` 枚举出的真实磁盘。
 - **读缓存 + 极速模式 RAM 写回（W6-2/W6-3）**：安全模式写透传；极速模式写先确认到 RAM（默认 2 秒窗口、脏上限 `min(1/8 物理内存, 2 GiB)`），后台按 LBA 合并落盘，FLUSH/FUA 同步落盘。可选的**掉电保护**（每盘 `wb.journal`）需该盘有 L2 卷。
@@ -73,12 +76,13 @@
   代价是下次加速时该盘 L2 账本会被判过期、要先校验（界面红字警告，日志 `main.log.stoppedDiskAutoOnlineL2`）。默认口径不变。
 - 项目 Beta，GPL-3.0-or-later。
 
-### 单进程分层
+### 进程与分层
 
 | 层 | 命名空间 | 主要内容 |
 |---|---|---|
-| 界面层 | `FlyDisk` | `Form1`（AntdUI 窗口 + 左导航 + 页面宿主 + 启停/状态栏/日志/小知识）、`Settings`、`Inspector`、`PickerForm`、`L2Manage`、`ModeManage`、`L2Verify` UI、`HelpDocument`、`UpdateService`、`Program`、`MessageForm`/`SplashForm`/`UiAnimationClock`/`PickerList`/`SimpleList`/`UiCard`/`RoundedCheckbox`/`SplitterBar`/`UIThemeHelper`（AntdUI 弹窗、遮罩、统一动画时钟、列表与主题）、`TriviaRotation`、`AutostartService`、`Pages/ReonlinePage`、`Pages/AboutPage`、`Tools/`（SMART / 详细报告 / 快速测速） |
-| 引擎层 | `FlyDisk.Engine` | `TargetService`、`CachedPhysicalDisk`、`PhysicalDiskHandle`、`IBlockSource`、`CacheService`（L1）、`SsdCacheService`（L2）、`IscsiInitiator`、`LogService`、`SystemMemory`、`L2Verifier`、`CloneVolumeFlush`/`CloneVolumeStopGate`、`ScsiParallelTarget`（W8.1）、`SmartCounterReader`/`SmartInfoReader`（SMART 展示，不参与账本判据） |
+| 界面层 | `FlyDisk` | `Form1`（AntdUI 窗口 + 左导航 + 页面宿主 + 启停/状态栏/日志/小知识）、`Settings`、`IscsiCredentialForm`、`Inspector`、`PickerForm`、`L2Manage`、`ModeManage`、`L2Verify` UI、`HelpDocument`、`UpdateService`、`Program`、`MessageForm`/`SplashForm`/`UiAnimationClock`/`PickerList`/`SimpleList`/`UiCard`/`RoundedCheckbox`/`SplitterBar`/`UIThemeHelper`、`TriviaRotation`、`AutostartService`、`Pages/ReonlinePage`、`Pages/AboutPage`、`Tools/`（SMART / 详细报告 / 快速测速） |
+| 宿主/IPC | `FlyDisk.EngineIpc` / `FlyDisk.EngineHost` | `EngineHostProtocol`、`EngineHostServer`、`EngineHostClient`、`RemoteEngineSession`；独立项目 `FlyDisk.EngineHost`（控制台/受监护 + `--service` Windows 服务） |
+| 引擎层 | `FlyDisk.Engine` | `IEngineSession`、`TargetService`、`CachedPhysicalDisk`、`PhysicalDiskHandle`、`IBlockSource`、`CacheService`（L1）、`SsdCacheService`（L2）、`WriteBackJournal`、`IscsiInitiator`、`IscsiCredentialStore`（W8.4）、`LogService`、`SystemMemory`、`L2Verifier`、`CloneVolumeFlush`/`CloneVolumeStopGate`、`ScsiParallelTarget`（W8.1）、`SmartCounterReader`/`SmartInfoReader` |
 | 模型层 | `FlyDisk.Models` | `DiskConfig`/`DiskModeConfig`/`CachePolicy`、`CacheStats`、`ConfigService`、`ServiceConstants` |
 | 主题层 | `FlyDisk.Theming` | `ThemeManager`/`ThemePalette`/`ThemedForm`/`ThemedTabControl`/`AppIcon`/`ShortcutIcon` |
 | 本地化 | `FlyDisk.Localization` | `Locale`/`LocalizationManager`（zh-CN/en-US） |
@@ -239,6 +243,23 @@
 - 诊断与修复：`--status` 只读探测磁盘/卷脏标志/BitLocker/历史目标盘/活动会话/journal/日志；`--check` 运行 `fsutil dirty query` + `chkdsk /scan`；`--repair` 运行 `/f`（`--deep` 为 `/r`），必须显式确认且拒绝系统盘。发现大于 64 B 的 `wb.journal` 时强警告但不处理，建议先启动 FlyDisk 走日志流程。
 - 构建/自检见 §4.2；发布打包尚未并入双 zip（主程序当前自包含单文件，救援 exe 需单独 publish 或改共享运行时目录布局）。
 
+### 2.10 本地 iSCSI 访问控制（W8.4，2026-12-17）
+
+- **强制 CHAP**：`ISCSITarget` 默认关闭 CHAP（保持通用库兼容），`TargetService.RunWithSource` 创建 target 后必须 `IscsiCredentialStore.LoadOrCreate()` 并调用 `target.SetChapAuthentication(username, secret)`；失败抛 `IscsiCredentialException` 中止启动（`StartLocalCore` 的 catch 会 `StopCore(restoreDeviceState:true)` 恢复盘），**绝不静默退回无认证**。自动登录 `IscsiInitiator.Connect` 必须携带同一凭据。
+- **协议**：RFC 3720 单向 CHAP，算法 5 = MD5：`MD5(I || secret || challenge)`；`CHAP_I` 0..255、`CHAP_C` 0x+hex（≥16 字节随机）、常量时间比较；无凭据/错密钥/不支持算法/双向认证要求一律 `AuthenticationFailure(0x201)`，响应发出后断开；`AuthorizeInitiator` 只在 CHAP 成功后调用，失败不得触发 `OnAuthorizationRequest`/`OnInitiatorConnected`；已有会话的新连接也必须过 CHAP；发现会话保持 `AuthMethod=None`；日志不得出现密钥/挑战/CHAP_R（Verbose 对 CHAP_I/C/R 输出 `<redacted>`）。
+- **凭据**：用户名固定 `FlyDisk`，16 位随机 ASCII 字母数字；`%ProgramData%\FlyDisk\iscsi-chap.dat`，DPAPI `CRYPTPROTECT_LOCAL_MACHINE|UI_FORBIDDEN` 加密，ACL 仅 Administrators+SYSTEM（禁用继承）；先临时文件再原子替换；文件损坏/解密失败 fail-closed（不静默重建）；密钥不写日志/报告/异常消息。测试用 `PathOverride`/`MemoryFileOverride` 跳过真实 ACL。设置页「本地 iSCSI 访问密钥…」可显示/复制/重置（运行中禁用）；重置后下次登录生效。
+- **兼容性**：旧的手动 iSCSI 发起程序连接未配置 CHAP 会认证失败——帮助文档（中英）已更新「连接 → 高级… → 启用 CHAP 登录，用户名 FlyDisk + 密钥」与 `iscsicli QLoginTarget <IQN> FlyDisk <key>`；修改帮助/README/本地化必须中英同步。
+- **验证**：静态/协议测试见 `_测试/UI/W84Tests.cs`（29 项）；真实 Windows MSiSCSI + 真实盘端到端需管理员真机。
+
+### 2.11 引擎/UI 分离与 EngineHost（W14，2026-12-17）
+
+- **边界**：界面层只依赖 `Engine/IEngineSession.cs`（`Form1.Session.Engine`、Inspector、SmartInfoForm、ReonlinePage、Report 快照）；UI 不直接持有活动 `TargetService`。`TargetService` 实现 `IEngineSession`，`RemoteEngineSession` 通过 EngineHost 代理实现同一接口；新增 UI 需要的引擎成员必须同步接口、`TargetService`、远程代理、`EngineHostServer` 方法与 wire DTO。
+- **宿主**：独立项目 `FlyDisk/FlyDisk.EngineHost`（输出 `FlyDisk.EngineHost.exe`，需与 `FlyDisk.exe` 同目录）：`--pipe <name>` 控制台/受监护模式、`--service` Windows 服务 `FlyDiskEngineHost`（ServiceBase；OnStop/OnShutdown 调 `ShutdownAllAndStop`，服务模式下 `shutdownIfIdle` 返回 false 不关闭管道）。宿主进程持有真实 `TargetService` 会话，UI 崩溃/退出不会中断已挂载卷；无会话且无客户端持续 120 秒控制台宿主自动退出。
+- **IPC**：`EngineHost/EngineHostProtocol.cs` 行分隔 JSON（`IpcEnvelope` + DTO）；命名管道默认 `FlyDisk.EngineHost`（`FLYDISK_ENGINE_PIPE` 覆盖），ACL 仅 SYSTEM/Administrators/当前宿主用户；支持请求/响应/事件/停止进度/drain 提示（30 秒或客户端断开按强制放弃）、Start/Stop/ForceStop/RequestSkipStop/TryStopForShutdown/SMART/快照/连接数/CancelPreheat/shutdownAll/shutdownIfIdle/setLanguage。`DiskConfigWire` 必须保留全部字段（含 `[JsonIgnore]` 运行期字段：RuntimeGeometry/RuntimePolicy/JournalDirective/RuntimeJournalVolumes/RuntimeJournalCacheDirectories/L2Disks.OwnerHash/BytesPerSector）；新增 `DiskConfig` 字段时同步 wire 并更新 test。
+- **客户端/回退**：`EngineHostClient` 优先连接已有管道（服务/既有宿主），否则启动 `FlyDisk.EngineHost.exe --pipe`；宿主 exe 缺失时回退同进程 `TargetService`；`FLYDISK_LOCAL_ENGINE=1` 强制本地。UI 启动 `Form1.TryAttachExistingHostSessions` 通过 `listSessions` 重新附着宿主会话（State/SourceInfo/Config 完整回传）；UI 语言切换后台 `setLanguage`。`RemoteEngineSession.TryReonlineDisk` 在停止后本地执行，`CreateSnapshot` 500ms 超时返回缓存快照，`Stop` 成功/ForceStop 成功才清空 sessionId 并解除代理。
+- **日志**：UI 与宿主共用 `debug-security.log`；`LogService.DebugFile` 必须用共享打开（`FileMode.Append` + `FileShare.ReadWrite|Delete`）+ 重试，不能改回 `File.AppendAllText`（并发会静默丢日志）。
+- **验证/发布**：`_测试/UI/EngineHostTests.cs` 16 项（Wire 往返、宿主启动 ping/list、Start 拒绝 RPC、连接断开重连、shutdownIfIdle 退出）；Windows 服务注册与真实盘端到端需管理员真机。构建/发布必须把 `FlyDisk.EngineHost.exe` 与主程序放同一目录（当前 binDebug/发布脚本尚未并入 zip）。回退开关：`FLYDISK_LOCAL_ENGINE=1` 或移除宿主 exe。
+
 ---
 
 ## 三、目录结构（实际）
@@ -265,10 +286,13 @@ D:\机械增压\FlyDisk\
 │   ├── README_en.md
 │   ├── res/
 │   ├── 基准数据索引.md                  # W8.1 各轮基准对应哪个结论（原始输出在下方，已被 .gitignore 忽略）
+│   ├── W9_L2账本增量日志_施工计划_20261217.md
+│   ├── W8.4_W14_实施记录_20261217.md
 │   ├── 测试报告/W8.1/                    # 基准原始输出（本机数据，不进 git）
 │   └── 未启用-开机自动化/
 ├── FlyDisk.ISCSI/          # W6-1 fork：ISCSI/ + Utilities/，LGPL-3.0
 ├── FlyDisk.Rescue/        # 独立救援工具（控制台；不引用主程序 UI/引擎）
+├── FlyDisk.EngineHost/    # W14 引擎宿主（FlyDisk.EngineHost.exe；控制台/受监护 + --service 服务模式）
 ├── FlyDisk/                # 主程序 + 引擎
 │   ├── FlyDisk.slnx / FlyDisk.csproj / app.manifest
 │   ├── Form1.cs / Settings.cs / Inspector.cs / PickerForm.cs / L2Manage.cs / ModeManage.cs
@@ -277,7 +301,9 @@ D:\机械增压\FlyDisk\
 │   ├── TriviaRotation.cs / AutostartService.cs     # 小知识轮换 / 任务计划自启
 │   ├── Pages/     # 左导航里的页面（ReonlinePage / AboutPage）
 │   ├── Tools/     # 快捷工具窗口（SmartInfoForm / ReportForm / BenchForm）
-│   ├── Engine/ Models/ Theming/ Localization/ Licenses/ icons/
+│   ├── Engine/            # TargetService / Cache / L2 / Journal / IscsiInitiator / IscsiCredentialStore（W8.4）/ IEngineSession（W14）
+│   ├── EngineHost/        # W14 EngineHostServer / EngineHostClient / RemoteEngineSession / EngineHostProtocol
+│   ├── Models/ Theming/ Localization/ Licenses/ icons/
 │   └── bin/ obj/ .vs/      # 生成产物，禁止手改
 └── third_party/            # 上游参考/许可证，不参与编译
 ```
@@ -292,7 +318,7 @@ D:\机械增压\FlyDisk\
 ### 4.1 代码与文档
 
 - 显式 `using`、中文注释/UI、`#region`；Win32 P/Invoke 集中在文件尾 `#region Win32 API`；每个源文件顶部版权/授权。
-- 命名空间按层：`FlyDisk` / `FlyDisk.Engine` / `FlyDisk.Models` / `FlyDisk.Theming` / `FlyDisk.Localization`；不要引入阶段一命名空间。
+- 命名空间按层：`FlyDisk` / `FlyDisk.Engine` / `FlyDisk.EngineIpc`（W14 IPC） / `FlyDisk.Models` / `FlyDisk.Theming` / `FlyDisk.Localization`；不要引入阶段一命名空间。
 - 用户可见文本走 `Locale.T(key)`，中英 JSON 同步；盘名走 `DiskText`，容量 1024 进制、吞吐 10 进制。
 - `帮助文档.html` 单文件双语，中英文同步；嵌 exe 并每次启动覆盖到 `%ProgramData%\FlyDisk\`。
 - 改代码同步更新本文件；路线决策写根目录路线文件，功能明细写 `TODO.md`。
@@ -303,9 +329,10 @@ D:\机械增压\FlyDisk\
 - 关闭正在运行的 FlyDisk（否则 DLL 被锁）后再编译。
 - 构建：
   `dotnet build "D:\机械增压\FlyDisk\FlyDisk\FlyDisk.csproj" -c Debug -o "D:\机械增压\_build\UI" --nologo`
+  `dotnet build "D:\机械增压\FlyDisk\FlyDisk.EngineHost\FlyDisk.EngineHost.csproj" -c Debug -o "D:\机械增压\_build\UI" --nologo`（W14 宿主，须与主程序同目录）
 - 测试：
   `dotnet build "D:\机械增压\_测试\UI\UI.Tests.csproj" -c Debug -o "D:\机械增压\_build\UITests" --nologo`
-  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **707/707**（2026-12-17 W9 紧凑分帧日志/写放大方案 A + L1 方案 A 落地后；含 W8.3 36 项、A-1/A-5/L2 可信/A-2a/A-4/A-2b/B-3/B-4/B-9/B-2/C 组/B-1/C-6、W9 与 L1 测试），以最新 RESULT 为准；
+  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **752/752**（2026-12-17 W8.4 CHAP 29 项 + W14 EngineHost 16 项加入后；含 W8.3 36 项、W9、L1、W8.2 安全测试），以最新 RESULT 为准；
   唯一失败项「缓冲排空后快路恢复」在系统内存 > 95% 时必现（L1 被水位保护关闭），空闲时复跑即过。
   界面截图：`FlyDisk.UI.Tests.exe --shots` 会把主窗口各页与三个工具窗截图写到 `_build\UITests\shots\`。
 - 基准：`w81_bench.ps1 -Drive <盘符> -SizeMB 64 -Tag hit-on`（diskspd QD 扫描，结果落 `docs/测试报告/W8.1`）。
@@ -362,6 +389,6 @@ D:\机械增压\FlyDisk\
 | 目标框架 | .NET 10.0（`net10.0-windows`） |
 | 语言 | nullable、隐式 using；`AllowUnsafeBlocks` 必需（CacheService 指针 + PhysicalDiskHandle 原始扇区） |
 | 外部依赖 | `FlyDisk.ISCSI`（仓库内 fork，源自 NuGet ISCSI 1.5.6）+ `DiskAccessLibrary.Win32` 1.6.3，LGPL-3.0；`System.ServiceProcess.ServiceController` 10.0.12；`AntdUI` 2.4.22（Apache-2.0，WinForms 控件与主题） |
-| 管理员 | `app.manifest` requireAdministrator |
+| 管理员 | 主程序 `app.manifest` requireAdministrator；EngineHost 无 requireAdministrator（由已提权 UI 启动或作为服务运行） |
 | 数据目录 | `%ProgramData%\FlyDisk\`：`config.json`（可手改；`ConfigSchemaVersion=4`）、`state.json`（不要手改）、`debug-security.log`、`crash.log`、帮助文档；L2 在 `<卷根>\FlyDisk.Cache\<身份散列>\`（`cache.dat`/`index.bin` v5 检查点/`index.log`/可选 `wb.journal`）。JSON 有 `SchemaVersion`，不符改名 `.old` 出厂重置（v2/v3 由 `TryMigrate` 保留迁移到 v4）；v4 账本只读兼容并迁移到 v5，v5 不支持降级 |
-| 解决方案 | `FlyDisk/FlyDisk.slnx`（主程序 + FlyDisk.ISCSI） |
+| 解决方案 | `FlyDisk/FlyDisk.slnx`（主程序 + FlyDisk.ISCSI + FlyDisk.Rescue + FlyDisk.EngineHost） |

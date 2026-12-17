@@ -12,6 +12,15 @@ using Utilities;
 
 namespace ISCSI.Server
 {
+    // FlyDisk 增量（W8.4）：每连接 CHAP 安全协商状态
+    internal enum LoginChapState
+    {
+        None = 0,               // 尚未协商 AuthMethod
+        AuthMethodSelected = 1, // 已选择 CHAP，等待 CHAP_A
+        ChallengeSent = 2,      // 已生成 challenge，等待 CHAP_N / CHAP_R（同一连接只启动一次挑战序列）
+        Authorized = 3          // CHAP 校验通过且 AuthorizeInitiator 已放行，等待进入运营阶段 / 全功能阶段
+    }
+
     internal class TransferEntry
     {
         public SCSICommandPDU Command;
@@ -39,6 +48,20 @@ namespace ISCSI.Server
         public int TargetMaxRecvDataSegmentLength = ISCSIServer.DeclaredParameters.MaxRecvDataSegmentLength;
 
         public uint StatSN = 0; // Initial StatSN, any number will do
+
+        // FlyDisk 增量（W8.4）：登录失败清理与 CHAP 状态（仅接收线程在登录阶段访问）
+        public bool SessionCreated;             // 会话由本次连接登录创建，登录失败时立即摘除
+        public bool SessionTerminated;          // 会话已因登录失败摘除（连接终结时不再启动延迟清理）
+        public bool ChapRequired;               // 当前连接必须完成 CHAP（目标配置 RequireChap）
+        public bool PendingAuthorization;       // AuthorizeInitiator 延后到 CHAP 成功之后调用
+        public bool TargetPortalGroupTagSent;   // 首个 Login Response 已携带 TargetPortalGroupTag
+        public bool AuthMethodAcknowledged;     // 已在 Login Response 中声明 AuthMethod=CHAP
+        public LoginChapState ChapState = LoginChapState.None;
+        public int ChapAlgorithmAttempts;       // 本连接已处理的 CHAP_A 次数（上限 3）
+        public byte ChapIdentifier;             // 当前挑战的 CHAP_I（同一连接内重复 CHAP_A 时重发同一挑战）
+        public byte[] ChapChallenge;            // 当前挑战的 CHAP_C 原始字节
+        public byte[] ChapExpectedResponse;     // 期望的 CHAP_R（MD5 原始字节，仅内存保存）
+        public byte[] ChapExpectedUsername;     // 期望的 CHAP_N（UTF-8 字节，仅内存保存）
         private Dictionary<uint, string> m_textSequences = new Dictionary<uint, string>();
         private Dictionary<uint, uint> m_taskTagToTransferTag = new Dictionary<uint, uint>();
         // Dictionary of current transfers: <transfer-tag, TransferEntry>
@@ -64,6 +87,26 @@ namespace ISCSI.Server
         public void RemoveTextSequence(uint initiatorTaskTag)
         {
             m_textSequences.Remove(initiatorTaskTag);
+        }
+
+        /// <summary>清除 CHAP 挑战 / 期望应答等内存数据（认证完成或登录失败时调用）。</summary>
+        public void ClearChapSecrets()
+        {
+            if (ChapChallenge != null)
+            {
+                Array.Clear(ChapChallenge, 0, ChapChallenge.Length);
+            }
+            if (ChapExpectedResponse != null)
+            {
+                Array.Clear(ChapExpectedResponse, 0, ChapExpectedResponse.Length);
+            }
+            if (ChapExpectedUsername != null)
+            {
+                Array.Clear(ChapExpectedUsername, 0, ChapExpectedUsername.Length);
+            }
+            ChapChallenge = null;
+            ChapExpectedResponse = null;
+            ChapExpectedUsername = null;
         }
 
         public TransferEntry AddTransfer(uint initiatorTaskTag, uint transferTag, SCSICommandPDU command, uint nextR2TSN, uint nextOffset, uint totalR2Ts)

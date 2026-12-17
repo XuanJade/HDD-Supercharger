@@ -78,6 +78,8 @@ namespace FlyDisk
             lblListenPort = new AntdUI.Label();
             numListenPort = new AntdUI.InputNumber();
             chkAutoIscsiLogin = new RoundedCheckbox();
+            lblIscsiChap = new AntdUI.Label();
+            btnIscsiCredential = new AntdUI.Button();
             cardAdvancedL1 = new UiCard();
             lblEvictionWindow = new AntdUI.Label();
             numEvictionWindow = new AntdUI.InputNumber();
@@ -320,35 +322,37 @@ namespace FlyDisk
             cardDisk.Controls.Add(lblListenPort);
             cardDisk.Controls.Add(numListenPort);
             cardDisk.Controls.Add(chkAutoIscsiLogin);
+            cardDisk.Controls.Add(lblIscsiChap);
+            cardDisk.Controls.Add(btnIscsiCredential);
             cardDisk.Location = new Point(460, 30);
             cardDisk.Name = "cardDisk";
-            cardDisk.Size = new Size(420, 146);
+            cardDisk.Size = new Size(420, 180);
             cardDisk.TabIndex = 3;
             cardDisk.Tag = "ui:card";
             cardDisk.Text = "iSCSI 端点";
             // 
             label2.AutoSize = false;
-            label2.Location = new Point(18, 42);
+            label2.Location = new Point(18, 36);
             label2.Name = "label2";
             label2.Size = new Size(100, 30);
             label2.TabIndex = 0;
             label2.Text = "监听地址:";
             label2.TextAlign = ContentAlignment.MiddleLeft;
             // 
-            txtListenAddress.Location = new Point(130, 40);
+            txtListenAddress.Location = new Point(130, 32);
             txtListenAddress.Name = "txtListenAddress";
             txtListenAddress.Size = new Size(270, 36);
             txtListenAddress.TabIndex = 1;
             // 
             lblListenPort.AutoSize = false;
-            lblListenPort.Location = new Point(18, 86);
+            lblListenPort.Location = new Point(18, 72);
             lblListenPort.Name = "lblListenPort";
             lblListenPort.Size = new Size(100, 30);
             lblListenPort.TabIndex = 2;
             lblListenPort.Text = "监听端口:";
             lblListenPort.TextAlign = ContentAlignment.MiddleLeft;
             // 
-            numListenPort.Location = new Point(130, 82);
+            numListenPort.Location = new Point(130, 68);
             numListenPort.Maximum = new decimal(new int[] { 65535, 0, 0, 0 });
             numListenPort.Minimum = new decimal(new int[] { 1, 0, 0, 0 });
             numListenPort.Name = "numListenPort";
@@ -358,11 +362,29 @@ namespace FlyDisk
             // 
             chkAutoIscsiLogin.AutoSize = false;
             chkAutoIscsiLogin.Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Regular, GraphicsUnit.Point, 134);
-            chkAutoIscsiLogin.Location = new Point(18, 114);
+            chkAutoIscsiLogin.Location = new Point(18, 100);
             chkAutoIscsiLogin.Name = "chkAutoIscsiLogin";
             chkAutoIscsiLogin.Size = new Size(384, 32);
             chkAutoIscsiLogin.TabIndex = 4;
             chkAutoIscsiLogin.Text = "启用自动 iSCSI 登录（关闭后需手动挂载）";
+            // 
+            // btnIscsiCredential（本地 iSCSI 访问密钥：CHAP 用户名 + 密钥）
+            // 
+            btnIscsiCredential.Location = new Point(18, 136);
+            btnIscsiCredential.Name = "btnIscsiCredential";
+            btnIscsiCredential.Size = new Size(230, 34);
+            btnIscsiCredential.TabIndex = 5;
+            btnIscsiCredential.Text = "本地 iSCSI 访问密钥…";
+            btnIscsiCredential.Click += btnIscsiCredential_Click;
+            // 
+            lblIscsiChap.AutoSize = false;
+            lblIscsiChap.Location = new Point(252, 132);
+            lblIscsiChap.Name = "lblIscsiChap";
+            lblIscsiChap.Size = new Size(150, 42);
+            lblIscsiChap.TabIndex = 6;
+            lblIscsiChap.Text = "CHAP 已强制启用";
+            lblIscsiChap.TextAlign = ContentAlignment.MiddleLeft;
+            lblIscsiChap.Tag = "ui:secondary";
             // 
             // cardAdvancedL1（L1 调参）
             // 
@@ -372,21 +394,21 @@ namespace FlyDisk
             cardAdvancedL1.Controls.Add(numEvictionGrace);
             cardAdvancedL1.Controls.Add(lblEvictionBatch);
             cardAdvancedL1.Controls.Add(numEvictionBatch);
-            cardAdvancedL1.Location = new Point(460, 182);
+            cardAdvancedL1.Location = new Point(460, 216);
             cardAdvancedL1.Name = "cardAdvancedL1";
-            cardAdvancedL1.Size = new Size(420, 150);
+            cardAdvancedL1.Size = new Size(420, 146);
             cardAdvancedL1.TabIndex = 4;
             cardAdvancedL1.Tag = "ui:card";
             cardAdvancedL1.Text = "L1 调参";
             // 
             lblEvictionWindow.AutoSize = false;
-            lblEvictionWindow.Location = new Point(18, 42);
+            lblEvictionWindow.Location = new Point(18, 36);
             lblEvictionWindow.Name = "lblEvictionWindow";
             lblEvictionWindow.Size = new Size(150, 30);
             lblEvictionWindow.TabIndex = 0;
             lblEvictionWindow.Text = "淘汰窗口 (秒):";
             lblEvictionWindow.TextAlign = ContentAlignment.MiddleLeft;
-            numEvictionWindow.Location = new Point(180, 38);
+            numEvictionWindow.Location = new Point(180, 32);
             numEvictionWindow.Maximum = new decimal(new int[] { 86400, 0, 0, 0 });
             numEvictionWindow.Minimum = new decimal(new int[] { 1, 0, 0, 0 });
             numEvictionWindow.Name = "numEvictionWindow";
@@ -394,13 +416,13 @@ namespace FlyDisk
             numEvictionWindow.TabIndex = 1;
             numEvictionWindow.Value = new decimal(new int[] { 3600, 0, 0, 0 });
             lblEvictionGrace.AutoSize = false;
-            lblEvictionGrace.Location = new Point(18, 80);
+            lblEvictionGrace.Location = new Point(18, 72);
             lblEvictionGrace.Name = "lblEvictionGrace";
             lblEvictionGrace.Size = new Size(150, 30);
             lblEvictionGrace.TabIndex = 2;
             lblEvictionGrace.Text = "淘汰宽限 (秒):";
             lblEvictionGrace.TextAlign = ContentAlignment.MiddleLeft;
-            numEvictionGrace.Location = new Point(180, 76);
+            numEvictionGrace.Location = new Point(180, 68);
             numEvictionGrace.Maximum = new decimal(new int[] { 3600, 0, 0, 0 });
             numEvictionGrace.Minimum = new decimal(new int[] { 0, 0, 0, 0 });
             numEvictionGrace.Name = "numEvictionGrace";
@@ -408,13 +430,13 @@ namespace FlyDisk
             numEvictionGrace.TabIndex = 3;
             numEvictionGrace.Value = new decimal(new int[] { 2, 0, 0, 0 });
             lblEvictionBatch.AutoSize = false;
-            lblEvictionBatch.Location = new Point(18, 118);
+            lblEvictionBatch.Location = new Point(18, 108);
             lblEvictionBatch.Name = "lblEvictionBatch";
             lblEvictionBatch.Size = new Size(150, 30);
             lblEvictionBatch.TabIndex = 4;
             lblEvictionBatch.Text = "单次淘汰块数:";
             lblEvictionBatch.TextAlign = ContentAlignment.MiddleLeft;
-            numEvictionBatch.Location = new Point(180, 114);
+            numEvictionBatch.Location = new Point(180, 104);
             numEvictionBatch.Maximum = new decimal(new int[] { 65536, 0, 0, 0 });
             numEvictionBatch.Minimum = new decimal(new int[] { 1, 0, 0, 0 });
             numEvictionBatch.Name = "numEvictionBatch";
@@ -429,21 +451,21 @@ namespace FlyDisk
             cardAdvancedL2.Controls.Add(lblSsdConservativeVal);
             cardAdvancedL2.Controls.Add(lblGhostFraction);
             cardAdvancedL2.Controls.Add(numGhostFraction);
-            cardAdvancedL2.Location = new Point(460, 340);
+            cardAdvancedL2.Location = new Point(460, 368);
             cardAdvancedL2.Name = "cardAdvancedL2";
-            cardAdvancedL2.Size = new Size(420, 150);
+            cardAdvancedL2.Size = new Size(420, 138);
             cardAdvancedL2.TabIndex = 5;
             cardAdvancedL2.Tag = "ui:card";
             cardAdvancedL2.Text = "L2 调参";
             // 
             lblSsdConservative.AutoSize = false;
-            lblSsdConservative.Location = new Point(18, 42);
+            lblSsdConservative.Location = new Point(18, 32);
             lblSsdConservative.Name = "lblSsdConservative";
             lblSsdConservative.Size = new Size(220, 24);
             lblSsdConservative.TabIndex = 0;
             lblSsdConservative.Text = "保守线 (占用率):";
             lblSsdConservative.TextAlign = ContentAlignment.MiddleLeft;
-            trackSsdConservative.Location = new Point(18, 66);
+            trackSsdConservative.Location = new Point(18, 54);
             trackSsdConservative.Name = "trackSsdConservative";
             trackSsdConservative.Size = new Size(320, 38);
             trackSsdConservative.TabIndex = 1;
@@ -454,14 +476,14 @@ namespace FlyDisk
             trackSsdConservative.ValueChanged += (s, e) => trackSsdConservative_Scroll(s, EventArgs.Empty);
             lblSsdConservativeVal.AutoSize = false;
             lblSsdConservativeVal.Font = new Font("Consolas", 12F, FontStyle.Bold, GraphicsUnit.Point, 134);
-            lblSsdConservativeVal.Location = new Point(346, 66);
+            lblSsdConservativeVal.Location = new Point(346, 54);
             lblSsdConservativeVal.Name = "lblSsdConservativeVal";
             lblSsdConservativeVal.Size = new Size(58, 38);
             lblSsdConservativeVal.TabIndex = 2;
             lblSsdConservativeVal.Text = "80%";
             lblSsdConservativeVal.TextAlign = ContentAlignment.MiddleLeft;
             lblGhostFraction.AutoSize = false;
-            lblGhostFraction.Location = new Point(18, 112);
+            lblGhostFraction.Location = new Point(18, 96);
             lblGhostFraction.Name = "lblGhostFraction";
             lblGhostFraction.Size = new Size(150, 26);
             lblGhostFraction.TabIndex = 3;
@@ -469,7 +491,7 @@ namespace FlyDisk
             lblGhostFraction.TextAlign = ContentAlignment.MiddleLeft;
             numGhostFraction.DecimalPlaces = 2;
             numGhostFraction.Increment = new decimal(new int[] { 1, 0, 0, 65536 });
-            numGhostFraction.Location = new Point(180, 108);
+            numGhostFraction.Location = new Point(180, 92);
             numGhostFraction.Maximum = new decimal(new int[] { 4, 0, 0, 0 });
             numGhostFraction.Minimum = new decimal(new int[] { 0, 0, 0, 0 });
             numGhostFraction.Name = "numGhostFraction";
@@ -481,7 +503,7 @@ namespace FlyDisk
             // 
             lblMemEstimate.AutoSize = false;
             lblMemEstimate.ForeColor = SystemColors.GrayText;
-            lblMemEstimate.Location = new Point(460, 552);
+            lblMemEstimate.Location = new Point(460, 562);
             lblMemEstimate.Name = "lblMemEstimate";
             lblMemEstimate.Size = new Size(420, 40);
             lblMemEstimate.TabIndex = 2;
@@ -490,21 +512,21 @@ namespace FlyDisk
             // 
             // 底部按钮：帮助文档 / 校验 L2 / 确定并保存
             // 
-            btnDocs.Location = new Point(540, 502);
+            btnDocs.Location = new Point(540, 514);
             btnDocs.Name = "btnDocs";
             btnDocs.Size = new Size(110, 42);
             btnDocs.TabIndex = 7;
             btnDocs.Text = "帮助文档";
             btnDocs.Click += btnDocs_Click;
             // 
-            btnVerifyL2.Location = new Point(660, 502);
+            btnVerifyL2.Location = new Point(660, 514);
             btnVerifyL2.Name = "btnVerifyL2";
             btnVerifyL2.Size = new Size(110, 42);
             btnVerifyL2.TabIndex = 8;
             btnVerifyL2.Text = "校验 L2";
             btnVerifyL2.Visible = false;
             // 
-            btnSave.Location = new Point(780, 502);
+            btnSave.Location = new Point(780, 514);
             btnSave.Name = "btnSave";
             btnSave.Size = new Size(110, 42);
             btnSave.TabIndex = 9;
@@ -582,6 +604,8 @@ namespace FlyDisk
         private AntdUI.Label lblListenPort;
         private AntdUI.InputNumber numListenPort;
         private RoundedCheckbox chkAutoIscsiLogin;
+        private AntdUI.Button btnIscsiCredential;
+        private AntdUI.Label lblIscsiChap;
         private UiCard cardAdvancedL1;
         private AntdUI.Label lblEvictionWindow;
         private AntdUI.InputNumber numEvictionWindow;

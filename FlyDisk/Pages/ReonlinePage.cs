@@ -23,6 +23,8 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using FlyDisk.Engine;
 using FlyDisk.Localization;
@@ -45,7 +47,7 @@ namespace FlyDisk
     public sealed class ReonlinePage : UserControl
     {
         private readonly DiskConfig _config;
-        private readonly Func<TargetService?> _engineProvider;
+        private readonly Func<IEngineSession?> _engineProvider;
         private readonly Action _configChanged;
         private readonly Action<string> _log;
 
@@ -68,10 +70,13 @@ namespace FlyDisk
         private readonly List<AntdUI.Checkbox> _checks = new();
 
         /// <summary>会话全停后没有引擎可借时用的临时实例（首次联机时创建）</summary>
-        private TargetService? _fallbackEngine;
+        private IEngineSession? _fallbackEngine;
+
+        /// <summary>正在执行批量联机：期间禁用联机按钮、刷新与进度更新都回到 UI 线程</summary>
+        private bool _onlineBusy;
 
         public ReonlinePage(DiskConfig config,
-            Func<TargetService?> engineProvider,
+            Func<IEngineSession?> engineProvider,
             Action configChanged,
             Action<string> log)
         {
@@ -179,8 +184,8 @@ namespace FlyDisk
             _buttons.Controls.Add(_onlineSelected);
             _buttons.Controls.Add(_onlineAll);
             _refresh.Click += (s, e) => RefreshDisks();
-            _onlineSelected.Click += (s, e) => OnlineChecked();
-            _onlineAll.Click += (s, e) => OnlineAll();
+            _onlineSelected.Click += OnOnlineSelectedClick;
+            _onlineAll.Click += OnOnlineAllClick;
 
             _autoPanel.Dock = DockStyle.Top;
             _autoPanel.Name = "reonlineAuto";
@@ -252,6 +257,8 @@ namespace FlyDisk
             row.Controls.Add(check);
             row.Click += (s, e) => check.Checked = !check.Checked;
             _list.Controls.Add(row);
+            // 运行期重建的新行也要套上统一外观（构造期与刷新后都由这里保证卡片/勾选框样式正确）
+            UIThemeHelper.Apply(row);
             return check;
         }
 
@@ -316,8 +323,12 @@ namespace FlyDisk
             _autoWarning.ForeColor = hasL2 ? ThemeManager.Palette.DangerText : ThemeManager.Palette.TextSecondary;
         }
 
-        /// <summary>重新枚举脱机盘（联机动作后盘会从清单里消失，所以每次动作完都刷一次）</summary>
-        private void RefreshDisks()
+        /// <summary>
+        /// 重新枚举脱机盘（联机动作后盘会从清单里消失，所以每次动作完都刷一次）。
+        /// <paramref name="updateResultText"/> = false 时保留操作结果/进度文本（批量联机结束后展示汇总用）；
+        /// 普通刷新（按钮/首次进入）仍按空态显示「没有检测到脱机硬盘」。
+        /// </summary>
+        private void RefreshDisks(bool updateResultText = true)
         {
             _list.SuspendLayout();
             try
@@ -336,14 +347,23 @@ namespace FlyDisk
                         _checks.Add(AddRow(disk, DescribeDisk(disk)));
                     }
 
-                    if (_disks.Count == 0)
+                    if (_disks.Count == 0 && updateResultText)
                     {
                         _result.Text = Locale.T("reonline.none");
                     }
                 }
                 catch (Exception ex)
                 {
-                    _result.Text = Locale.T("main.msg.enumerateFailed", ex.Message);
+                    string errorText = Locale.T("main.msg.enumerateFailed", ex.Message);
+                    if (updateResultText || string.IsNullOrEmpty(_result.Text))
+                    {
+                        _result.Text = errorText;
+                    }
+                    else
+                    {
+                        // 批量联机刚结束后的刷新失败：保留操作结果，把枚举失败追加在末尾
+                        _result.Text = _result.Text + Environment.NewLine + errorText;
+                    }
                 }
             }
             finally
@@ -365,15 +385,48 @@ namespace FlyDisk
             return _checks.Any(c => c.Checked);
         }
 
-        private TargetService CurrentEngine()
+        private IEngineSession CurrentEngine()
         {
-            TargetService? engine = _engineProvider();
+            IEngineSession? engine = _engineProvider();
             if (engine != null) return engine;
             return _fallbackEngine ??= new TargetService(_config);
         }
 
-        private void OnlineChecked()
+        private void SetOnlineBusy(bool busy)
         {
+            _onlineSelected.Enabled = !busy;
+            _onlineAll.Enabled = !busy;
+            _refresh.Enabled = !busy;
+            UseWaitCursor = busy;
+        }
+
+        private async void OnOnlineSelectedClick(object? sender, EventArgs e)
+        {
+            try
+            {
+                await OnlineCheckedAsync();
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed && !Disposing) _result.Text = Locale.T("report.failed", ex.Message);
+            }
+        }
+
+        private async void OnOnlineAllClick(object? sender, EventArgs e)
+        {
+            try
+            {
+                await OnlineAllAsync();
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed && !Disposing) _result.Text = Locale.T("report.failed", ex.Message);
+            }
+        }
+
+        private async Task OnlineCheckedAsync()
+        {
+            if (_onlineBusy) return;
             if (!AnyChecked())
             {
                 _result.Text = Locale.T("reonline.pickFirst");
@@ -384,66 +437,109 @@ namespace FlyDisk
                 .Where(pair => pair.check.Checked)
                 .Select(pair => _disks[pair.index])
                 .ToList();
-            OnlineDisks(picked);
+            await OnlineDisksAsync(picked);
         }
 
-        private void OnlineAll()
+        private async Task OnlineAllAsync()
         {
+            if (_onlineBusy) return;
             if (_disks.Count == 0)
             {
                 _result.Text = Locale.T("reonline.none");
                 return;
             }
-            OnlineDisks(_disks.ToList());
+            await OnlineDisksAsync(_disks.ToList());
         }
 
-        private void OnlineDisks(IReadOnlyList<PhysicalDiskInfo> disks)
+        private async Task OnlineDisksAsync(IReadOnlyList<PhysicalDiskInfo> disks)
         {
+            if (_onlineBusy || disks.Count == 0) return;
+
+            _onlineBusy = true;
             var lines = new List<string>();
             int ok = 0, failed = 0;
 
-            foreach (PhysicalDiskInfo disk in disks)
+            try
             {
-                try
+                SetOnlineBusy(true);
+
+                for (int index = 0; index < disks.Count; index++)
                 {
-                    // W8.2-1：带非空写回日志的盘默认拒绝联机；强警告 + 二次确认后才给逃生口。
-                    if (!JournalUi.ConfirmReonline(this, _config, disk, out int journalBlocks))
+                    if (IsDisposed || Disposing) return;
+
+                    PhysicalDiskInfo disk = disks[index];
+                    ShowOnlineProgress(disk, index, disks.Count, lines);
+
+                    try
                     {
-                        failed++;
-                        string blocked = Locale.T("reonline.journalBlocked", disk.DiskNumber, journalBlocks);
-                        lines.Add(blocked);
-                        _log(blocked);
-                        continue;
-                    }
-                    bool online = CurrentEngine().TryReonlineDisk(disk.DiskNumber, allowNonEmptyJournal: true,
-                        out string error);
-                    if (online)
-                    {
-                        ok++;
-                        string line = Locale.T("reonline.ok", disk.DiskNumber, disk.Model);
+                        // W8.2-1：带非空写回日志的盘默认拒绝联机；强警告 + 二次确认后才给逃生口。
+                        // 确认弹窗必须在 UI 线程：await 之后继续在 UI 线程执行，Task.Run 只跑联机本身。
+                        if (!JournalUi.ConfirmReonline(this, _config, disk, out int journalBlocks))
+                        {
+                            failed++;
+                            string blocked = Locale.T("reonline.journalBlocked", disk.DiskNumber, journalBlocks);
+                            lines.Add(blocked);
+                            _log(blocked);
+                            continue;
+                        }
+
+                        // 引擎引用在 UI 线程取得（_fallbackEngine 只在 UI 线程创建/读取），
+                        // 后台只持有该局部引用调用线程安全的 TryReonlineDisk。
+                        IEngineSession engine = CurrentEngine();
+                        (bool online, string error) = await Task.Run(() =>
+                        {
+                            bool success = engine.TryReonlineDisk(disk.DiskNumber,
+                                allowNonEmptyJournal: true, out string err);
+                            return (success, err);
+                        });
+
+                        if (IsDisposed || Disposing) return;
+
+                        string line;
+                        if (online)
+                        {
+                            ok++;
+                            line = Locale.T("reonline.ok", disk.DiskNumber, disk.Model);
+                        }
+                        else
+                        {
+                            failed++;
+                            line = Locale.T("reonline.failed", disk.DiskNumber, error);
+                        }
                         lines.Add(line);
                         _log(line);
                     }
-                    else
+                    catch (Exception ex)
                     {
                         failed++;
-                        string line = Locale.T("reonline.failed", disk.DiskNumber, error);
-                        lines.Add(line);
-                        _log(line);
+                        lines.Add(Locale.T("reonline.failed", disk.DiskNumber, ex.Message));
                     }
                 }
-                catch (Exception ex)
+
+                lines.Add(Locale.T("reonline.summary", ok, failed));
+                if (!IsDisposed && !Disposing)
                 {
-                    failed++;
-                    lines.Add(Locale.T("reonline.failed", disk.DiskNumber, ex.Message));
+                    _result.Text = string.Join(Environment.NewLine, lines);
+                    // 联机成功的盘已不在脱机清单里，刷新一次让列表与事实一致；保留汇总文本不被空态覆盖
+                    RefreshDisks(updateResultText: false);
                 }
             }
+            finally
+            {
+                _onlineBusy = false;
+                if (!IsDisposed && !Disposing) SetOnlineBusy(false);
+            }
+        }
 
-            lines.Add(Locale.T("reonline.summary", ok, failed));
-            _result.Text = string.Join(Environment.NewLine, lines);
-
-            // 联机成功的盘已不在脱机清单里，刷新一次让列表与事实一致
-            RefreshDisks();
+        /// <summary>联机进度：已完成的行留在结果区，末尾追加「当前盘号（i/N）…」</summary>
+        private void ShowOnlineProgress(PhysicalDiskInfo disk, int index, int total,
+            IReadOnlyList<string> lines)
+        {
+            var sb = new StringBuilder();
+            foreach (string line in lines) sb.AppendLine(line);
+            sb.Append('#').Append(disk.DiskNumber)
+                .Append("  (").Append(index + 1).Append('/').Append(total).Append(")…");
+            _result.Text = sb.ToString().TrimEnd();
         }
 
         protected override void Dispose(bool disposing)

@@ -242,7 +242,21 @@ namespace ISCSI.Server
             {
                 Log(Severity.Debug, "[OnConnectRequest] BeginReceive SocketException: {0}", ex.Message);
             }
-            m_listenerSocket.BeginAccept(ConnectRequestCallback, m_listenerSocket);
+            // FlyDisk 增量（W8.4）：Stop() 可能在本回调与重新挂起 Accept 之间关闭监听 socket；
+            // 原实现会在线程池抛出未处理的 ObjectDisposedException，这里按 m_listening 门禁并吞掉关闭竞态。
+            if (m_listening)
+            {
+                try
+                {
+                    m_listenerSocket.BeginAccept(ConnectRequestCallback, m_listenerSocket);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                catch (SocketException)
+                {
+                }
+            }
         }
 
         public void Stop()
@@ -349,7 +363,8 @@ namespace ISCSI.Server
         private void HandleConnectionTermination(ConnectionState state)
         {
             m_connectionManager.ReleaseConnection(state);
-            if (state.Session != null)
+            // FlyDisk 增量（W8.4）：登录失败时会话已被立即摘除，不再启动 22 秒延迟清理线程
+            if (state.Session != null && !state.ConnectionParameters.SessionTerminated)
             {
                 List<ConnectionState> connections = m_connectionManager.GetSessionConnections(state.Session);
                 if (connections.Count == 0)

@@ -15,7 +15,9 @@
 // You should have received a copy of the GNU General Public License
 // along with FlyDisk.  If not, see <https://www.gnu.org/licenses/>.
 
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace FlyDisk.Localization
@@ -31,8 +33,12 @@ namespace FlyDisk.Localization
         /// <summary>把所有已打开窗体刷成当前语言（即时切换；新开的窗体在构造时自己取词）</summary>
         public static void ApplyAll()
         {
-            foreach (Form form in Application.OpenForms)
+            // 先拍一份快照再遍历：ApplyDynamicText 里可能新开/关闭窗体（会改动 OpenForms），
+            // 直接遍历原集合会抛「集合已修改」；已释放/正在释放的窗体直接跳过。
+            Form[] forms = Application.OpenForms.Cast<Form>().ToArray();
+            foreach (Form form in forms)
             {
+                if (form.IsDisposed || form.Disposing) continue;
                 Apply(form);
             }
         }
@@ -40,6 +46,7 @@ namespace FlyDisk.Localization
         /// <summary>刷新单个窗体（登记表 + 动态文本）</summary>
         public static void Apply(Form form)
         {
+            if (form == null || form.IsDisposed || form.Disposing) return;
             if (form is not ILocalizable localizable) return;
 
             foreach (KeyValuePair<string, List<Control>> pair in localizable.TextBindings)
@@ -47,7 +54,8 @@ namespace FlyDisk.Localization
                 string text = Locale.T(pair.Key);
                 foreach (Control control in pair.Value)
                 {
-                    control.Text = text;
+                    if (control.IsDisposed) continue;
+                    if (!string.Equals(control.Text, text, StringComparison.Ordinal)) control.Text = text;
                 }
             }
 

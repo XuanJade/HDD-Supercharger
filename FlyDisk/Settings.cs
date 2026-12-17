@@ -46,6 +46,8 @@ namespace FlyDisk
         private readonly Action? _onVerifyL2;
         /// <summary>外观模式变更回调（由宿主立即落盘；独立构造时为 null，只预览）</summary>
         private readonly Action<string>? _onThemeModeChanged;
+        /// <summary>「本地 iSCSI 访问密钥」窗口的兜底运行状态查询（为 null 时按未加速处理；设置页仅在未加速时可打开）</summary>
+        private readonly Func<bool>? _isAccelerating;
         private readonly ToolTip _tips = new();
         private bool _syncingTheme;
 
@@ -60,7 +62,8 @@ namespace FlyDisk
             Func<IReadOnlyList<L2DiskConfig>, string?>? onL2Committed = null,
             Func<IReadOnlyList<DiskModeConfig>, string?>? onModesCommitted = null,
             Action? onVerifyL2 = null,
-            Action<string>? onThemeModeChanged = null)
+            Action<string>? onThemeModeChanged = null,
+            Func<bool>? isAccelerating = null)
         {
             InitializeComponent();
             _config = config;
@@ -68,6 +71,7 @@ namespace FlyDisk
             _onModesCommitted = onModesCommitted;
             _onVerifyL2 = onVerifyL2;
             _onThemeModeChanged = onThemeModeChanged;
+            _isAccelerating = isAccelerating;
 
             // 界面开关：主页「机械硬盘小知识」（需求 5）
             chkShowTrivia.Checked = _config.ShowTrivia;
@@ -113,6 +117,8 @@ namespace FlyDisk
             Bind("settings.listenAddress", label2);
             Bind("settings.listenPort", lblListenPort);
             Bind("settings.autoIscsiLogin", chkAutoIscsiLogin);
+            Bind("settings.iscsiCredential", btnIscsiCredential);
+            Bind("settings.iscsiChapEnforced", lblIscsiChap);
             Bind("settings.groupCache", cardCache);
             Bind("settings.groupSsd", cardSsd);
             Bind("settings.l2Manage", btnL2Manage);
@@ -239,6 +245,8 @@ namespace FlyDisk
             _tips.SetToolTip(lblListenPort, Locale.T("settings.tip.listenPort"));
             _tips.SetToolTip(numListenPort, Locale.T("settings.tip.listenPort"));
             _tips.SetToolTip(chkAutoIscsiLogin, Locale.T("settings.tip.autoIscsiLogin"));
+            _tips.SetToolTip(btnIscsiCredential, Locale.T("settings.tip.iscsiCredential"));
+            _tips.SetToolTip(lblIscsiChap, Locale.T("settings.tip.iscsiCredential"));
             _tips.SetToolTip(lblL2Summary, Locale.T("settings.tip.l2Summary"));
             _tips.SetToolTip(btnL2Manage, Locale.T("settings.tip.l2Manage"));
             _tips.SetToolTip(btnModeManage, Locale.T("settings.tip.modeManage"));
@@ -458,6 +466,15 @@ namespace FlyDisk
 
             Dialogs.Fail(this, Locale.T("dialog.fail.openDocs"),
                 string.Format(Locale.T("settings.msg.docsOpenFailed"), HelpDocument.FilePath));
+        }
+
+        /// <summary>
+        /// 「本地 iSCSI 访问密钥…」：打开模态窗口查看 / 复制 / 重置 CHAP 凭据。
+        /// 重置仅在未加速时可用（设置页本身只在未加速时可打开；窗口内再用 <see cref="_isAccelerating"/> 兜底）。
+        /// </summary>
+        private void btnIscsiCredential_Click(object? sender, EventArgs e)
+        {
+            IscsiCredentialForm.Run(this, _isAccelerating);
         }
 
         /// <summary>

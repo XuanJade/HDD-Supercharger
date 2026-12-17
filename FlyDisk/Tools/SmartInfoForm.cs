@@ -38,9 +38,9 @@ namespace FlyDisk
     /// （见 <see cref="PhysicalDiskHandle.TryProbeSmartPage"/>：SMART IOCTL 要写权限，只读句柄必失败）。
     /// 读不到（USB 桥不转发）就直说"该盘/桥不支持"，不猜、不兜底。
     /// </summary>
-    public sealed class SmartInfoForm : AntdUI.Window
+    public sealed class SmartInfoForm : AntdUI.Window, ILocalizable
     {
-        private readonly Func<int, TargetService?> _engineLookup;
+        private readonly Func<int, IEngineSession?> _engineLookup;
 
         private readonly AntdUI.Select _diskBox = new();
         private readonly AntdUI.Button _refresh = new();
@@ -51,7 +51,28 @@ namespace FlyDisk
 
         private List<PhysicalDiskInfo> _disks = new();
 
-        public SmartInfoForm(Func<int, TargetService?> engineLookup)
+        /// <summary>递增的读取请求代号：只接受最新一次选中盘的异步结果，过期结果直接丢弃。</summary>
+        private int _readSeq;
+
+        /// <summary>正在读取 SMART（跨语言切换重建正文时据此保留占位状态）。</summary>
+        private bool _reading;
+
+        /// <summary>重建下拉项/刷新列表时抑制 SelectedIndexChanged，避免重复触发读取。</summary>
+        private bool _suppressSelectionChange;
+
+        private string _statusKey = string.Empty;
+        private object?[] _statusArgs = Array.Empty<object?>();
+
+        private PhysicalDiskInfo? _lastDisk;
+        private SmartInfo? _lastInfo;
+        private bool _lastFromSession;
+        private bool _lastAccelerating;
+        private string? _lastError;
+
+        /// <summary>静态文本登记表（见 <see cref="ILocalizable"/>）</summary>
+        public Dictionary<string, List<Control>> TextBindings { get; } = new();
+
+        public SmartInfoForm(Func<int, IEngineSession?> engineLookup)
         {
             _engineLookup = engineLookup;
 
@@ -68,6 +89,7 @@ namespace FlyDisk
             Icon = AppIcon.Current;
 
             BuildLayout();
+            BindStaticText();
             ThemeManager.Apply(this);
             UIThemeHelper.Apply(this);
             // AntdUI.Window/全局字体下，构造期设置的 AutoScaleDimensions 会被当前字体度量覆盖；
@@ -106,8 +128,16 @@ namespace FlyDisk
             _copy.Click += (s, e) =>
             {
                 if (string.IsNullOrEmpty(_body.Text)) return;
-                Clipboard.SetText(_body.Text);
-                _status.Text = Locale.T("smart.copied");
+                try
+                {
+                    Clipboard.SetText(_body.Text);
+                    SetStatus("smart.copied");
+                }
+                catch (Exception ex)
+                {
+                    // 剪贴板被别的进程占用/拒绝时不能把异常抛到 UI 线程
+                    SetStatus("report.failed", ex.Message);
+                }
             };
 
             top.Controls.Add(_diskBox);
@@ -136,35 +166,134 @@ namespace FlyDisk
             Controls.Add(_header);
         }
 
+        private void BindStaticText()
+        {
+            Bind("smart.title", this, _header);
+            Bind("smart.refresh", _refresh);
+            Bind("smart.copy", _copy);
+        }
+
+        private void Bind(string key, params Control[] controls)
+        {
+            if (!TextBindings.TryGetValue(key, out List<Control>? list))
+            {
+                list = new List<Control>();
+                TextBindings[key] = list;
+            }
+            list.AddRange(controls);
+        }
+
+        /// <summary>语言切换后由 <see cref="LocalizationManager"/> 调用：刷新标题/按钮/下拉项/状态与已显示正文。</summary>
+        public void ApplyDynamicText()
+        {
+            if (IsDisposed || Disposing) return;
+            Text = Locale.T("smart.title");
+            _header.Text = Locale.T("smart.title");
+            _refresh.Text = Locale.T("smart.refresh");
+            _copy.Text = Locale.T("smart.copy");
+            RebuildDiskItems();
+            ReapplyStatus();
+            ReapplyBody();
+        }
+
+        private void SetStatus(string key, params object?[] args)
+        {
+            _statusKey = key;
+            _statusArgs = args;
+            _status.Text = Locale.T(key, args);
+        }
+
+        private void ReapplyStatus()
+        {
+            if (_reading)
+            {
+                _status.Text = Locale.T("smart.reading");
+                return;
+            }
+            if (_statusKey.Length > 0) _status.Text = Locale.T(_statusKey, _statusArgs);
+        }
+
+        private void ReapplyBody()
+        {
+            if (_reading) return;
+            if (_lastDisk != null && _lastInfo != null)
+            {
+                _body.Text = BuildReport(_lastDisk, _lastInfo, _lastFromSession, _lastAccelerating);
+            }
+            else if (_lastError != null)
+            {
+                _body.Text = Locale.T("smart.readFailed", _lastError);
+            }
+        }
+
+        /// <summary>语言切换后重建下拉项：保留当前选中下标，不重新读取 SMART。</summary>
+        private void RebuildDiskItems()
+        {
+            int selected = _diskBox.SelectedIndex;
+            bool oldSuppress = _suppressSelectionChange;
+            _suppressSelectionChange = true;
+            try
+            {
+                _diskBox.Items.Clear();
+                foreach (PhysicalDiskInfo disk in _disks) _diskBox.Items.Add(FormatDiskItem(disk));
+                if (_disks.Count > 0)
+                {
+                    _diskBox.SelectedIndex = selected >= 0 && selected < _disks.Count ? selected : 0;
+                }
+            }
+            finally
+            {
+                _suppressSelectionChange = oldSuppress;
+            }
+        }
+
+        private static string FormatDiskItem(PhysicalDiskInfo disk)
+            => "#" + disk.DiskNumber + "  " + disk.Model + "  " + disk.SizeText + "  " + DescribeKind(disk);
+
         /// <summary>重新枚举物理盘（只列机械盘：需求 1 明确"只读机械硬盘的"；识别不了的按未知列出来）</summary>
         private void ReloadDisks()
         {
+            _readSeq++;              // 作废仍在途的旧读取
+            _reading = false;
+            _lastDisk = null;
+            _lastInfo = null;
+            _lastError = null;
             _disks = new List<PhysicalDiskInfo>();
-            _diskBox.Items.Clear();
 
+            bool oldSuppress = _suppressSelectionChange;
+            _suppressSelectionChange = true;
             try
             {
-                foreach (PhysicalDiskInfo disk in PhysicalDiskHandle.Enumerate().OrderBy(d => d.DiskNumber))
+                _diskBox.Items.Clear();
+                try
                 {
-                    _disks.Add(disk);
-                    _diskBox.Items.Add("#" + disk.DiskNumber + "  " + disk.Model + "  " +
-                                       disk.SizeText + "  " + DescribeKind(disk));
+                    foreach (PhysicalDiskInfo disk in PhysicalDiskHandle.Enumerate().OrderBy(d => d.DiskNumber))
+                    {
+                        _disks.Add(disk);
+                        _diskBox.Items.Add(FormatDiskItem(disk));
+                    }
                 }
+                catch (Exception ex)
+                {
+                    SetStatus("main.msg.enumerateFailed", ex.Message);
+                    return;
+                }
+
+                if (_disks.Count == 0)
+                {
+                    SetStatus("main.msg.noDisks");
+                    _body.Text = string.Empty;
+                    return;
+                }
+
+                _diskBox.SelectedIndex = 0;
             }
-            catch (Exception ex)
+            finally
             {
-                _status.Text = Locale.T("main.msg.enumerateFailed", ex.Message);
-                return;
+                _suppressSelectionChange = oldSuppress;
             }
 
-            if (_disks.Count == 0)
-            {
-                _status.Text = Locale.T("main.msg.noDisks");
-                _body.Text = string.Empty;
-                return;
-            }
-
-            _diskBox.SelectedIndex = 0;
+            ReadSelected();
         }
 
         /// <summary>机械 / 固态 / 未知（靠"寻道惩罚"判断；查询失败就是未知，不猜）</summary>
@@ -177,30 +306,54 @@ namespace FlyDisk
         /// <summary>读当前选中盘并渲染</summary>
         private async void ReadSelected()
         {
+            if (_suppressSelectionChange) return;
             int index = _diskBox.SelectedIndex;
             if (index < 0 || index >= _disks.Count) return;
 
             PhysicalDiskInfo disk = _disks[index];
-            _status.Text = Locale.T("smart.reading");
+            int requestId = ++_readSeq;
+            _reading = true;
+            _lastDisk = null;
+            _lastInfo = null;
+            _lastFromSession = false;
+            _lastAccelerating = false;
+            _lastError = null;
+            SetStatus("smart.reading");
             _body.Text = string.Empty;
 
             try
             {
-                (SmartInfo info, bool fromSession) = await Task.Run(() => ReadSmart(disk));
-                _body.Text = BuildReport(disk, info, fromSession);
-                _status.Text = info.Valid ? Locale.T("smart.ok") : Locale.T("smart.unreadable");
+                // 引擎引用必须在 UI 线程解析：_engineLookup 会访问主窗体的会话列表，后台线程只持有局部引用。
+                IEngineSession? engine = _engineLookup(disk.DiskNumber);
+                (SmartInfo info, bool fromSession) = await Task.Run(() => ReadSmart(disk, engine));
+
+                // 过期请求（切换了盘 / 刷新了列表 / 窗口已关闭）不得覆盖当前界面
+                if (requestId != _readSeq || IsDisposed || Disposing) return;
+
+                bool accelerating = engine != null;
+                _reading = false;
+                _lastDisk = disk;
+                _lastInfo = info;
+                _lastFromSession = fromSession;
+                _lastAccelerating = accelerating;
+                _body.Text = BuildReport(disk, info, fromSession, accelerating);
+                SetStatus(info.Valid ? "smart.ok" : "smart.unreadable");
             }
             catch (Exception ex)
             {
+                if (requestId != _readSeq || IsDisposed || Disposing) return;
+                _reading = false;
+                _lastDisk = null;
+                _lastInfo = null;
+                _lastError = ex.Message;
                 _body.Text = Locale.T("smart.readFailed", ex.Message);
-                _status.Text = Locale.T("smart.unreadable");
+                SetStatus("smart.unreadable");
             }
         }
 
-        /// <summary>加速中的盘用会话句柄，其余用临时探测句柄</summary>
-        private (SmartInfo Info, bool FromSession) ReadSmart(PhysicalDiskInfo disk)
+        /// <summary>加速中的盘用会话句柄，其余用临时探测句柄（engine 已在 UI 线程取好传入）</summary>
+        private static (SmartInfo Info, bool FromSession) ReadSmart(PhysicalDiskInfo disk, IEngineSession? engine)
         {
-            TargetService? engine = _engineLookup(disk.DiskNumber);
             if (engine != null && engine.TryReadSmartPage(out byte[] page))
             {
                 return (SmartInfoReader.Parse(page), true);
@@ -214,7 +367,7 @@ namespace FlyDisk
             return (SmartInfo.Empty, false);
         }
 
-        private string BuildReport(PhysicalDiskInfo disk, SmartInfo info, bool fromSession)
+        private static string BuildReport(PhysicalDiskInfo disk, SmartInfo info, bool fromSession, bool accelerating)
         {
             var sb = new StringBuilder();
             sb.AppendLine(Locale.T("smart.heading"));
@@ -223,7 +376,7 @@ namespace FlyDisk
                 disk.SizeText));
             sb.AppendLine(Locale.T("smart.busLine", disk.BusType, DescribeKind(disk),
                 disk.IncursSeekPenalty ? Locale.T("smart.kind.hdd") : Locale.T("smart.kind.ssd")));
-            string stateText = _engineLookup(disk.DiskNumber) != null
+            string stateText = accelerating
                 ? Locale.T("smart.state.accelerating")
                 : disk.IsOnline ? Locale.T("smart.state.online") : Locale.T("smart.state.offline");
             sb.AppendLine(Locale.T("smart.stateLine", stateText));
@@ -265,6 +418,12 @@ namespace FlyDisk
             }
 
             return sb.ToString();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _readSeq++;   // 作废在途读取，避免异步结果回到已释放的窗体
+            base.Dispose(disposing);
         }
     }
 }

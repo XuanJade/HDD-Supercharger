@@ -639,8 +639,9 @@
 
 <h3>高级</h3>
 <ul>
-    <li><strong>iSCSI 端点</strong>：监听地址（默认 <code>127.0.0.1</code>）与端口（默认 <code>3260</code>，范围 1–65535）。只监听回环；除非与已有 iSCSI 冲突，否则不用改。</li>
+    <li><strong>iSCSI 端点</strong>：监听地址（默认 <code>127.0.0.1</code>）与端口（默认 <code>3260</code>，范围 1–65535）。只监听回环；除非与已有 iSCSI 冲突，否则不用改。本地目标强制启用 CHAP 认证（见下一条）。</li>
     <li><strong>启用自动 iSCSI 登录</strong>：仅供调试或特殊情况使用，默认<strong>开启</strong>。开启时程序启动 target 后会自动连接，盘符直接回来。关闭后 target 照常监听，但需要你到系统自带的「iSCSI 发起程序」手动连接。</li>
+    <li><strong>本地 iSCSI 访问密钥…</strong>：打开「本地 iSCSI 访问密钥」窗口，查看 / 复制 / 重置本地 iSCSI 的 CHAP 登录信息。用户名固定为 <code>FlyDisk</code>，密钥为 16 位随机字母数字，首次启动加速时自动生成；密钥使用 Windows DPAPI（本机）加密保存在 <code>%ProgramData%\FlyDisk\iscsi-chap.dat</code>，文件权限仅授予 Administrators 与 SYSTEM，<strong>不会写入日志或诊断报告</strong>。重置密钥需要在没有加速会话时进行，二次确认后旧密钥立即失效；下一次启动加速会自动使用新密钥。<strong>关闭自动登录、改为手动挂载时，必须使用这里的用户名与密钥启用 CHAP 登录，否则连接会被拒绝。</strong></li>
     <li><strong>L1 调参、L2 调参</strong>：一般无需修改。如果你对我们的缓存淘汰算法有很深的了解，希望改变参数尝试更多组合，可以试试。</li>
     
 </ul>
@@ -780,15 +781,21 @@
 <p>如果确实关不掉，可选「强制停止」——它会立即断开连接，正在使用这块盘的程序可能报错，但缓存账本仍会正常落盘。</p>
 
 <h3>提示自动 iSCSI 登录失败（或你已关闭自动登录）？</h3>
-<p>先到「设置」关闭「启用自动 iSCSI 登录」并重新启动加速；启动成功后，到「开始菜单 → Windows 管理工具 → iSCSI 发起程序」手动连接目标（错误提示里会给出目标 IQN 与端点）。首次使用 iSCSI 发起程序的方法如下：</p>
+<p>先到「设置」关闭「启用自动 iSCSI 登录」并重新启动加速；启动成功后，到「开始菜单 → Windows 管理工具 → iSCSI 发起程序」手动连接目标（错误提示里会给出目标 IQN 与端点）。<strong>本地 iSCSI 已强制启用 CHAP 认证：手动连接时必须启用 CHAP 登录</strong>，用户名固定为 <code>FlyDisk</code>，密钥请到「设置 → 本地 iSCSI 访问密钥…」点「显示」或「复制密钥」取得。首次使用 iSCSI 发起程序的方法如下：</p>
 <ol>
   <li> 打开&nbsp;iSCSI 发起程序</li>
-  <li>点击发现选项卡 → 发现门户(P) → IP地址填写“127.0.0.1”→ 确定(O)</li>
-  <li>点击目标选项卡 → 刷新(R) → 连接(N) → 确定</li>
+  <li>点击发现选项卡 → 发现门户(P) → IP地址填写“127.0.0.1”→ 确定(O)（发现会话不需要认证）</li>
+  <li>点击目标选项卡 → 刷新(R) → 选中目标 → <strong>连接(N)</strong>（不要用「快速连接」：它不支持 CHAP）→ 在「连接到目标」对话框点<strong>「高级…」</strong></li>
+  <li>在「高级设置」里勾选<strong>「启用 CHAP 登录」</strong>：名称（Name）填 <code>FlyDisk</code>，目标机密（Target secret）填上一步复制到的密钥 → 确定 → 确定</li>
   <li>去此电脑中检查加速盘出现，使用一切正常&nbsp;</li>
 </ol>
+<p class="tip">&nbsp;命令行等价说明（可选，需管理员命令行）：<code>iscsicli AddTargetPortal 127.0.0.1 3260</code> 注册门户并发现目标 → <code>iscsicli ListTargets</code> 查看目标 IQN（也应与错误提示一致）→ <code>iscsicli QLoginTarget &lt;目标IQN&gt; FlyDisk &lt;密钥&gt;</code> 携带 CHAP 用户名与密钥登录。</p>
 
 <p>如果依旧有问题可以将项目源代码下载下来拿着咨询 AI&nbsp;</p>
+
+<h3>关闭主界面或主界面崩溃后，加速盘会中断吗？</h3>
+<p>不会。加速引擎运行在独立的 <code>FlyDisk.EngineHost.exe</code> 进程中（如安装了 <code>FlyDiskEngineHost</code> Windows 服务则优先使用服务），主界面只通过本机受权限保护的命名管道控制它。主界面缩到托盘、退出甚至崩溃都不会中断已挂载的加速盘；重新打开 FlyDisk 会自动重新附着仍在运行的会话，继续显示状态并可正常停止。若确实需要结束引擎，请先重新打开主界面停止加速（不要在任务管理器里直接结束 <code>FlyDisk.EngineHost.exe</code>，否则相当于强行中断）。</p>
+<p class="tip">&nbsp;高级用法（可选，需管理员命令行）：<code>sc.exe create FlyDiskEngineHost binPath= "\"完整路径\FlyDisk.EngineHost.exe\" --service" start= auto</code> 可将引擎注册为 Windows 服务，之后主界面会优先连接该服务；不再使用时用 <code>sc.exe delete FlyDiskEngineHost</code> 卸载。</p>
 
 <h2 id="notices-zh">第三方组件与许可证</h2>
 <p>FlyDisk 自身以 <strong>GNU GPL v3 或更新</strong>发布。此外它在构建与运行中使用了下列第三方组件与资源，谨此致谢。各组件的许可证全文集中列在本页末尾，语言中立，不随中英切换重复。</p>
@@ -1076,8 +1083,9 @@
 
 <h3>Advanced</h3>
 <ul>
-    <li><strong>iSCSI endpoint</strong>: listen address (default <code>127.0.0.1</code>) and port (default <code>3260</code>, range 1–65535). Loopback only; leave it alone unless it conflicts with an existing iSCSI setup.</li>
+    <li><strong>iSCSI endpoint</strong>: listen address (default <code>127.0.0.1</code>) and port (default <code>3260</code>, range 1–65535). Loopback only; leave it alone unless it conflicts with an existing iSCSI setup. The local target enforces CHAP authentication (see the next item).</li>
     <li><strong>Log in to iSCSI automatically</strong>: for debugging or special cases only, <strong>on</strong> by default. When on, the program connects automatically right after starting the target, so the drive letters come back immediately. When off, the target still listens, but you must connect manually from the Windows "iSCSI Initiator".</li>
+    <li><strong>Local iSCSI access key…</strong>: opens the "Local iSCSI access key" window to view / copy / reset the CHAP credentials for the local iSCSI target. The user name is fixed to <code>FlyDisk</code> and the key is a random 16-character alphanumeric string generated on the first acceleration start. The key is encrypted with Windows DPAPI (local machine) and stored at <code>%ProgramData%\FlyDisk\iscsi-chap.dat</code>; only Administrators and SYSTEM can read the file, and <strong>the key is never written to logs or diagnostic reports</strong>. Resetting the key requires that no acceleration session is running; after a second confirmation the old key stops working immediately and the next acceleration start uses the new key. <strong>If you turn automatic login off and mount manually, you must enable CHAP logon with this user name and key, otherwise the connection is refused.</strong></li>
     <li><strong>L1 tuning, L2 tuning</strong>: normally no need to change. If you know our eviction algorithms very well and want to try other parameter combinations, you can experiment.</li>
 </ul>
 
@@ -1216,15 +1224,19 @@
 <p>If they cannot be closed, choose "Force Stop": it disconnects immediately and the programs using the disk may report errors, but the cache ledger is still committed cleanly.</p>
 
 <h3>It says automatic iSCSI login failed (or you turned auto-login off)?</h3>
-<p>First turn off "Log in to iSCSI automatically" in Settings and start acceleration again. Once startup succeeds, go to "Start menu → Windows Administrative Tools → iSCSI Initiator" and connect to the target manually (the error message includes the target IQN and endpoint). For first-time use of the iSCSI Initiator, the steps are:</p>
+<p>First turn off "Log in to iSCSI automatically" in Settings and start acceleration again. Once startup succeeds, go to "Start menu → Windows Administrative Tools → iSCSI Initiator" and connect to the target manually (the error message includes the target IQN and endpoint). <strong>The local iSCSI target enforces CHAP authentication: manual connections must enable CHAP logon.</strong> The user name is always <code>FlyDisk</code>; get the key from "Settings → Local iSCSI access key…" (Show or Copy key). For first-time use of the iSCSI Initiator, the steps are:</p>
 <ol>
   <li> Open the iSCSI Initiator.</li>
-  <li>Click the Discovery tab → Discover Portal (P) → enter "127.0.0.1" as the IP address → OK (O).</li>
-  <li>Click the Targets tab → Refresh (R) → Connect (N) → OK.</li>
+  <li>Click the Discovery tab → Discover Portal (P) → enter "127.0.0.1" as the IP address → OK (O). Discovery sessions do not require authentication.</li>
+  <li>Click the Targets tab → Refresh (R) → select the target → <strong>Connect (N)</strong> (do not use Quick Connect: it does not support CHAP) → click <strong>"Advanced…"</strong> in the Connect to Target dialog.</li>
+  <li>In Advanced Settings, tick <strong>"Enable CHAP log-on"</strong>: enter <code>FlyDisk</code> as the user name (Name) and the key you copied as Target secret → OK → OK.</li>
   <li>Check in "This PC" that the accelerated disk appears and works normally.&nbsp;</li>
 </ol>
+<p class="tip">&nbsp;Command-line equivalent (optional, elevated prompt): <code>iscsicli AddTargetPortal 127.0.0.1 3260</code> registers the portal and discovers targets → <code>iscsicli ListTargets</code> shows the target IQN (also shown in the error message) → <code>iscsicli QLoginTarget &lt;TargetIQN&gt; FlyDisk &lt;key&gt;</code> logs in with the CHAP user name and key.</p>
 
-<p>If there are still problems, you can download the project source code and consult an AI with it.&nbsp;</p>
+<h3>Does closing the UI or a UI crash interrupt accelerated disks?</h3>
+<p>No. The acceleration engine runs in a separate <code>FlyDisk.EngineHost.exe</code> process (or the <code>FlyDiskEngineHost</code> Windows service when installed), controlled by the UI over a local, permission-protected named pipe. Hiding the UI to the tray, exiting, or a UI crash will not interrupt mounted accelerated disks; reopening FlyDisk re-attaches to the running sessions automatically and lets you view status and stop them normally. If you really need to end the engine, reopen the UI and stop acceleration first (do not kill <code>FlyDisk.EngineHost.exe</code> from Task Manager: that is an abrupt interruption).</p>
+<p class="tip">&nbsp;Advanced (optional, elevated command prompt): <code>sc.exe create FlyDiskEngineHost binPath= "\"full-path\FlyDisk.EngineHost.exe\" --service" start= auto</code> registers the engine as a Windows service; the UI will prefer that service. Remove it with <code>sc.exe delete FlyDiskEngineHost</code>.</p>
 
 <h2 id="notices-en">Third-Party Notices</h2>
 <p>FlyDisk itself is released under the <strong>GNU GPL v3 or later</strong>. In addition, it uses the following third-party components and resources. Their full license texts are collected at the end of this page; they are language-neutral and are not duplicated per language.</p>
