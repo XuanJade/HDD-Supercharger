@@ -1513,7 +1513,7 @@ namespace FlyDisk
         private void RequestStopSkip()
         {
             if (_stopSkipRequested) return;
-            if (!Dialogs.ConfirmDanger(this, Locale.T("stop.skip.title"), Locale.T("stop.skip.body")))
+            if (!Dialogs.ConfirmDanger(this, Locale.T("stop.skip.title"), Locale.T("stop.skip.body"), Locale.T("stop.skip.confirmButton")))
                 return;
 
             _stopSkipRequested = true;
@@ -3394,9 +3394,10 @@ namespace FlyDisk
                 else speed++;
             }
 
-            string text = safe + speed + speedProtected == 0
-                ? Locale.T("mode.status.none")
-                : Locale.T("mode.status.running3", safe, speed, speedProtected);
+            // 没有任何活动会话时必须停在这里：_lastStats 是停止前的最后一份快照，
+            // 再往后拼 Preheat/待写回 会把已不存在的状态挂在「未加速」后面（§27 观察）。
+            if (safe + speed + speedProtected == 0) return Locale.T("mode.status.none");
+            string text = Locale.T("mode.status.running3", safe, speed, speedProtected);
 
             CacheStats? stats = _lastStats;
             if (stats?.PreheatActive == true && stats.PreheatTotalBlocks > 0)

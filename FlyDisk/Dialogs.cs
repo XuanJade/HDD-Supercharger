@@ -195,10 +195,11 @@ namespace FlyDisk
         /// W8.2-10（B-2）：红字强确认（危险配色、不设默认按钮、取消为最右保守项）。
         /// 返回 true = 用户明确选择继续。
         /// </summary>
-        public static bool ConfirmDanger(IWin32Window? owner, string title, string body)
+        public static bool ConfirmDanger(IWin32Window? owner, string title, string body, string? confirmText = null)
         {
+            // 不同场景的“继续”后果不同：调用方可提供专门按钮文案；缺省仍是原「仍然启动」。
             using var form = new ChoiceForm(title, body,
-                new[] { Locale.T("dialog.continueAnyway"), Locale.T("dialog.cancel") }, danger: true);
+                new[] { confirmText ?? Locale.T("dialog.continueAnyway"), Locale.T("dialog.cancel") }, danger: true);
             form.StartPosition = owner != null ? FormStartPosition.CenterParent : FormStartPosition.CenterScreen;
             if (owner != null) form.ShowDialog(owner);
             else form.ShowDialog();
