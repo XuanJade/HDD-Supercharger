@@ -299,9 +299,12 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>
-        /// SCSI SYNCHRONIZE CACHE / FUA 的落盘点：把**全部**未落盘的脏块同步写到源盘后才返回。
-        /// 这是 Windows 眼里“数据已持久化”的那一刻，写回形态下必须真的落盘。
-        /// 写透传形态没有缓冲，为空操作。
+        /// SCSI SYNCHRONIZE CACHE / FUA 的完成点。
+        /// 写透传形态没有缓冲，为空操作；极速（无日志）等后台搬运工把全部脏块写到源盘后才返回。
+        /// 极速·断电保护（_journal != null）时，每条写在确认前已 fsync 到 wb.journal，这里直接成功。
+        /// **有日志时返回成功只保证数据已持久化到日志，不保证已写源盘**：数据仍可能在 RAM 写回缓冲，
+        /// 依赖日志保留到正常 drain 或下次启动重放；日志丢失、被忽略、守卫冻结丢弃或损坏时，
+        /// 这些已确认写仍可能丢失（FD-072 / A-2a）。
         /// </summary>
         public void Flush()
         {
@@ -310,7 +313,8 @@ namespace FlyDisk.Engine
             {
                 if (_closed) throw new IOException(Locale.T("engine.disk.stopped"));
                 if (_writeBack == null) return;
-                // A-2a：开日志时每条已确认写都在确认前 Flush(true) 到日志；FLUSH/FUA 可直接成功。
+                // A-2a / FD-072：开日志时每条已确认写都在确认前 Flush(true) 到日志；FLUSH/FUA 可直接成功。
+                // 这个成功只代表日志持久化，不代表源盘已写入；源盘落盘仍由搬运工或 DrainWrites 完成。
                 if (_journal != null) return;
                 if (WritesBlocked)
                     throw new IOException(WriteBlockMessage ?? Locale.T("engine.guard.writeBlocked"));
@@ -324,7 +328,7 @@ namespace FlyDisk.Engine
 
         /// <summary>
         /// A-2a：删除范围刷写分支；接口仍保留，语义与 <see cref="Flush"/> 一致
-        /// （有日志直接成功；无日志等后台搬运工排空）。
+        /// （有日志时只确认已 fsync 到 wb.journal，不保证已写源盘；无日志等后台搬运工排空）。
         /// </summary>
         public void FlushRange(long lba, long sectorCount)
         {

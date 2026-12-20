@@ -271,6 +271,7 @@
 - **关机/启动失败/重联**：关机信号要唤醒停止等待（`ShutdownStopGate`），提示可被取消且收尾等待有界，超时保留需保留的状态；登录后启动失败必须确认登出（`LogoutAccepted && !StillMounted && ActiveConnections==0`）才恢复源盘，否则保持脱机不自动重试。重联 `allowNonEmptyJournal=false` 时坏头/坏尾/非空（`RequiresAttention || PendingBlocks>0`）必拒；显式允许后经 `AbandonForReonline` 同目录改名为 `.abandoned-*` 留原字节（失败回滚且不联机），绝不静默丢弃或 Reset。
 - **启动清理/仅回环/登录硬化**：启动 `CleanupStale` 必须先用 `EngineHostClient.ProbeExistingSessions()` 三态探测（只有确定无宿主/无活会话才全清；活 EngineHost 会话按精确 IQN/端口保护；Unknown/timeout fail-safe 不清理）。iSCSI 只能绑定 `127.0.0.1`（`ListenAddressPolicy`，拒 `0.0.0.0`/LAN/`::1`）；登录参数全部先验证，非法只拒该登录；限制未认证/discovery 会话数与登录文本；接收/发送异常只终止单连接。强制 CHAP 不削弱。
 - **L2 删除条目**：含 `wb.journal` 且 `WriteBackJournal.Inspect().RequiresAttention`（包括坏头/坏尾且 BlockCount=0）时拒绝清除/删除条目并提示先处理写回日志；空头/无日志才可清。运行时卷快照与 `OwnerHash` 在设置变更后仍须能定位待处理日志，旧快照确认无未处理日志后才回收；`TryClear` 仍永不改/删 `wb.journal`。
+- **带日志 FLUSH/FUA 契约（FD-072/A-2a，2026-12-20）**：`CachedPhysicalDisk.Flush` 在 `_journal != null` 时直接成功是已定的性能取舍，**不能无决策改成同步排空**；该成功只表示每条已确认写已 fsync 到 `wb.journal`，不表示已写源盘，数据仍可能在 RAM 写回缓冲。无日志的极速等搬运工真实排空，安全模式为空操作；真正把脏块写到源盘由后台搬运或 `DrainWrites` 完成。用户文档必须说明：日志被忽略/放弃、双写守卫冻结丢弃、丢失或损坏仍可能丢已确认写。`Gate1Tests.RunGate1JournaledFlushContractTests` 固定此 characterization。
 
 逐项来源、提交、测试与真机边界见 `docs/Gate1_高优先修复执行记录_20261220.md`；已获授权后的部分真机验收（含未验清单/清理恢复）见 `docs/Gate1_真机验收记录_20261220.md`。
 

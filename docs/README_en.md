@@ -78,12 +78,13 @@ Each accelerated disk has its own setting, applied on the **next** start:
 | :--- | :--- | :--- | :---: | :--- |
 | **Safe** (default) | Write-through; source disk is committed first | Lowest | No | Everyday and important data |
 | **Speed** | Acknowledged to RAM first, coalesced to disk after the default 2 s window | Writes acknowledged within the window may be lost | No | Games, caches, re-downloadable data |
-| **Speed · Power-loss protection** | Appended to the L2 `wb.journal` and `fsync`ed before acknowledgment | Journal replay after a crash | **Yes** | Speed plus protection for acknowledged writes |
+| **Speed · Power-loss protection** | Appended to the L2 `wb.journal` and `fsync`ed before acknowledgment | Journal replay after a crash; until written back, still depends on the journal surviving intact | **Yes** | Speed plus protection for acknowledged writes |
 
 - Speed and Speed · Protection use more aggressive read-side policies (L1 watermarks 85% / 95%, L2 conservative threshold 95%, sequential-stream sampling).
 - Using Speed without L2 or without protection requires a red-text confirmation before start. Please read it.
 - The write-back window defaults to 2000 ms and is adjustable from 500 to 10000 ms in the mode manager.
 - At the next start any non-empty write-back journal triggers a **mandatory** warning with three choices: replay, ignore (with a second confirmation), or abort.
+- **A successful FLUSH / FUA / SYNCHRONIZE CACHE with a journal does not mean the source disk has the data.** Each acknowledged write is `fsync`ed to `wb.journal` first, so FLUSH / FUA can succeed while the data is still in the RAM write-back buffer. It is only guaranteed durable in the journal; a background write-back or a normal-stop drain is what later writes dirty blocks to the source disk. If the journal is then ignored or abandoned, discarded on a dual-write guard freeze, lost, or damaged, acknowledged writes can still be lost.
 
 ---
 
@@ -108,8 +109,8 @@ Each accelerated disk has its own setting, applied on the **next** start:
 
 - **Reads**: L1 → L2 → source disk. Only full blocks read from the source enter the cache; sequential streams are sampled so one huge copy does not flush all hot data.
 - **Safe writes**: written through to the source disk; full-block overwrites refresh cached copies, and partial writes do not evict the whole cached block.
-- **Speed writes**: coalesced in the write-back buffer and acknowledged early; reads check the buffer first; FLUSH/FUA drain synchronously.
-- **Protected writes**: persisted to `wb.journal` before acknowledgment and replayed after a crash.
+- **Speed writes** (no journal): coalesced in the write-back buffer and acknowledged early; reads check the buffer first; FLUSH/FUA wait synchronously until dirty blocks reach the source disk.
+- **Protected writes**: `fsync`ed to `wb.journal` before acknowledgment and replayed after a crash; with a journal, a successful FLUSH/FUA means durable in the journal, **not yet on the source disk** (see above).
 
 Open [原理演示.html](../原理演示.html) for the interactive explanation (Chinese), or jump to the [5-minute tutorial](教程_5分钟上手.md).
 
@@ -144,6 +145,7 @@ The Chinese [5-minute tutorial](教程_5分钟上手.md) has the same steps with
 
 - **Beta; back up important data.** No guarantee against hardware, file-system, power-loss, BSOD or kill scenarios.
 - **Speed mode has a loss window** for acknowledged writes on power loss, BSOD or process kill. Choose Safe or Speed · Protection if that matters.
+- **Speed · Protection does not guarantee the source disk already has the data.** A successful FLUSH / FUA only confirms the data is `fsync`ed to `wb.journal` and still depends on the journal surviving to replay or normal write-back. Ignoring or abandoning the journal, discarding it on a guard freeze, losing it, or damaging it can still lose acknowledged writes; back up important data.
 - **Game anti-cheat**: there is a very small theoretical risk. Verify with a throwaway account for at least a week of intensive play before using it on an account you care about.
 - **Administrator rights required** (the exe manifest declares `requireAdministrator`).
 - **L2 disk boundary**: with L2 the disk stays offline after stop; manual re-online, another PC, or a dual-boot OS can make the cache stale. Verify L2 before trusting it.
