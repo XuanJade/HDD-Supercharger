@@ -1700,7 +1700,6 @@ namespace FlyDisk.Engine
                             _journalFaulted = true;
                             throw;
                         }
-                        if (IsJournalHighWater()) _flushSignal?.Set();
                     }
 
                     // 5) 入缓冲表（短临界区）
@@ -1833,9 +1832,17 @@ namespace FlyDisk.Engine
         {
             lock (_journalLock)
             {
-                if (_journal == null) return false;
-                long limit = WriteBackJournal.EffectiveMaxJournalBytes;
-                return _journal.Length + _journalReservedBytes >= (long)(limit * JournalHighWaterFraction);
+                // FD-076：这是给写回线程的提示水位，不是写入是否成功的判据。Append/Flush(true) 已成功、
+                // 且随后已把块发布进 RAM 缓冲时，不能再因日志读数抛异常把已确认写报成失败。
+                if (_journal == null || _journalDisposed) return false;
+                if (_journalFaulted) return true; // 唤醒写回线程把已经确认的脏块搬回源盘；新写由 TryGetWriteBackAbort 拒绝。
+                try
+                {
+                    long limit = WriteBackJournal.EffectiveMaxJournalBytes;
+                    return _journal.Length + _journalReservedBytes >= (long)(limit * JournalHighWaterFraction);
+                }
+                catch (IOException) { return true; }
+                catch (ObjectDisposedException) { return false; }
             }
         }
 
