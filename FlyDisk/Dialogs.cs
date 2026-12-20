@@ -43,6 +43,25 @@ namespace FlyDisk
     /// </summary>
     internal static class Dialogs
     {
+        // FD-048：当前正在显示的分支框（只在 UI 线程 Choose/ChooseDanger 中登记，供 Windows 关机时关掉）。
+        private static Form? _activeChoiceForm;
+
+        /// <summary>
+        /// FD-048：Windows 关机收尾用。结束正在等用户作答的分支框，避免模态框拖住关机；
+        /// 回调会按“停止等待”处理，真正的停止仍由 TryStopForShutdown 的关机信号推动。
+        /// </summary>
+        public static void CancelActiveChoice()
+        {
+            Form? form = _activeChoiceForm;
+            if (form == null || form.IsDisposed) return;
+            try
+            {
+                if (form.InvokeRequired) form.BeginInvoke(new Action(form.Close));
+                else form.Close();
+            }
+            catch { /* 关机收尾中；已释放/句柄已销毁的框无需再处理 */ }
+        }
+
         #region T1 / T2 / T3
 
         /// <summary>T1 告知：操作没有执行。用户不需要决策，只需要知道原因与出口。</summary>
@@ -135,9 +154,17 @@ namespace FlyDisk
             using var form = new ChoiceForm(title, body, choices);
             // 启动阶段（还没有主窗口）owner 为 null：CenterParent 会退化成默认位置，看起来没居中
             form.StartPosition = owner != null ? FormStartPosition.CenterParent : FormStartPosition.CenterScreen;
-            if (owner != null) form.ShowDialog(owner);
-            else form.ShowDialog();
-            return form.ChosenIndex;
+            _activeChoiceForm = form;
+            try
+            {
+                if (owner != null) form.ShowDialog(owner);
+                else form.ShowDialog();
+                return form.ChosenIndex;
+            }
+            finally
+            {
+                if (ReferenceEquals(_activeChoiceForm, form)) _activeChoiceForm = null;
+            }
         }
 
         /// <summary>
@@ -151,9 +178,17 @@ namespace FlyDisk
 
             using var form = new ChoiceForm(title, body, choices, danger: true);
             form.StartPosition = owner != null ? FormStartPosition.CenterParent : FormStartPosition.CenterScreen;
-            if (owner != null) form.ShowDialog(owner);
-            else form.ShowDialog();
-            return form.ChosenIndex;
+            _activeChoiceForm = form;
+            try
+            {
+                if (owner != null) form.ShowDialog(owner);
+                else form.ShowDialog();
+                return form.ChosenIndex;
+            }
+            finally
+            {
+                if (ReferenceEquals(_activeChoiceForm, form)) _activeChoiceForm = null;
+            }
         }
 
         /// <summary>

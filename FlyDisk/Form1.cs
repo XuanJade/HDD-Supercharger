@@ -171,6 +171,12 @@ namespace FlyDisk
         private bool _timersStoppedForExit;
         private bool _timersDisposed;
 
+        /// <summary>
+        /// FD-048：Windows 关机已进入 OnFormClosing。此时仍在等用户作答的 drain 询问必须按
+        /// “停止等待（1）”结束并关掉弹框；关闭后迟到的回调也不能再弹出一个新框卡住关机。
+        /// </summary>
+        private volatile bool _shutdownClosing;
+        private const int ShutdownStopWaitMs = 5000;
         // ===== 主界面日志：线程安全有界队列 + UI 线程批量刷新（见 Log / FlushLog）=====
         private const int LogMaxLines = 2000;
         private const int LogMaxChars = 512 * 1024;
@@ -2854,17 +2860,24 @@ namespace FlyDisk
 
                     Func<DrainResult, int>? drainPrompt = result =>
                     {
+                        // FD-048：关机开始后不再向 UI 发新弹框；已弹出的框由 OnFormClosing 关掉，
+                        // Choose 返回后也强制为“停止等待（1）”，引擎据此走保留日志 + 脏账本路径。
+                        if (_shutdownClosing) return 1;
                         try
                         {
                             return (int)Invoke(new Func<int>(() =>
-                                Dialogs.Choose(this, Locale.T("stop.drain.title"),
+                            {
+                                if (_shutdownClosing) return 1;
+                                int chosen = Dialogs.Choose(this, Locale.T("stop.drain.title"),
                                     Locale.T("stop.drain.body",
                                         DiskText.Full(session.Disk, forceOffline: true),
                                         result.RemainingBlocks,
                                         ServiceConstants.FormatBytes(result.RemainingBytes)),
                                     Locale.T("stop.drain.wait"),
                                     Locale.T("stop.drain.force"),
-                                    Locale.T("stop.drain.cancel"))));
+                                    Locale.T("stop.drain.cancel"));
+                                return _shutdownClosing ? 1 : chosen;
+                            }));
                         }
                         catch (Exception ex)
                         {
@@ -2873,6 +2886,8 @@ namespace FlyDisk
                         }
                     };
                     EngineResult stopped = await Task.Run(() => session.Engine.Stop(true, drainPrompt, progress));
+                    // FD-048：关机收尾已接管（独立有界任务），这里不能再弹任何停止失败/重联框。
+                    if (_shutdownClosing) { anyLeftOffline = true; break; }
                     if (!stopped.Ok)
                     {
                         // W8.2-4（C-6）：用户已确认跳过本轮 ⇒ 不弹普通失败分支，直接强制停止（脏账本）。
@@ -2969,7 +2984,7 @@ namespace FlyDisk
                 // 停止会被"还有 iSCSI 连接"拒绝（见 TargetService.Stop），这类拒绝要弹出来，
                 // 否则用户只看到按钮弹回来、以为程序卡了
                 Log(Locale.T("main.log.stopFailed", ex.Message));
-                Dialogs.Fail(this, Locale.T("dialog.stopRejected"), ex.Message);
+                if (!_shutdownClosing) Dialogs.Fail(this, Locale.T("dialog.stopRejected"), ex.Message);
             }
             finally
             {
@@ -2990,6 +3005,7 @@ namespace FlyDisk
         /// </summary>
         private async Task<bool> HandleStopFailureAsync(Session session, EngineResult failed)
         {
+            if (_shutdownClosing) return false;
             string reason = DescribeStopFailure(failed);
 
             // 0xEFFF0040 = Windows 说"设备还在使用"。先扫一次是谁打开着克隆盘上的文件：
@@ -3068,9 +3084,10 @@ namespace FlyDisk
                     $"写回待恢复审计：disk={diskText} retainedBlocks={drain.DroppedBlocks} retainedBytes={drain.DroppedBytes} " +
                     $"journalRecoveryPending={drain.JournalRecoveryPending} guardFrozen={drain.GuardFrozen} utc={_state.LastJournalRecoveryUtc}" +
                     (recoveryAuditError.Length > 0 ? $"（state.json 保存失败：{recoveryAuditError}）" : ""));
-                Dialogs.Notice(this, Locale.T("dialog.drainRecoveryPending"),
-                    Locale.T("main.msg.drainRecoveryPending", diskText, drain.DroppedBlocks, bytesText,
-                        Locale.T("main.msg.drainRecoveryPendingAdvice")));
+                if (!_shutdownClosing)
+                    Dialogs.Notice(this, Locale.T("dialog.drainRecoveryPending"),
+                        Locale.T("main.msg.drainRecoveryPending", diskText, drain.DroppedBlocks, bytesText,
+                            Locale.T("main.msg.drainRecoveryPendingAdvice")));
                 return;
             }
             _state.LastDroppedBlocks = drain.DroppedBlocks;
@@ -3088,10 +3105,11 @@ namespace FlyDisk
                 $"写回丢弃审计：disk={diskText} droppedBlocks={drain.DroppedBlocks} droppedBytes={drain.DroppedBytes} " +
                 $"guardFrozen={drain.GuardFrozen} utc={_state.LastDroppedUtc}" +
                 (auditError.Length > 0 ? $"（state.json 保存失败：{auditError}）" : ""));
-            Dialogs.Notice(this, Locale.T(drain.GuardFrozen
-                    ? "dialog.drainDroppedGuard" : "dialog.drainDroppedForced"),
-                Locale.T("main.msg.drainDropped", diskText, drain.DroppedBlocks, bytes,
-                    Locale.T("main.msg.drainDroppedAdvice")));
+            if (!_shutdownClosing)
+                Dialogs.Notice(this, Locale.T(drain.GuardFrozen
+                        ? "dialog.drainDroppedGuard" : "dialog.drainDroppedForced"),
+                    Locale.T("main.msg.drainDropped", diskText, drain.DroppedBlocks, bytes,
+                        Locale.T("main.msg.drainDroppedAdvice")));
         }
 
         /// <summary>
@@ -3612,15 +3630,53 @@ namespace FlyDisk
             // **多盘时逐个会话收尾**（每个会话各落自己的账本、各摘自己的 iSCSI 会话）。
             // 界面此刻正在关闭，故不写日志框；过程细节由引擎落 debug-security.log。
             if (e.CloseReason == CloseReason.WindowsShutDown)
-            {
-                foreach (Session session in _sessions)
-                {
-                    session.Engine.TryStopForShutdown();
-                }
-                _sessions.Clear();
-            }
+                StopSessionsForWindowsShutdown();
 
             base.OnFormClosing(e);
+        }
+
+        /// <summary>
+        /// FD-048：关机收尾不再由 UI 线程直接抢 _lifecycleLock。先置关机态并取消 drain 弹框，
+        /// 再把每会话的 TryStopForShutdown 放到独立任务（先置信号再取锁）；UI 线程只在总时限内
+        /// 等这些任务，不会像旧同步调用那样把消息循环永远钉住。到时限仍未完成就记录并继续关机。
+        /// </summary>
+        private void StopSessionsForWindowsShutdown()
+        {
+            _shutdownClosing = true;
+            Dialogs.CancelActiveChoice();
+            Session[] sessions = _sessions.ToArray();
+            if (sessions.Length == 0) return;
+
+            Task<bool>[] tasks = new Task<bool>[sessions.Length];
+            for (int i = 0; i < sessions.Length; i++)
+            {
+                Session session = sessions[i];
+                tasks[i] = Task.Run(() =>
+                {
+                    try { return session.Engine.TryStopForShutdown(); }
+                    catch (Exception ex)
+                    {
+                        LogService.DebugFile($"Windows 关机：会话停止收尾抛出异常：{ex.Message}");
+                        return false;
+                    }
+                });
+            }
+
+            // 所有任务一启动就各自先置引擎的关机信号（TryStopForShutdown 的第一步），
+            // 因此正常 Stop 的 drain 询问 / 在途等待能在 UI 线程等待期间被唤醒。
+            bool allCompleted = Task.WaitAll(tasks, ShutdownStopWaitMs);
+            if (allCompleted)
+            {
+                int clean = tasks.Count(t => t.Status == TaskStatus.RanToCompletion && t.Result);
+                if (clean != tasks.Length)
+                    LogService.DebugFile($"Windows 关机：{tasks.Length - clean} 个会话的收尾未完整报告完成（详见引擎日志），按关机继续退出");
+            }
+            else
+            {
+                LogService.DebugFile($"Windows 关机：等待 {ShutdownStopWaitMs} ms 后仍有 " +
+                    $"{tasks.Count(t => !t.IsCompleted)} 个会话停止收尾未完成；关机信号已发出，继续关机而不无限等待");
+            }
+            _sessions.Clear();
         }
 
         /// <summary>

@@ -133,8 +133,12 @@ namespace FlyDisk.Engine
         private ScsiParallelTarget? _targetShim;
         private VirtualSCSITarget? _virtualTarget;
         private readonly object _lifecycleLock = new();
+        private readonly ShutdownStopGate _shutdownStop = new();
         private int _cleanupPending;
 
+        /// <summary>FD-048：关机收尾时，因在途 IO 迟迟不退出而按脏账本有界返回前，最多再等这么久。</summary>
+        private const int ShutdownIdleGraceMs = 2000;
+        private const int ShutdownIdleSliceMs = 100;
         /// <summary>
         /// W8.2-4（C-6）：用户点「跳过本轮（强制停止）」时置位；正常停止的安全门在轮次之间/静默
         /// 等待中检查它并尽快返回，让界面接着走 ForceStop。由界面在每次停止开始前重置。
@@ -375,8 +379,9 @@ namespace FlyDisk.Engine
             _diskIdentity = PhysicalDiskHandle.DescribeIdentity(target);
             EngineResult rejected = Validate(target);
             if (!rejected.Ok) return rejected;
+            // FD-048：新会话清掉上一轮关机信号（须在持 _lifecycleLock 时做，避免与关机请求竞争）。
+            _shutdownStop.ResetForStart();
             _cloneDiscovery.Reset();
-
             // 诊断开关（逐笔高频痕迹是否落盘）必须在引擎起来之前设定
             LogService.TraceFileLoggingEnabled = _config.TraceFileLogging;
 
@@ -958,6 +963,9 @@ namespace FlyDisk.Engine
         /// <returns>是否完成了收尾（<c>false</c> = 收尾过程出错，进程照常退出）</returns>
         public bool TryStopForShutdown()
         {
+            // FD-048：先置信号再等锁。正在进行的正常 Stop 若卡在 drain 弹框或在途等待，会被这个信号唤醒；
+            // 如果先等锁，UI 线程（关机事件）与锁内等待 UI 的回调会互相等待。
+            _shutdownStop.RequestShutdown();
             lock (_lifecycleLock) return StopForShutdownCore();
         }
 
@@ -979,10 +987,12 @@ namespace FlyDisk.Engine
                 // 判空闲（超时落脏账本）→ 等真正空闲 → 释放 → 关句柄（盘保持脱机）。
                 StopCore(restoreDeviceState: false, forceDirtyLedger: !volumesFlushed);
 
+                // FD-048：若关机宽限内仍有在途 IO，StopCore 已按脏账本有界返回但保留缓存/句柄（_cleanupPending 仍为 1）。
+                bool cleanupComplete = Volatile.Read(ref _cleanupPending) == 0;
                 LogService.DebugFile(orderlyUnmount
-                    ? $"shutdown stop: orderly stop done; ledger={LastLedgerCommit}"
-                    : $"shutdown stop: forced stop (initiator logout failed); ledger={LastLedgerCommit}");
-                return true;
+                    ? $"shutdown stop: orderly stop done; ledger={LastLedgerCommit}; cleanupComplete={cleanupComplete}"
+                    : $"shutdown stop: forced stop (initiator logout failed); ledger={LastLedgerCommit}; cleanupComplete={cleanupComplete}");
+                return cleanupComplete;
             }
             catch (Exception ex)
             {
@@ -1278,14 +1288,21 @@ namespace FlyDisk.Engine
                 LogService.DebugFile($"提交 L2 账本时出错：{ex.Message}");
             }
 
-            // ③ 继续（内联）：④b / ⑤ 必须等真正空闲，期间没有任何超时能越过
+            // ③ 继续（内联）：④b / ⑤ 必须等真正空闲。
+            // FD-048：没有关机信号时仍是无限等待；收到关机信号后只再给 ShutdownIdleGraceMs，
+            // 到点仍有在途 IO 就不释放缓存/句柄（否则在途命令会访问已释放对象），按脏账本保留现场并有界返回。
             if (!idle && disk != null)
             {
-                long waitedMs = 0;
-                while (!disk.WaitForIdle(IdleLogIntervalMs))
+                bool idleAfterWait = _shutdownStop.WaitForIdle(disk.WaitForIdle, ShutdownIdleSliceMs,
+                    ShutdownIdleGraceMs, IdleLogIntervalMs,
+                    waited => LogService.DebugFile($"停止：仍在等待在途命令退出（已 {waited / 1000} 秒）"),
+                    out long waitedMs, out bool shutdownInterrupted);
+                if (!idleAfterWait && shutdownInterrupted)
                 {
-                    waitedMs += IdleLogIntervalMs;
-                    LogService.DebugFile($"停止：仍在等待在途命令退出（已 {waitedMs / 1000} 秒）");
+                    LogService.DebugFile(
+                        $"停止：关机收尾等待在途命令超过 {ShutdownIdleGraceMs} 毫秒仍未退出；账本已按脏提交，" +
+                        "保留缓存与源盘句柄（_cleanupPending=1）后按关机时限有界返回，不再释放可能仍在使用的资源");
+                    return drainResult;
                 }
                 LogService.DebugFile($"停止：在途命令已退出（共等待约 {waitedMs / 1000} 秒），继续释放资源");
             }
@@ -1323,7 +1340,7 @@ namespace FlyDisk.Engine
         /// 没有界面回调的路径（强制停止/关机/启动失败清理）不能无限等，直接撤销内存中的剩余脏块并落脏账本；
         /// FD-043：已确认写所用的非空写回日志原样保留，下次启动按 T6 重放。
         /// </summary>
-        private static DrainResult? DrainWritesWithPrompt(CachedPhysicalDisk? disk,
+        private DrainResult? DrainWritesWithPrompt(CachedPhysicalDisk? disk,
             Func<DrainResult, int>? drainPrompt)
         {
             if (disk == null) return null;
@@ -1339,10 +1356,15 @@ namespace FlyDisk.Engine
                     break;
                 }
 
-                int choice = drainPrompt(result);
+                // FD-048：询问放到独立工作项，生命周期锁的持有线程只等可被关机信号取消的结果；
+                // 关机信号以 choice=1（停止等待）走 FD-043 的保留写回日志 + 脏账本路径。
+                int choice = _shutdownStop.AwaitPrompt(() => drainPrompt(result));
                 if (choice == 1)
                 {
-                    result = disk.AbandonPendingWrites("用户选择强制停止（撤销内存缓冲，保留可恢复的写回日志）");
+                    bool shutdownAbort = _shutdownStop.IsShutdownRequested;
+                    result = disk.AbandonPendingWrites(shutdownAbort
+                        ? "关机收尾取消 drain 询问（撤销内存缓冲，保留可恢复的写回日志）"
+                        : "用户选择强制停止（撤销内存缓冲，保留可恢复的写回日志）");
                     break;
                 }
                 // 0 = 继续等待；2 = 取消停止：target 已停无法恢复，按继续等待处理，绝不悄悄丢数据
