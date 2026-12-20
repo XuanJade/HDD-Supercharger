@@ -821,12 +821,15 @@ namespace FlyDisk.Engine
                 if (group.Writes.Count == 0) return;
                 if (TryGetWriteBackAbort(out string? abort)) throw new IOException(abort);
 
-                var records = new List<IReadOnlyList<(long BlockIndex, byte[] Data)>>(group.Writes.Count);
+                // FD-051：一条原写/整组可拆为多条 ≤8 MiB 的日志记录，但仍在同一次 AppendGroup + Flush(true) 中提交。
+                var records = new List<IReadOnlyList<(long BlockIndex, byte[] Data)>>();
                 long totalJournalBytes = 0;
                 foreach (GroupStagedWrite write in group.Writes)
                 {
-                    records.Add(write.Finals);
-                    totalJournalBytes += (long)write.Finals.Count * BlockSize + WriteBackJournal.RecordHeaderSize;
+                    List<IReadOnlyList<(long BlockIndex, byte[] Data)>> split = SplitJournalRecords(write.Finals);
+                    records.AddRange(split);
+                    totalJournalBytes += (long)write.Finals.Count * BlockSize +
+                                         (long)split.Count * WriteBackJournal.RecordHeaderSize;
                 }
 
                 int timeoutMs = EffectiveWriteBackTimeoutMs;
@@ -1616,7 +1619,9 @@ namespace FlyDisk.Engine
         {
             WriteBackBuffer buffer = _writeBack!;
             long rangeBlocks = lastBlock - firstBlock + 1;
-            long journalNeeded = rangeBlocks * BlockSize + 24;
+            // FD-051：大写入必须按 ≤8 MiB 的多条记录预留头开销，不能在 Append 才失败并熔断日志。
+            long recordCount = (rangeBlocks + JournalRecordBlocks - 1) / JournalRecordBlocks;
+            long journalNeeded = rangeBlocks * BlockSize + recordCount * WriteBackJournal.RecordHeaderSize;
             int timeoutMs = EffectiveWriteBackTimeoutMs;
             long deadline = Stopwatch.GetTimestamp() +
                             (long)(timeoutMs * (double)Stopwatch.Frequency / 1000.0);
@@ -1650,14 +1655,16 @@ namespace FlyDisk.Engine
                         finals = PrepareWriteBackFinalsLocked(buffer, offset, data, firstBlock, lastBlock);
                     }
 
-                    // 4) 日志锁内 Append + Flush(true)（fsync 不持 _ioLock）
+                    // 4) 日志锁内 Append/AppendGroup + Flush(true)（fsync 不持 _ioLock）
                     if (_journal != null)
                     {
+                        List<IReadOnlyList<(long BlockIndex, byte[] Data)>> records = SplitJournalRecords(finals);
                         try
                         {
                             lock (_journalLock)
                             {
-                                _journal.Append(finals);
+                                if (records.Count == 1) _journal.Append(records[0]);
+                                else _journal.AppendGroup(records);
                                 _journalReservedBytes -= reserved;
                                 if (_journalReservedBytes < 0) _journalReservedBytes = 0;
                                 reserved = 0;
@@ -1703,6 +1710,29 @@ namespace FlyDisk.Engine
                     }
                 }
             }
+        }
+
+        /// <summary>单条日志记录最多可容纳的整块数（FD-051；8 MiB 上限保持不变）。</summary>
+        private int JournalRecordBlocks => Math.Max(1, WriteBackJournal.MaxRecordBytes / BlockSize);
+
+        /// <summary>
+        /// FD-051：把一次写回或组提交的连续整块切成 ≤MaxRecordBytes 的多条记录，仅复制列表引用、不改数据与块序。
+        /// 调用方必须把全部分片放进同一次 AppendGroup + Flush(true)，不得逐片确认或逐片 fsync。
+        /// </summary>
+        private List<IReadOnlyList<(long BlockIndex, byte[] Data)>> SplitJournalRecords(
+            IReadOnlyList<(long BlockIndex, byte[] Data)> finals)
+        {
+            int maxRecordBlocks = JournalRecordBlocks;
+            var records = new List<IReadOnlyList<(long BlockIndex, byte[] Data)>>(
+                (finals.Count + maxRecordBlocks - 1) / maxRecordBlocks);
+            for (int start = 0; start < finals.Count; start += maxRecordBlocks)
+            {
+                int count = Math.Min(maxRecordBlocks, finals.Count - start);
+                var record = new List<(long BlockIndex, byte[] Data)>(count);
+                for (int i = 0; i < count; i++) record.Add(finals[start + i]);
+                records.Add(record);
+            }
+            return records;
         }
 
         private List<(long BlockIndex, byte[] Data)> PrepareWriteBackFinalsLocked(WriteBackBuffer buffer,
