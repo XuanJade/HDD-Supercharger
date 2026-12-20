@@ -97,21 +97,41 @@ namespace FlyDisk.Engine
                 }
             }
 
+            // FD-077：许可只代表「尚未取走的入队项」。必须在出队之前先消耗许可，不能先 TryDequeue 成功而把 Release 留在信号量里；
+            // 否则队列排空后 worker 会带着历史许可空转。
             public bool TryDequeue(out WorkItem? item)
             {
                 while (true)
                 {
+                    _available.Wait();
                     if (_queue.TryDequeue(out item)) return true;
                     if (_stopped)
                     {
                         item = null;
                         return false;
                     }
-                    _available.Wait();
                 }
             }
 
-            public bool TryDequeueNow(out WorkItem? item) => _queue.TryDequeue(out item);
+            // 写组从队列快速摘除已观察到的项时也必须消耗同一份许可；没有许可只表示入队尚未 Release，
+            // 调用方会回到阻塞 TryDequeue 等它，不会丢命令。
+            public bool TryDequeueNow(out WorkItem? item)
+            {
+                while (true)
+                {
+                    if (!_available.Wait(0))
+                    {
+                        item = null;
+                        return false;
+                    }
+                    if (_queue.TryDequeue(out item)) return true;
+                    if (_stopped)
+                    {
+                        item = null;
+                        return false;
+                    }
+                }
+            }
             public bool TryPeek(out WorkItem? item) => _queue.TryPeek(out item);
 
             public void Stop()
