@@ -212,6 +212,12 @@ namespace FlyDisk.Engine
         /// 根据日志事实生成风险判定。**首版 fail-closed：任何需要处理的非空日志都需要 T6 强警告**，
         /// 不因为本次盘脱机而静默重放（静默分支需要完整证明，见路线 W8.2-1）。
         /// </summary>
+        private static int SaturatingAdd(int total, int value)
+            => value > 0 && total > int.MaxValue - value ? int.MaxValue : total + value;
+
+        private static long SaturatingAdd(long total, long value)
+            => value > 0 && total > long.MaxValue - value ? long.MaxValue : total + value;
+
         public static JournalAssessment Assess(IReadOnlyList<JournalLocation> locations, BlockSourceInfo info,
             bool diskWasOnline, bool sameIdentityOnline, bool writeCounterProven,
             string? diskIdentity = null, int expectedBlockSize = 0)
@@ -235,10 +241,12 @@ namespace FlyDisk.Engine
 
                 attentionJournals++;
                 assessment.RequiresAttention = true;
-                assessment.RecordCount += inspection.RecordCount;
-                assessment.PendingBlocks += inspection.BlockCount;
+                // FD-069：损坏/大量日志的累计值饱和，不回绕为负数后绕过待处理数量判断。
+                assessment.RecordCount = SaturatingAdd(assessment.RecordCount, inspection.RecordCount);
+                assessment.PendingBlocks = SaturatingAdd(assessment.PendingBlocks, inspection.BlockCount);
                 if (inspection.Header.BlockSize > 0)
-                    assessment.PendingBytes += (long)inspection.BlockCount * inspection.Header.BlockSize;
+                    assessment.PendingBytes = SaturatingAdd(assessment.PendingBytes,
+                        (long)inspection.BlockCount * inspection.Header.BlockSize);
                 if (inspection.FirstBlock >= 0 && (assessment.FirstBlock < 0 || inspection.FirstBlock < assessment.FirstBlock))
                     assessment.FirstBlock = inspection.FirstBlock;
                 if (inspection.LastBlock > assessment.LastBlock) assessment.LastBlock = inspection.LastBlock;
@@ -325,7 +333,8 @@ namespace FlyDisk.Engine
             {
                 if (!location.Inspection.RequiresAttention) continue;
                 pending.Add(location);
-                result.PendingBlocks += location.Inspection.BlockCount;
+                // FD-069：放弃审计里的报告计数同样饱和。
+                result.PendingBlocks = SaturatingAdd(result.PendingBlocks, location.Inspection.BlockCount);
             }
             if (pending.Count == 0) return result;
 

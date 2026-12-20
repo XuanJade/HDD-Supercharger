@@ -318,7 +318,8 @@ namespace FlyDisk.Engine
 
                 long pos = headerSize;
                 long total = fs.Length;
-                long capacityBlocks = (header.DiskSize + header.BlockSize - 1) / header.BlockSize;
+                // FD-069：先除后加余数；DiskSize 接近 long.MaxValue 时也不溢出。
+                long capacityBlocks = CapacityBlocks(header.DiskSize, header.BlockSize);
                 byte[] recordHeader = new byte[RecordHeaderSize];
                 byte[] buffer = new byte[64 * 1024];
 
@@ -341,7 +342,7 @@ namespace FlyDisk.Engine
                     if (firstBlock < 0 || blockCount <= 0 || dataLength <= 0 ||
                         dataLength != (long)blockCount * header.BlockSize ||
                         dataLength > MaxRecordBytes ||
-                        firstBlock + blockCount > capacityBlocks)
+                        firstBlock > capacityBlocks - blockCount) // FD-069：不做可回绕的 firstBlock+blockCount
                     {
                         result.TailCorrupt = true;
                         result.TailReason = "bad-record-header";
@@ -384,6 +385,13 @@ namespace FlyDisk.Engine
                         break;
                     }
 
+                    // FD-069：累计计数到 int.MaxValue 后拒绝继续接受记录，避免回绕为负数。
+                    if (result.RecordCount == int.MaxValue || result.BlockCount > int.MaxValue - blockCount)
+                    {
+                        result.TailCorrupt = true;
+                        result.TailReason = "bad-record-header";
+                        break;
+                    }
                     result.RecordCount++;
                     result.BlockCount += blockCount;
                     if (result.FirstBlock < 0) result.FirstBlock = firstBlock;
@@ -463,7 +471,8 @@ namespace FlyDisk.Engine
 
                 long pos = headerSize;
                 long total = fs.Length;
-                long capacityBlocks = (header.DiskSize + header.BlockSize - 1) / header.BlockSize;
+                // FD-069：先除后加余数；DiskSize 接近 long.MaxValue 时也不溢出。
+                long capacityBlocks = CapacityBlocks(header.DiskSize, header.BlockSize);
                 byte[] recordHeader = new byte[RecordHeaderSize];
 
                 while (pos + RecordHeaderSize <= total)
@@ -480,7 +489,7 @@ namespace FlyDisk.Engine
                     if (firstBlock < 0 || blockCount <= 0 || dataLength <= 0 ||
                         dataLength != (long)blockCount * header.BlockSize ||
                         dataLength > MaxRecordBytes ||
-                        firstBlock + blockCount > capacityBlocks)
+                        firstBlock > capacityBlocks - blockCount) // FD-069：不做可回绕的 firstBlock+blockCount
                     {
                         break;
                     }
@@ -516,8 +525,10 @@ namespace FlyDisk.Engine
                     }
 
                     invalidateCache?.Invoke(firstBlock, blockCount);
-                    result.RecordCount++;
-                    result.ReplayedBlocks += blockCount;
+                    // FD-069：报告计数饱和，不能因极大但合法的几何/记录数回绕成负数。
+                    if (result.RecordCount < int.MaxValue) result.RecordCount++;
+                    result.ReplayedBlocks = result.ReplayedBlocks > int.MaxValue - blockCount
+                        ? int.MaxValue : result.ReplayedBlocks + blockCount;
                     result.Ranges.Add(new BlockRange(firstBlock, blockCount));
                     pos = recordStart + RecordHeaderSize + (long)dataLength;
                 }
@@ -740,6 +751,10 @@ namespace FlyDisk.Engine
 
         /// <summary>兼容旧调用：忽略失败原因（需要检查失败请用 <see cref="Reset(out string)"/>）。</summary>
         public bool Reset() => Reset(out _);
+
+        /// <summary>FD-069：向上取整的块容量；先除再加余数，避免 DiskSize + BlockSize - 1 溢出。</summary>
+        private static long CapacityBlocks(long diskSize, int blockSize)
+            => diskSize / blockSize + (diskSize % blockSize == 0 ? 0 : 1);
 
         private static bool TryParseHeader(Stream stream, long length, JournalHeaderInfo header, out int headerSize)
         {
