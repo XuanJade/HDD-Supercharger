@@ -2027,7 +2027,7 @@ namespace FlyDisk.Engine
             {
                 string names = string.Join("、", stale.ConvertAll(d => $"磁盘 {d.DiskNumber}（{d.Model}）"));
                 LogService.DebugFile($"启动前发现疑似上次强杀残留的克隆盘：{names}；再次执行残留清理并等待其消失");
-                IscsiInitiator.CleanupStale(_config.TargetIqn, _config.ListenAddress, _config.ListenPort);
+                IscsiInitiator.CleanupRuntimeStale(_config.TargetIqn, _config.ListenAddress, _config.ListenPort);
                 long deadline = Environment.TickCount64 + 5000;
                 do
                 {

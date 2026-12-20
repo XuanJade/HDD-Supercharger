@@ -251,7 +251,7 @@ namespace FlyDisk.Engine
 
             // 新的 TargetService 实例没有上一个实例的 _hasSession；整套重试时，上一次登录
             // 留下的会话只能靠枚举会话清掉。否则 Login 会直接撞 ISDSC_TARGET_ALREADY_LOGGED_IN。
-            CleanupStale(iqn, address, port);
+            CleanupRuntimeStale(iqn, address, port);
 
             ISCSI_TARGET_PORTALW portal = BuildPortal(address, port);
 
@@ -289,7 +289,7 @@ namespace FlyDisk.Engine
                 {
                     LogService.DebugFile(
                         "iSCSI initiator: target already logged in (stale session), cleanup and retry login once");
-                    CleanupStale(iqn, address, port);
+                    CleanupRuntimeStale(iqn, address, port);
                     Thread.Sleep(500);
 
                     uint readdRc = AddIScsiSendTargetPortalW(null, ISCSI_ALL_INITIATOR_PORTS, ref portalOptions, 0, ref portal);
@@ -509,10 +509,17 @@ namespace FlyDisk.Engine
         /// <paramref name="iqn"/> 的逐个登出，再注销门户。服务没在跑时直接跳过（不为清理而拉起服务）。
         /// </summary>
         public static void CleanupStale(string iqn, string address, int port)
-            => CleanupStale(iqn, address, port, null);
+            => CleanupStaleCore(iqn, address, port, null, runtimeOnly: false);
 
         /// <summary>FD-001：有存活 EngineHost 会话时只清理无主残留。保护项由 StaleIscsiCleanupPlan 精确给出。</summary>
         public static void CleanupStale(string iqn, string address, int port, IReadOnlyList<StaleIscsiTargetIdentity>? protectedTargets)
+            => CleanupStaleCore(iqn, address, port, protectedTargets, runtimeOnly: false);
+
+        /// <summary>FD-079：单个 TargetService 连接/重试只清本次精确 IQN 与本次端口，绝不碰其他盘的 -N 会话或相邻端口门户。</summary>
+        public static void CleanupRuntimeStale(string iqn, string address, int port)
+            => CleanupStaleCore(iqn, address, port, null, runtimeOnly: true);
+
+        private static void CleanupStaleCore(string iqn, string address, int port, IReadOnlyList<StaleIscsiTargetIdentity>? protectedTargets, bool runtimeOnly)
         {
             if (string.IsNullOrWhiteSpace(iqn)) return;
 
@@ -529,7 +536,8 @@ namespace FlyDisk.Engine
                 var loggedOutSessions = new HashSet<string>(StringComparer.Ordinal);
                 foreach ((ISCSI_UNIQUE_SESSION_ID id, string target) in EnumerateSessions())
                 {
-                    if (!IsKnownTargetName(target, iqn)) continue;
+                    bool targetMatches = runtimeOnly ? IsExactRuntimeCleanupTargetName(target, iqn) : IsKnownTargetName(target, iqn);
+                    if (!targetMatches) continue;
                     if (StaleIscsiCleanupPlan.IsProtectedTarget(target, protectedTargets))
                     {
                         skippedProtectedSessions++;
@@ -548,9 +556,11 @@ namespace FlyDisk.Engine
                 string removeResults = string.Empty;
                 int portalsRemoved = 0;
                 int skippedProtectedPortals = 0;
-                for (int offset = 0; offset < 16; offset++)
+                int[] runtimePorts = RuntimeCleanupPortalPorts(port);
+                int portalCount = runtimeOnly ? runtimePorts.Length : 16;
+                for (int offset = 0; offset < portalCount; offset++)
                 {
-                    int candidatePort = port + offset;
+                    int candidatePort = runtimeOnly ? runtimePorts[offset] : port + offset;
                     if (StaleIscsiCleanupPlan.IsProtectedPortal(candidatePort, protectedTargets))
                     {
                         skippedProtectedPortals++;
@@ -628,6 +638,13 @@ namespace FlyDisk.Engine
         /// <summary>
         /// 目标名是否属于我们要清理的那个 IQN（含多盘会话的 <c>base-2</c>、<c>base-3</c> 后缀）。
         /// </summary>
+        internal static bool IsExactRuntimeCleanupTargetName(string candidate, string iqn)
+            => candidate.Length > 0 && !string.IsNullOrWhiteSpace(iqn) &&
+               string.Equals(candidate, iqn, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>FD-079：运行期只允许本次 BuildPortal 使用的端口，不能沿用启动兜底的 port..port+15。</summary>
+        internal static int[] RuntimeCleanupPortalPorts(int port) => new[] { port };
+
         internal static bool IsKnownTargetName(string candidate, string iqn)
         {
             if (candidate.Length == 0 || string.IsNullOrWhiteSpace(iqn)) return false;
