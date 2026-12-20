@@ -107,7 +107,8 @@ namespace FlyDisk.Engine
         // 只有极速模式（Write=Deferred）才创建；安全模式保持写透传。
         private readonly WriteBackBuffer? _writeBack;
         private readonly int _writeBackWindowMs;
-        private readonly ManualResetEventSlim? _flushSignal;
+        // FD-042：必须是会自动复位的一次性唤醒信号；ManualResetEvent 置位后永不复位会让搬运工空转。
+        private readonly AutoResetEvent? _flushSignal;
         private readonly Thread? _flusher;
         private volatile bool _flushStop;
         private readonly WriteBackJournal? _journal;
@@ -218,7 +219,7 @@ namespace FlyDisk.Engine
                 _writeBack = new WriteBackBuffer(blockSize, ResolveDirtyCap(blockSize));
                 _writeBackWindowMs = Math.Clamp(policy.DeferredWindowMs,
                     CachePolicy.MinDeferredWindowMs, CachePolicy.MaxDeferredWindowMs);
-                _flushSignal = new ManualResetEventSlim(false);
+                _flushSignal = new AutoResetEvent(false);
 
                 // W8.2-1：**重放已移出构造器**，由 TargetService 的显式启动链在 L1/L2 初始化之前完成
                 // （见 JournalStartup.Prepare）。这里只在 JournalEnabled 时打开追加流；安全模式不打开。
@@ -479,7 +480,7 @@ namespace FlyDisk.Engine
             {
                 try
                 {
-                    _flushSignal!.Wait(_writeBackWindowMs);
+                    _flushSignal!.WaitOne(_writeBackWindowMs);
                 }
                 catch (ObjectDisposedException)
                 {
