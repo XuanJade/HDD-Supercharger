@@ -801,6 +801,7 @@
   "engine.journal.noVolume": "已勾选「掉电保护」，但这块盘没有可用的 L2 缓存卷。请到「L2 管理」为它配置 L2，或取消掉电保护。",
   "engine.journal.dirFailed": "无法创建写回日志目录：{0}（{1}）",
   "engine.journal.faulted": "写回日志写入失败，已停止接收新的写。请尽快停止加速并检查 L2 缓存盘。",
+  "engine.journal.requestTooLarge": "本次写回的日志需求（{0} 字节）超过可用上限 {1} 字节（已扣除文件头）；已在修改日志或预留前拒绝本次写。",
   "engine.journal.badHeader": "写回日志不属于这块盘、格式不符或已损坏：{0}。请删除该文件后重试（已确认但未落盘的写会丢失）。",
   "engine.journal.directiveRequired": "发现非空写回日志（{0} 块），但启动前没有用户选择（重放/忽略/终止）；已按 fail-closed 拒绝启动，未重放任何数据。",
   "engine.journal.aborted": "用户选择先终止处理写回日志，启动已中止。",

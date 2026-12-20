@@ -1795,6 +1795,14 @@ namespace FlyDisk.Engine
                 {
                     if (_journal == null) return true;
                     long limit = WriteBackJournal.EffectiveMaxJournalBytes;
+                    // FD-052：扣除文件头后仍容纳不了的请求永远不可能靠 Reset 满足；
+                    // 必须在修改日志/预约前有界拒绝，否则 while(true) 会持 _writeGate 无限自旋。
+                    long payloadLimit = limit - WriteBackJournal.HeaderSizeV2;
+                    if (needed <= 0 || needed > payloadLimit)
+                    {
+                        failure = Locale.T("engine.journal.requestTooLarge", needed, payloadLimit);
+                        return false;
+                    }
                     if (_journal.Length + _journalReservedBytes + needed <= limit)
                     {
                         _journalReservedBytes += needed;

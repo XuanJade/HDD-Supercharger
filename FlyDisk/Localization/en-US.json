@@ -801,6 +801,7 @@
   "engine.journal.noVolume": "Write-back protection is enabled, but this disk has no usable L2 cache volume. Configure L2 for it in L2 Management, or turn write-back protection off.",
   "engine.journal.dirFailed": "Could not create the write-back journal directory: {0} ({1})",
   "engine.journal.faulted": "Writing to the write-back journal failed; new writes are no longer accepted. Stop acceleration and check the L2 cache disk as soon as possible.",
+  "engine.journal.requestTooLarge": "This write needs {0} bytes of journal space, exceeding the {1}-byte limit after the file header; the write was rejected before changing the journal or reserving space.",
   "engine.journal.badHeader": "The write-back journal does not belong to this disk, has an unsupported format, or is corrupt: {0}. Delete that file and retry (acknowledged but unflushed writes will be lost).",
   "engine.journal.directiveRequired": "A non-empty write-back journal ({0} blocks) was found, but no user decision (replay/ignore/abort) was made before startup; startup is refused fail-closed and nothing was replayed.",
   "engine.journal.aborted": "The user chose to abort while handling the write-back journal; startup was cancelled.",
