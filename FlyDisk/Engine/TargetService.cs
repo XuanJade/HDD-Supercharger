@@ -189,6 +189,8 @@ namespace FlyDisk.Engine
         internal const int DefaultShutdownFlushBudgetMs = 15000;
         internal const int MinShutdownFlushBudgetMs = 1000;
         internal const int MaxShutdownFlushBudgetMs = 60000;
+        /// <summary>FD-063：关机只在有限时间内等生命周期锁；普通 Stop 卡住时关机信号仍须有界返回。</summary>
+        internal const int ShutdownLockWaitMs = 2000;
 
         /// <summary>把配置的关机刷写预算规整到安全范围（0/负数按默认 15 s）</summary>
         internal static int ClampShutdownFlushBudgetMs(int configuredMs)
@@ -1049,7 +1051,15 @@ namespace FlyDisk.Engine
             // FD-048：先置信号再等锁。正在进行的正常 Stop 若卡在 drain 弹框或在途等待，会被这个信号唤醒；
             // 如果先等锁，UI 线程（关机事件）与锁内等待 UI 的回调会互相等待。
             _shutdownStop.RequestShutdown();
-            lock (_lifecycleLock) return StopForShutdownCore();
+            // FD-063：取锁本身也必须有界。普通 Stop 若尚在不可响应信号的区段里，关机不能无限期
+            // 阻塞（UI 还有总等待上限）；拿不到就如实返回 false，保留 _cleanupPending，不抢占或强放别人的锁。
+            if (!Monitor.TryEnter(_lifecycleLock, ShutdownLockWaitMs))
+            {
+                LogService.DebugFile($"shutdown stop: lifecycle lock not acquired within {ShutdownLockWaitMs} ms; deferred cleanup remains pending");
+                return false;
+            }
+            try { return StopForShutdownCore(); }
+            finally { Monitor.Exit(_lifecycleLock); }
         }
 
         private bool StopForShutdownCore()
