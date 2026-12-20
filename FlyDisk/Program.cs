@@ -20,6 +20,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using FlyDisk.Engine;
+using FlyDisk.EngineIpc;
 using FlyDisk.Localization;
 using FlyDisk.Models;
 using FlyDisk.Theming;
@@ -251,7 +252,35 @@ namespace FlyDisk
             splash.Show();
             Application.DoEvents();
 
-            IscsiInitiator.CleanupStale(config.TargetIqn, config.ListenAddress, config.ListenPort);
+            try
+            {
+                // FD-001：若 EngineHost 仍在运行（UI 崩溃/强退/服务模式重开），先问它有哪些活会话；
+                // 只清理无主残留，绝不登出或移除活会话的 IQN/门户。探测失败/未知时整套跳过（fail-safe）。
+                EngineHostSessionProbeResult hostProbe = EngineHostClient.ProbeExistingSessions();
+                StaleIscsiCleanupPlan cleanupPlan = StaleIscsiCleanupPlan.Create(
+                    config.TargetIqn, config.ListenAddress, config.ListenPort, hostProbe);
+                if (cleanupPlan.Mode == StaleIscsiCleanupMode.SkipAll)
+                {
+                    LogService.DebugFile($"iSCSI initiator: startup stale cleanup skipped: probe={hostProbe.State}, " +
+                                         $"error={hostProbe.Error ?? "-"}, reason={cleanupPlan.Reason}");
+                }
+                else if (cleanupPlan.Mode == StaleIscsiCleanupMode.CleanAll)
+                {
+                    LogService.DebugFile($"iSCSI initiator: startup stale cleanup allowed: probe={hostProbe.State}, reason={cleanupPlan.Reason}");
+                    IscsiInitiator.CleanupStale(config.TargetIqn, config.ListenAddress, config.ListenPort);
+                }
+                else
+                {
+                    LogService.DebugFile($"iSCSI initiator: startup stale cleanup limited to unprotected remnants: " +
+                                         $"liveProtected={cleanupPlan.ProtectedTargets.Count}, probe={hostProbe.State}, reason={cleanupPlan.Reason}");
+                    IscsiInitiator.CleanupStale(config.TargetIqn, config.ListenAddress, config.ListenPort, cleanupPlan.ProtectedTargets);
+                }
+            }
+            catch (Exception ex)
+            {
+                // 清理是启动期兜底；探测/策略自身出错时保持现状，不在无法证明无主时动 iSCSI 会话。
+                LogService.DebugFile($"iSCSI initiator: startup stale cleanup skipped after policy error: {ex.Message}");
+            }
             splash.SetStatus(Locale.T("splash.loading"));
 
             var main = new Form1 { Opacity = 0 };

@@ -32,6 +32,23 @@ namespace FlyDisk.EngineIpc
         }
     }
 
+    /// <summary>FD-001：EngineHost 会话探测的三态结果。失败/未知绝不能当成“没有宿主”。</summary>
+    public enum EngineHostSessionProbeState
+    {
+        LocalEngineForced,
+        NoHost,
+        HostAnswered,
+        Failed,
+    }
+
+    /// <summary>一次不启动宿主的探测结果；只有 HostAnswered 时 Sessions 才是宿主确认的表。</summary>
+    public sealed class EngineHostSessionProbeResult
+    {
+        public EngineHostSessionProbeState State { get; init; }
+        public IReadOnlyList<SessionDescriptorWire> Sessions { get; init; } = Array.Empty<SessionDescriptorWire>();
+        public string? Error { get; init; }
+    }
+
     /// <summary>
     /// UI 侧的 EngineHost 连接管理：优先连接已运行宿主（服务/既有进程），否则启动独立宿主进程。
     /// UI 崩溃/退出不会结束宿主进程；下一次启动可以通过 listSessions 重新附着正在运行的会话。
@@ -43,6 +60,8 @@ namespace FlyDisk.EngineIpc
         private static readonly ConcurrentDictionary<string, RemoteEngineSession> Proxies = new(StringComparer.Ordinal);
         private static EngineHostConnection? _connection;
         private static bool _loggedMissingHost;
+        private const int SessionProbeConnectTimeoutMs = 200;
+        private const int SessionProbeListTimeoutMs = 1500;
 
         public static string? HostExecutablePathOverride { get; set; }
 
@@ -195,17 +214,38 @@ namespace FlyDisk.EngineIpc
             }
         }
 
-        /// <summary>尝试连接已经运行的 EngineHost 并列出会话（不启动新宿主）；失败返回空。</summary>
-        public static List<SessionDescriptorWire> TryListExistingSessions()
+        /// <summary>
+        /// FD-001：不启动宿主，连接已运行的 EngineHost 并请求 listSessions。
+        /// 只有连接成功且宿主明确回答才返回 HostAnswered；连接失败时若可能仍有宿主进程则 Failed。
+        /// </summary>
+        public static EngineHostSessionProbeResult ProbeExistingSessions()
         {
-            if (IsLocalEngineForced) return new List<SessionDescriptorWire>();
+            if (IsLocalEngineForced) return new EngineHostSessionProbeResult { State = EngineHostSessionProbeState.LocalEngineForced };
             try
             {
                 EngineHostConnection? existing = Volatile.Read(ref _connection);
                 EngineHostConnection? conn = existing != null && !existing.IsClosed
                     ? existing
-                    : TryConnectAsync(EngineHostProtocol.PipeName, 200).GetAwaiter().GetResult();
-                if (conn == null) return new List<SessionDescriptorWire>();
+                    : TryConnectAsync(EngineHostProtocol.PipeName, SessionProbeConnectTimeoutMs).GetAwaiter().GetResult();
+                if (conn == null)
+                {
+                    bool hostProcessSeen = IsEngineHostProcessPresent();
+                    // 宿主 accept loop 可能在两次连接之间短暂没有可连接实例；再试一次。
+                    conn = TryConnectAsync(EngineHostProtocol.PipeName, SessionProbeConnectTimeoutMs).GetAwaiter().GetResult();
+                    if (conn == null)
+                    {
+                        if (hostProcessSeen || IsEngineHostProcessPresent())
+                        {
+                            return new EngineHostSessionProbeResult
+                            {
+                                State = EngineHostSessionProbeState.Failed,
+                                Error = "EngineHost process exists but its pipe is unavailable (busy, starting or not responding)",
+                            };
+                        }
+                        return new EngineHostSessionProbeResult { State = EngineHostSessionProbeState.NoHost };
+                    }
+                }
+
                 if (!ReferenceEquals(conn, existing))
                 {
                     lock (ConnectLock)
@@ -218,15 +258,75 @@ namespace FlyDisk.EngineIpc
                         }
                     }
                 }
-                IpcEnvelope env = conn.RequestAsync("listSessions", null, 1500).GetAwaiter().GetResult();
-                if (!env.Ok) return new List<SessionDescriptorWire>();
-                return EngineHostProtocol.FromElement<List<SessionDescriptorWire>>(env.Result)
-                       ?? new List<SessionDescriptorWire>();
+
+                IpcEnvelope env = conn.RequestAsync("listSessions", null, SessionProbeListTimeoutMs).GetAwaiter().GetResult();
+                if (!env.Ok)
+                {
+                    return new EngineHostSessionProbeResult
+                    {
+                        State = EngineHostSessionProbeState.Failed,
+                        Error = "listSessions failed: " + (env.Error ?? "unknown host error"),
+                    };
+                }
+                List<SessionDescriptorWire>? sessions = EngineHostProtocol.FromElement<List<SessionDescriptorWire>>(env.Result);
+                if (sessions == null)
+                {
+                    return new EngineHostSessionProbeResult
+                    {
+                        State = EngineHostSessionProbeState.Failed,
+                        Error = "listSessions returned an invalid session list",
+                    };
+                }
+                return new EngineHostSessionProbeResult { State = EngineHostSessionProbeState.HostAnswered, Sessions = sessions };
+            }
+            catch (Exception ex)
+            {
+                return new EngineHostSessionProbeResult
+                {
+                    State = EngineHostSessionProbeState.Failed,
+                    Error = ex.Message,
+                };
+            }
+        }
+
+        /// <summary>兼容旧附着入口：只有宿主明确回答时才返回会话；失败/未知仍是空表，但绝不能据此推导出“无宿主”。</summary>
+        public static List<SessionDescriptorWire> TryListExistingSessions()
+        {
+            EngineHostSessionProbeResult probe = ProbeExistingSessions();
+            return probe.State == EngineHostSessionProbeState.HostAnswered
+                ? new List<SessionDescriptorWire>(probe.Sessions)
+                : new List<SessionDescriptorWire>();
+        }
+
+        private static bool IsEngineHostProcessPresent()
+        {
+            var names = new List<string> { "FlyDisk.EngineHost" };
+            try
+            {
+                string exe = ResolveHostExecutablePath();
+                string name = Path.GetFileNameWithoutExtension(exe) ?? string.Empty;
+                if (name.Length > 0)
+                {
+                    bool seen = false;
+                    foreach (string existingName in names)
+                        if (string.Equals(existingName, name, StringComparison.OrdinalIgnoreCase)) { seen = true; break; }
+                    if (!seen) names.Add(name);
+                }
             }
             catch
             {
-                return new List<SessionDescriptorWire>();
+                return true; // 无法检查时按“可能有宿主”处理，避免把失败误判成无宿主
             }
+
+            foreach (string name in names)
+            {
+                Process[] processes;
+                try { processes = Process.GetProcessesByName(name); }
+                catch { return true; }
+                try { if (processes.Length > 0) return true; }
+                finally { foreach (Process process in processes) process.Dispose(); }
+            }
+            return false;
         }
 
         public static async Task<IpcEnvelope> RequestAsync(string method, object? payload, int? timeoutMs = null,

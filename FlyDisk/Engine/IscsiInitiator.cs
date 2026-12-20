@@ -498,6 +498,10 @@ namespace FlyDisk.Engine
         /// <paramref name="iqn"/> 的逐个登出，再注销门户。服务没在跑时直接跳过（不为清理而拉起服务）。
         /// </summary>
         public static void CleanupStale(string iqn, string address, int port)
+            => CleanupStale(iqn, address, port, null);
+
+        /// <summary>FD-001：有存活 EngineHost 会话时只清理无主残留。保护项由 StaleIscsiCleanupPlan 精确给出。</summary>
+        public static void CleanupStale(string iqn, string address, int port, IReadOnlyList<StaleIscsiTargetIdentity>? protectedTargets)
         {
             if (string.IsNullOrWhiteSpace(iqn)) return;
 
@@ -510,10 +514,16 @@ namespace FlyDisk.Engine
                 }
 
                 int loggedOut = 0;
+                int skippedProtectedSessions = 0;
                 var loggedOutSessions = new HashSet<string>(StringComparer.Ordinal);
                 foreach ((ISCSI_UNIQUE_SESSION_ID id, string target) in EnumerateSessions())
                 {
                     if (!IsKnownTargetName(target, iqn)) continue;
+                    if (StaleIscsiCleanupPlan.IsProtectedTarget(target, protectedTargets))
+                    {
+                        skippedProtectedSessions++;
+                        continue;
+                    }
                     string sessionKey = $"{id.AdapterUnique:X16}:{id.AdapterSpecific:X16}";
                     if (!loggedOutSessions.Add(sessionKey)) continue;
 
@@ -523,20 +533,28 @@ namespace FlyDisk.Engine
                     LogService.DebugFile($"iSCSI initiator: stale logout rc=0x{rc:X8}, target={target}");
                 }
 
-                // 多盘会话端口 = 配置端口 + 序号；一并清理所有可能残留的门户
+                // 多盘会话端口 = 配置端口 + 序号；一并清理所有可能残留的门户（活会话正在用的端口除外）
                 string removeResults = string.Empty;
                 int portalsRemoved = 0;
+                int skippedProtectedPortals = 0;
                 for (int offset = 0; offset < 16; offset++)
                 {
-                    ISCSI_TARGET_PORTALW portal = BuildPortal(address, port + offset);
+                    int candidatePort = port + offset;
+                    if (StaleIscsiCleanupPlan.IsProtectedPortal(candidatePort, protectedTargets))
+                    {
+                        skippedProtectedPortals++;
+                        continue;
+                    }
+                    ISCSI_TARGET_PORTALW portal = BuildPortal(address, candidatePort);
                     uint removeRc = RemoveIScsiSendTargetPortalW(null, ISCSI_ALL_INITIATOR_PORTS, ref portal);
                     if (removeRc == 0) portalsRemoved++;
                     if (offset == 0 || removeRc == 0)
                         removeResults += (removeResults.Length == 0 ? string.Empty : ",") +
-                                         $"{port + offset}:0x{removeRc:X8}";
+                                         $"{candidatePort}:0x{removeRc:X8}";
                 }
                 LogService.DebugFile(
                     $"iSCSI initiator: stale cleanup done, loggedOut={loggedOut}, portalsRemoved={portalsRemoved}, " +
+                    $"skippedProtectedSessions={skippedProtectedSessions}, skippedProtectedPortals={skippedProtectedPortals}, " +
                     $"removePortal={removeResults}");
             }
             catch (Exception ex)
