@@ -3052,13 +3052,31 @@ namespace FlyDisk
         {
             if (drain == null || drain.DroppedBlocks <= 0) return;
             string diskText = DiskText.Full(session.Disk, forceOffline: true);
+            string bytesText = ServiceConstants.FormatBytes(drain.DroppedBytes);
+            if (drain.JournalRecoveryPending && !drain.GuardFrozen)
+            {
+                _state.LastJournalRecoveryBlocks = drain.DroppedBlocks;
+                _state.LastJournalRecoveryBytes = drain.DroppedBytes;
+                _state.LastJournalRecoveryUtc = DateTime.UtcNow.ToString("O");
+                _state.LastJournalRecoveryReason = "drain-timeout-or-user-force-journal-retained";
+                StateService.Save(_state, out string recoveryAuditError);
+                Log(Locale.T("main.log.drainRecoveryPending", diskText, drain.DroppedBlocks, bytesText));
+                LogService.DebugFile(
+                    $"写回待恢复审计：disk={diskText} retainedBlocks={drain.DroppedBlocks} retainedBytes={drain.DroppedBytes} " +
+                    $"journalRecoveryPending={drain.JournalRecoveryPending} guardFrozen={drain.GuardFrozen} utc={_state.LastJournalRecoveryUtc}" +
+                    (recoveryAuditError.Length > 0 ? $"（state.json 保存失败：{recoveryAuditError}）" : ""));
+                Dialogs.Notice(this, Locale.T("dialog.drainRecoveryPending"),
+                    Locale.T("main.msg.drainRecoveryPending", diskText, drain.DroppedBlocks, bytesText,
+                        Locale.T("main.msg.drainRecoveryPendingAdvice")));
+                return;
+            }
             _state.LastDroppedBlocks = drain.DroppedBlocks;
             _state.LastDroppedBytes = drain.DroppedBytes;
             _state.LastDroppedUtc = DateTime.UtcNow.ToString("O");
             _state.LastDroppedReason = drain.GuardFrozen ? "guard-frozen" : "drain-timeout-or-user-force";
             StateService.Save(_state, out string auditError);
 
-            string bytes = ServiceConstants.FormatBytes(drain.DroppedBytes);
+            string bytes = bytesText;
             string message = Locale.T(drain.GuardFrozen
                     ? "main.log.drainDroppedGuard" : "main.log.drainDroppedForced",
                 diskText, drain.DroppedBlocks, bytes);

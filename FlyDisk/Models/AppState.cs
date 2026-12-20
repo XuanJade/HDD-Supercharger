@@ -72,6 +72,12 @@ namespace FlyDisk.Models
         public string LastDroppedUtc { get; set; } = string.Empty;
         public string LastDroppedReason { get; set; } = string.Empty;
 
+        /// <summary>FD-043：最近一次 drain 未完成后被撤出内存、但已保留在写回日志中待恢复的已确认写。</summary>
+        public int LastJournalRecoveryBlocks { get; set; }
+        public long LastJournalRecoveryBytes { get; set; }
+        public string LastJournalRecoveryUtc { get; set; } = string.Empty;
+        public string LastJournalRecoveryReason { get; set; } = string.Empty;
+
         /// <summary>上次选择的那块物理盘的**身份串**（只用于选盘框预选）</summary>
         public string PhysicalDiskIdentity { get; set; } = string.Empty;
 

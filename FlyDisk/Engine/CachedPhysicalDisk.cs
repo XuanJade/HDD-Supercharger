@@ -37,6 +37,11 @@ namespace FlyDisk.Engine
         public bool Incomplete { get; init; }
         public int RemainingBlocks { get; init; }
         public long RemainingBytes { get; init; }
+        /// <summary>
+        /// FD-043：源盘失败/超时后放弃的只是内存缓冲；非空写回日志原样保留，下次启动必须经 T6 评估与重放。
+        /// 只有 <see cref="GuardFrozen"/> 分支的日志才被有意作废。
+        /// </summary>
+        public bool JournalRecoveryPending { get; init; }
     }
 
     /// <summary>
@@ -451,8 +456,9 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>
-        /// W8.2-6：用户在 drain 超时提示里选择强制停止时放弃剩余脏块（落脏账本）；
-        /// 日志重置以尽量防止下次启动重放被放弃的写。
+        /// W8.2-6：用户在 drain 超时提示里选择强制停止时放弃内存中的剩余脏块（落脏账本）。
+        /// FD-043：源盘 I/O 失败 / drain 超时不是放弃已确认写的理由——只撤内存缓冲并关闭日志句柄，
+        /// 已验证的日志原样保留，下次启动按 T6 重放。只有双写守卫分支（<see cref="DiscardJournalOnGuardDrop"/>）可作废日志。
         /// </summary>
         public DrainResult AbandonPendingWrites(string reason)
         {
@@ -467,10 +473,41 @@ namespace FlyDisk.Engine
                 _flusherJoined = true;
             }
             DropAllPending(buffer, out int dropped, out long bytes);
-            DiscardJournalOnGuardDrop();
+
+            // 绝对不能在这里 Reset：Append 已 Flush(true) 的日志是这些已确认写唯一的持久副本。
+            // 在关闭句柄前确认日志是否确有记录，让上层把“日志待恢复”和“无日志可恢复”如实区分。
+            bool journalRecoveryPending = false;
+            if (_journal != null)
+            {
+                lock (_journalLock)
+                {
+                    if (!_journalDisposed)
+                    {
+                        try
+                        {
+                            journalRecoveryPending = _journal.Length > WriteBackJournal.HeaderSizeV2;
+                        }
+                        catch (Exception ex)
+                        {
+                            // Length 在日志故障态会抛；文件本身仍可能是可重放的有效前缀，改查文件元数据。
+                            LogService.DebugFile($"写回 drain：读取写回日志长度失败，改用文件长度判定：{ex.Message}");
+                            try { journalRecoveryPending = new FileInfo(_journal.FilePath).Length > WriteBackJournal.HeaderSizeV2; }
+                            catch (Exception fileEx) { LogService.DebugFile($"写回 drain：无法确认写回日志是否保留：{fileEx.Message}"); }
+                        }
+                    }
+                }
+            }
             DisposeJournalSafely();
-            LogService.DebugFile($"写回 drain：{reason}，放弃 {dropped} 块 / {bytes} 字节已确认写（落脏账本）");
-            return new DrainResult { DroppedBlocks = dropped, DroppedBytes = bytes };
+            if (journalRecoveryPending)
+                LogService.DebugFile($"写回 drain：{reason}，撤销 {dropped} 块 / {bytes} 字节内存缓冲；已验证写回日志保留，待下次启动按 T6 重放（落脏账本）");
+            else
+                LogService.DebugFile($"写回 drain：{reason}，放弃 {dropped} 块 / {bytes} 字节已确认写；未保留可恢复的写回日志（落脏账本）");
+            return new DrainResult
+            {
+                DroppedBlocks = dropped,
+                DroppedBytes = bytes,
+                JournalRecoveryPending = journalRecoveryPending,
+            };
         }
 
         /// <summary>后台写回线程：每 <see cref="_writeBackWindowMs"/> 刷一批；失败保留脏块，稍后重试。</summary>

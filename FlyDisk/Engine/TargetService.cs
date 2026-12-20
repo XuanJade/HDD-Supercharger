@@ -1182,7 +1182,9 @@ namespace FlyDisk.Engine
                         : journalReplayed
                             ? "停止：本次启动重放过写回日志，账本标记为脏（下次启动要求校验）"
                             : drainResult != null && drainResult.DroppedBlocks > 0
-                                ? "停止：drain 放弃剩余脏块（超时/连续失败），本次账本标记为脏（下次启动要求校验）"
+                                ? drainResult.JournalRecoveryPending
+                                    ? "停止：drain 未完成，已确认写保留在写回日志待下次启动按 T6 重放，本次账本标记为脏（下次启动要求校验）"
+                                    : "停止：drain 放弃剩余脏块（超时/连续失败），本次账本标记为脏（下次启动要求校验）"
                                 : "停止：在途命令 2 秒内未退出，本次账本将标记为脏（下次启动要求校验）");
             }
 
@@ -1245,7 +1247,8 @@ namespace FlyDisk.Engine
 
         /// <summary>
         /// W8.2-6（A-4）：执行写回 drain；超时/连续失败时让界面在 继续等待 / 强制停止 / 取消停止 里选择。
-        /// 没有界面回调的路径（强制停止/关机/启动失败清理）不能无限等，直接放弃剩余脏块并落脏账本。
+        /// 没有界面回调的路径（强制停止/关机/启动失败清理）不能无限等，直接撤销内存中的剩余脏块并落脏账本；
+        /// FD-043：已确认写所用的非空写回日志原样保留，下次启动按 T6 重放。
         /// </summary>
         private static DrainResult? DrainWritesWithPrompt(CachedPhysicalDisk? disk,
             Func<DrainResult, int>? drainPrompt)
@@ -1258,7 +1261,7 @@ namespace FlyDisk.Engine
                 {
                     LogService.DebugFile(
                         $"写回 drain 未完成（剩余 {result.RemainingBlocks} 块 / {result.RemainingBytes} 字节），" +
-                        "无可交互界面，按强制停止放弃剩余脏块（落脏账本）");
+                        "无可交互界面，按强制停止撤销内存缓冲（非空写回日志保留待下次 T6 重放；落脏账本）");
                     result = disk.AbandonPendingWrites("drain 超时且无界面确认");
                     break;
                 }
@@ -1266,7 +1269,7 @@ namespace FlyDisk.Engine
                 int choice = drainPrompt(result);
                 if (choice == 1)
                 {
-                    result = disk.AbandonPendingWrites("用户选择强制停止（放弃剩余脏块）");
+                    result = disk.AbandonPendingWrites("用户选择强制停止（撤销内存缓冲，保留可恢复的写回日志）");
                     break;
                 }
                 // 0 = 继续等待；2 = 取消停止：target 已停无法恢复，按继续等待处理，绝不悄悄丢数据
