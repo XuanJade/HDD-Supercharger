@@ -12,7 +12,8 @@ namespace ISCSI.Server
 {
     internal class ISCSISession
     {
-        public int MaxConnections = DefaultParameters.Session.MaxConnections;
+        // FlyDisk 增量（T-M04）：会话初始允许目标上限，登录阶段仍按发起端声明的值夹取。
+        public int MaxConnections = ISCSIServer.DesiredParameters.MaxConnections;
         public bool InitialR2T = DefaultParameters.Session.InitialR2T;
         public bool ImmediateData = DefaultParameters.Session.ImmediateData;
         public int MaxBurstLength = DefaultParameters.Session.MaxBurstLength;
@@ -37,6 +38,55 @@ namespace ISCSI.Server
         public ISCSITarget Target; // Across all connections within a session, an initiator sees one and the same target.
         public List<uint> CommandsInTransfer = new List<uint>();
         public List<SCSICommandPDU> DelayedCommands = new List<SCSICommandPDU>();
+
+        // FlyDisk 增量（T-M04 多连接）：
+        // 同一会话的多个连接各自有接收线程；命令的 CmdSN 是会话级有序的。
+        // 用 CommandGate 串行化命令号校验、排队与交付；乱序到达的命令先放进 OutOfOrder，
+        // 等缺号补齐后按 CmdSN 顺序交付（RFC 3720 §3.2.2.1）。
+        internal readonly object CommandGate = new object();
+        private readonly List<PendingInboundCommand> m_outOfOrderCommands = new List<PendingInboundCommand>();
+
+        internal bool HasPendingOutOfOrderCommand(uint cmdSN)
+        {
+            foreach (PendingInboundCommand entry in m_outOfOrderCommands)
+            {
+                if (entry.CmdSN == cmdSN) return true;
+            }
+            return false;
+        }
+
+        internal void AddPendingOutOfOrderCommand(uint cmdSN, ISCSIPDU pdu, ConnectionState connection)
+        {
+            m_outOfOrderCommands.Add(new PendingInboundCommand(cmdSN, pdu, connection));
+        }
+
+        internal PendingInboundCommand TakePendingOutOfOrderCommand(uint cmdSN)
+        {
+            for (int index = 0; index < m_outOfOrderCommands.Count; index++)
+            {
+                if (m_outOfOrderCommands[index].CmdSN == cmdSN)
+                {
+                    PendingInboundCommand entry = m_outOfOrderCommands[index];
+                    m_outOfOrderCommands.RemoveAt(index);
+                    return entry;
+                }
+            }
+            return null;
+        }
+
+        internal sealed class PendingInboundCommand
+        {
+            public readonly uint CmdSN;
+            public readonly ISCSIPDU Pdu;
+            public readonly ConnectionState Connection;
+
+            public PendingInboundCommand(uint cmdSN, ISCSIPDU pdu, ConnectionState connection)
+            {
+                CmdSN = cmdSN;
+                Pdu = pdu;
+                Connection = connection;
+            }
+        }
 
         /// <summary>
         /// Target Transfer Tag:

@@ -63,13 +63,18 @@ namespace ISCSI.Server
                     LoginRequestPDU request = (LoginRequestPDU)pdu;
                     string loginIdentifier = String.Format("ISID={0},TSIH={1},CID={2}", request.ISID.ToString("x"), request.TSIH.ToString("x"), request.CID.ToString("x"));
                     Log(Severity.Verbose, "[{0}] Login Request, current stage: {1}, next stage: {2}, parameters: {3}", loginIdentifier, request.CurrentStage, request.NextStage, FormatNullDelimitedText(request.LoginParametersText));
-                    LoginResponsePDU response = GetLoginResponsePDU(request, state.ConnectionParameters);
-                    // FlyDisk 增量（W8.4）：以“本连接”完成登录为准（多连接会话时避免第二条连接在 CHAP 未完成前就被登记）
-                    if (state.Session != null && state.ConnectionParameters.IsFullFeaturePhase)
+                    // FlyDisk 增量（T-M04）：登录（含给已有会话加连接）串行化，保证上限检查与 AddConnection 之间无竞态。
+                    LoginResponsePDU response;
+                    lock (m_loginGate)
                     {
-                        m_connectionManager.AddConnection(state);
+                        response = GetLoginResponsePDU(request, state.ConnectionParameters);
+                        // FlyDisk 增量（W8.4）：以“本连接”完成登录为准（多连接会话时避免第二条连接在 CHAP 未完成前就被登记）
+                        if (state.Session != null && state.ConnectionParameters.IsFullFeaturePhase)
+                        {
+                            m_connectionManager.AddConnection(state);
+                        }
                     }
-                    Log(Severity.Verbose, "[{0}] Login Response parameters: {1}", state.ConnectionIdentifier, FormatNullDelimitedText(response.LoginParametersText));
+                    Log(Severity.Verbose, "[{0}] Login Response parameters: {1} (status={2})", state.ConnectionIdentifier, FormatNullDelimitedText(response.LoginParametersText), response.Status);
                     state.SendQueue.Enqueue(response);
                 }
                 else

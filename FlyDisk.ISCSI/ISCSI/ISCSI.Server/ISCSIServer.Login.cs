@@ -164,9 +164,18 @@ namespace ISCSI.Server
                     }
                     else
                     {
-                        // add a new connection to the session
-                        if (m_connectionManager.GetSessionConnections(existingSession).Count >= existingSession.MaxConnections)
+                        // add a new connection to the session.
+                        // FlyDisk 增量（T-M04）：Windows iscsicli AddConnection 允许给已协商 MaxConnections=1 的会话
+                        // 增加第二条连接（它会在后续运营协商里再次带 MaxConnections）。首个新连接放行到目标上限；
+                        // 这次登录的运营参数阶段会把 session.MaxConnections 更新为「发起端声明 ∩ 目标上限」，
+                        // 之后的新连接再严格按该值限制（超限在 CHAP 前拒绝）。
+                        int allowedMax = existingSession.MaxConnections;
+                        if (allowedMax <= 1 && ISCSIServer.DesiredParameters.MaxConnections > 1)
+                            allowedMax = ISCSIServer.DesiredParameters.MaxConnections;
+                        if (m_connectionManager.GetSessionConnections(existingSession).Count >= allowedMax)
                         {
+                            Log(Severity.Warning, "[{0}] Too many connections to session (active={1}, allowed={2})",
+                                connection.ConnectionIdentifier, m_connectionManager.GetSessionConnections(existingSession).Count, allowedMax);
                             return LoginResponseStatusName.TooManyConnections;
                         }
                     }

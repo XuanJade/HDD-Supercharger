@@ -21,7 +21,8 @@ namespace ISCSI.Server
         public class DesiredParameters
         {
             // Session parameters that will be offered to the initiator:
-            public static int MaxConnections = 1; // implementation limit
+            // FlyDisk 增量（T-M04）：支持会话内多连接；每个连接仍必须独立完成 CHAP。
+            public static int MaxConnections = 4;
             public static bool InitialR2T = false;
             public static bool ImmediateData = true;
             public static int MaxBurstLength = DefaultParameters.Session.MaxBurstLength;

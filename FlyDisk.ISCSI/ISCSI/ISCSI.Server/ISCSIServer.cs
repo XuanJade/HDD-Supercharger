@@ -39,6 +39,8 @@ namespace ISCSI.Server
         private TargetList m_targets = new TargetList();
         private SessionManager m_sessionManager = new SessionManager();
         private ConnectionManager m_connectionManager = new ConnectionManager();
+        // FlyDisk 增量（T-M04）：同一时刻只让一个登录流程做「连接数检查 + 登记」，避免并发加连接越过 MaxConnections。
+        private readonly object m_loginGate = new object();
 
         public event EventHandler<LogEntry> OnLogEntry;
 
@@ -456,22 +458,10 @@ namespace ISCSI.Server
                     else
                     {
                         long validateBegin = Stopwatch.GetTimestamp();
-                        bool valid = ValidateCommandNumbering(pdu, state);
+                        // FlyDisk 增量（T-M04）：多连接会话的命令号校验、乱序排队与按序交付都在这里；
+                        // 计时口径保持为「校验 + 分发」。内部仅对实际交付的 PDU 记 _receiveTicks/_receiveCount。
+                        ProcessPduWithSessionOrdering(pdu, state);
                         Interlocked.Add(ref _validateTicks, Stopwatch.GetTimestamp() - validateBegin);
-                        if (valid)
-                        {
-                            // FlyDisk 增量：把"解析 + 分发"这段单独计时，回答"每命令固定开销里
-                            // 接收线程占多少"（此前只能靠外部推断：exec 12 µs、端到端 35-45 µs）。
-                            long pduBegin = Stopwatch.GetTimestamp();
-                            ProcessPDU(pdu, state);
-                            Interlocked.Add(ref _receiveTicks, Stopwatch.GetTimestamp() - pduBegin);
-                            Interlocked.Increment(ref _receiveCount);
-                        }
-                        else
-                        {
-                            // We ignore this PDU
-                            Log(Severity.Warning, "[{0}] Ignoring PDU with CmdSN outside of expected range", state.ConnectionIdentifier);
-                        }
                     }
                 }
 
