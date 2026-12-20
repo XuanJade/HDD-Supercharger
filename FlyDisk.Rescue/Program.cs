@@ -12,7 +12,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using FlyDisk.Engine;
 
 namespace FlyDisk.Rescue
@@ -22,9 +26,20 @@ namespace FlyDisk.Rescue
         private const string Version = "0.9.0-beta";
         private const string JournalRiskOverrideFlag = "--journal-risk-override";
         private const string JournalRiskOverrideToken = "OVERRIDE-JOURNAL-RISK";
+        private const int ExitTimeout = 5;
+        private const int ExitCanceled = 130;
+        private static readonly CancellationTokenSource ProcessCancel = new CancellationTokenSource();
+        private static readonly object ConsoleEchoLock = new object();
 
         private static int Main(string[] args)
         {
+            Console.CancelKeyPress += (_, e) =>
+            {
+                e.Cancel = true;
+                ProcessCancel.Cancel();
+                Console.Error.WriteLine();
+                Console.Error.WriteLine("收到 Ctrl+C：正在终止当前外部工具（若有）并收尾…");
+            };
             try
             {
                 return Run(args);
@@ -55,13 +70,23 @@ namespace FlyDisk.Rescue
                 return 2;
             }
 
+            int timeoutSeconds = 0;
+            if (HasFlag(args, "--timeout"))
+            {
+                if (!TryParseTimeoutSeconds(GetValue(args, "--timeout"), out timeoutSeconds))
+                {
+                    Console.Error.WriteLine("--timeout 需要一个 1..86400 的秒数，例如 --timeout 30。");
+                    return 2;
+                }
+            }
+
             if (HasFlag(args, "--status")) return ShowStatus();
             if (HasFlag(args, "--cleanup")) return CmdCleanup(HasFlag(args, "--yes"));
             bool journalRiskOverride = HasFlag(args, JournalRiskOverrideFlag);
             if (HasFlag(args, "--restore")) return CmdRestore(HasFlag(args, "--yes"), journalRiskOverride);
             if (HasFlag(args, "--online")) return CmdOnline(GetValue(args, "--online"), HasFlag(args, "--yes"), journalRiskOverride);
-            if (HasFlag(args, "--check")) return CmdCheck(GetValue(args, "--check"), journalRiskOverride);
-            if (HasFlag(args, "--repair")) return CmdRepair(GetValue(args, "--repair"), HasFlag(args, "--deep"), HasFlag(args, "--yes"), journalRiskOverride);
+            if (HasFlag(args, "--check")) return CmdCheck(GetValue(args, "--check"), journalRiskOverride, timeoutSeconds);
+            if (HasFlag(args, "--repair")) return CmdRepair(GetValue(args, "--repair"), HasFlag(args, "--deep"), HasFlag(args, "--yes"), journalRiskOverride, timeoutSeconds);
 
             Console.Error.WriteLine("未知参数。使用 --help 查看用法。");
             return 2;
@@ -78,8 +103,8 @@ namespace FlyDisk.Rescue
             Console.WriteLine("  FlyDisk.Rescue.exe --cleanup [--yes]       仅清理 FlyDisk iSCSI 残留会话/门户");
             Console.WriteLine("  FlyDisk.Rescue.exe --online <磁盘号> [--yes] [--journal-risk-override] 联机指定磁盘（持久联机）");
             Console.WriteLine("  FlyDisk.Rescue.exe --show-commands <盘符>  显示可复制的检查/修复命令");
-            Console.WriteLine("  FlyDisk.Rescue.exe --check <盘符> [--journal-risk-override]  fsutil 脏标志 + chkdsk /scan（只读检查）");
-            Console.WriteLine("  FlyDisk.Rescue.exe --repair <盘符> [--deep] [--yes] [--journal-risk-override]  运行 chkdsk /f（--deep 用 /r）");
+            Console.WriteLine("  FlyDisk.Rescue.exe --check <盘符> [--timeout <秒>] [--journal-risk-override]  fsutil 脏标志 + chkdsk /scan（只读检查，流式输出）");
+            Console.WriteLine("  FlyDisk.Rescue.exe --repair <盘符> [--deep] [--yes] [--timeout <秒>] [--journal-risk-override]  运行 chkdsk /f（--deep 用 /r，流式输出）");
             Console.WriteLine("  FlyDisk.Rescue.exe --self-test             非管理员也可运行的内部自检");
             Console.WriteLine();
             Console.WriteLine("安全约束：");
@@ -87,6 +112,8 @@ namespace FlyDisk.Rescue
             Console.WriteLine("  * 不修改 wb.journal / cache.dat / index.bin / config.json / state.json；");
             Console.WriteLine("  * 只清理 FlyDisk 配置 IQN 对应的 iSCSI 会话与门户，不碰其它 iSCSI 目标；");
             Console.WriteLine("  * chkdsk /f 与 /r 必须显式确认，拒绝对系统盘运行；建议先 --check。");
+            Console.WriteLine("  * --timeout <秒> 限制 chkdsk 用时：超时会终止整个 chkdsk 进程树并退出码 5；--deep /r 会额外警告（机械盘可能数小时）。");
+            Console.WriteLine("  * chkdsk 输出实时显示；运行中按 Ctrl+C 取消：终止 chkdsk 进程树并退出码 130。");
             Console.WriteLine();
             Console.WriteLine("写回日志安全门（--restore / --online / --check / --repair 共用）：");
             Console.WriteLine("  * 发现非空、损坏、截断或状态未知的 wb.journal 时退出码 3，拒绝改盘；普通 --yes 不会绕过；");
@@ -250,6 +277,26 @@ namespace FlyDisk.Rescue
                 RescueJournalGateResult vanishedGate = RescueJournalGate.Evaluate(vanishedScan);
                 Check(vanishedGate.IsBlocked && !vanishedGate.Items[0].Trust.Exists, "journal gate blocks vanished journal");
                 Check(HasFlag(new[] { "--journal-risk-override" }, JournalRiskOverrideFlag) && JournalRiskOverrideToken == "OVERRIDE-JOURNAL-RISK", "journal override flag and token");
+
+                // T-M07：--timeout 参数解析与 RunTool 的流式输出 / 超时 / Ctrl+C 取消 / Job Object。
+                Check(TryParseTimeoutSeconds("30", out int parsedTimeout) && parsedTimeout == 30, "timeout option parses 30 seconds");
+                Check(!TryParseTimeoutSeconds("0", out _) && !TryParseTimeoutSeconds("-1", out _) && !TryParseTimeoutSeconds("abc", out _) && !TryParseTimeoutSeconds(null, out _), "timeout option rejects non-positive/invalid values");
+                ToolResult echoResult = RunTool("cmd.exe", "/d /c echo rescue-stream-check", 5000, false, true);
+                Check(echoResult.Started && echoResult.ExitCode == 0 && echoResult.StdOut.Contains("rescue-stream-check"), "RunTool streaming child echoes and captures output");
+                var timeoutWatch = Stopwatch.StartNew();
+                ToolResult timeoutResult = RunTool("cmd.exe", "/d /c ping -n 20 127.0.0.1 >nul", 300, false, false, CancellationToken.None);
+                timeoutWatch.Stop();
+                Check(timeoutResult.Started && timeoutResult.TimedOut && !timeoutResult.Canceled && timeoutWatch.ElapsedMilliseconds < 5000,
+                    "RunTool timeout terminates child tree and returns TimedOut ms=" + timeoutWatch.ElapsedMilliseconds);
+                using (var cancelSource = new CancellationTokenSource())
+                {
+                    cancelSource.CancelAfter(300);
+                    var cancelWatch = Stopwatch.StartNew();
+                    ToolResult cancelResult = RunTool("cmd.exe", "/d /c ping -n 20 127.0.0.1 >nul", 0, false, false, cancelSource.Token);
+                    cancelWatch.Stop();
+                    Check(cancelResult.Started && cancelResult.Canceled && !cancelResult.TimedOut && cancelWatch.ElapsedMilliseconds < 5000,
+                        "RunTool canceled by token terminates child tree ms=" + cancelWatch.ElapsedMilliseconds);
+                }
             }
             finally
             {
@@ -789,7 +836,7 @@ namespace FlyDisk.Rescue
             return 0;
         }
 
-        private static int CmdCheck(string? driveArg, bool allowJournalRisk = false)
+        private static int CmdCheck(string? driveArg, bool allowJournalRisk = false, int timeoutSeconds = 0)
         {
             if (!EnsureNoFlyDiskRunning()) return 3;
             if (!NormalizeDriveLetter(driveArg, out string drive))
@@ -815,13 +862,35 @@ namespace FlyDisk.Rescue
             }
 
             Console.WriteLine($"运行：chkdsk {drive} /scan");
-            ToolResult chk = RunTool("chkdsk.exe", $"{drive} /scan", 0);
-            PrintToolOutput(chk);
-            RescueLog.Write($"check: chkdsk {drive} /scan exit={chk.ExitCode} timeout={chk.TimedOut} error={chk.Error}");
-            return chk.Started && !chk.TimedOut ? chk.ExitCode : 1;
+            int timeoutMs = timeoutSeconds > 0 ? checked(timeoutSeconds * 1000) : 0;
+            ToolResult chk = RunTool("chkdsk.exe", $"{drive} /scan", timeoutMs, echoOutput: true, cancellationToken: ProcessCancel.Token);
+            return FinishChkdsk("check", $"{drive} /scan", chk, timeoutSeconds);
         }
 
-        private static int CmdRepair(string? driveArg, bool deep, bool assumeYes, bool allowJournalRisk = false)
+        /// <summary>chkdsk 的结论行与退出码统一出口（check / repair 共用）。</summary>
+        private static int FinishChkdsk(string kind, string arguments, ToolResult chk, int timeoutSeconds)
+        {
+            RescueLog.Write($"{kind}: chkdsk {arguments} exit={chk.ExitCode} timeout={chk.TimedOut} canceled={chk.Canceled} timeoutSeconds={timeoutSeconds} error={chk.Error}");
+            if (!chk.Started)
+            {
+                Console.Error.WriteLine($"无法启动 chkdsk：{chk.Error}");
+                return 1;
+            }
+            if (chk.TimedOut)
+            {
+                Console.Error.WriteLine($"chkdsk 超过 --timeout {timeoutSeconds} 秒，已终止进程树（退出码 {ExitTimeout}）；卷可能尚未完成检查。");
+                return ExitTimeout;
+            }
+            if (chk.Canceled)
+            {
+                Console.Error.WriteLine($"已按 Ctrl+C 取消，已终止 chkdsk 进程树（退出码 {ExitCanceled}）；卷可能尚未完成检查。");
+                return ExitCanceled;
+            }
+            Console.WriteLine($"chkdsk 退出码 {chk.ExitCode}（0=正常；1=发现并修复错误；2=已清理；3=无法检查）。");
+            return chk.ExitCode;
+        }
+
+        private static int CmdRepair(string? driveArg, bool deep, bool assumeYes, bool allowJournalRisk = false, int timeoutSeconds = 0)
         {
             if (!EnsureNoFlyDiskRunning()) return 3;
             if (!NormalizeDriveLetter(driveArg, out string drive))
@@ -843,20 +912,31 @@ namespace FlyDisk.Rescue
             string args = deep ? $"{drive} /r" : $"{drive} /f";
             Console.WriteLine($"即将运行：chkdsk {args}");
             Console.WriteLine("警告：修复会修改卷上的文件系统元数据；可能卸载卷或要求重启。请确认已备份重要数据。");
-            if (!Confirm($"确认运行 chkdsk {args}？", assumeYes))
+            if (deep)
+            {
+                Console.Error.WriteLine("⚠️ --deep 使用 chkdsk /r：会逐扇区扫描整个卷（含坏道检测），机械盘可能耗时数小时；");
+                Console.Error.WriteLine("   建议先用 --check；需要限时请加 --timeout <秒>，运行中可按 Ctrl+C 取消（将终止 chkdsk 进程树）。");
+            }
+            string confirmPrompt = deep
+                ? $"确认运行 chkdsk {args} 深度检查/修复（可能数小时）？"
+                : $"确认运行 chkdsk {args}？";
+            if (!Confirm(confirmPrompt, assumeYes))
             {
                 Console.WriteLine("已取消。");
                 return 1;
             }
 
-            ToolResult chk = RunTool("chkdsk.exe", args, 0, declinePrompts: true);
-            PrintToolOutput(chk);
-            RescueLog.Write($"repair: chkdsk {args} exit={chk.ExitCode} timeout={chk.TimedOut} error={chk.Error}");
-            if (chk.Started && !chk.TimedOut)
-            {
-                Console.WriteLine($"chkdsk 退出码 {chk.ExitCode}（0=正常；1=发现并修复错误；2=已清理；3=无法检查）。");
-            }
-            return chk.Started && !chk.TimedOut ? chk.ExitCode : 1;
+            int timeoutMs = timeoutSeconds > 0 ? checked(timeoutSeconds * 1000) : 0;
+            ToolResult chk = RunTool("chkdsk.exe", args, timeoutMs, declinePrompts: true, echoOutput: true, cancellationToken: ProcessCancel.Token);
+            return FinishChkdsk("repair", args, chk, timeoutSeconds);
+        }
+
+        private static bool TryParseTimeoutSeconds(string? text, out int seconds)
+        {
+            seconds = 0;
+            return !string.IsNullOrWhiteSpace(text) &&
+                   int.TryParse(text.Trim(), out seconds) &&
+                   seconds >= 1 && seconds <= 86400;
         }
 
         private static void PrintToolOutput(ToolResult result)
@@ -1079,14 +1159,17 @@ namespace FlyDisk.Rescue
         {
             public bool Started { get; init; }
             public bool TimedOut { get; init; }
+            public bool Canceled { get; init; }
             public int ExitCode { get; init; }
             public string StdOut { get; init; } = string.Empty;
             public string StdErr { get; init; } = string.Empty;
             public string Error { get; init; } = string.Empty;
         }
 
-        private static ToolResult RunTool(string fileName, string arguments, int timeoutMs, bool declinePrompts = false)
+        private static ToolResult RunTool(string fileName, string arguments, int timeoutMs,
+            bool declinePrompts = false, bool echoOutput = false, CancellationToken cancellationToken = default)
         {
+            IntPtr job = IntPtr.Zero;
             try
             {
                 var startInfo = new ProcessStartInfo
@@ -1102,6 +1185,22 @@ namespace FlyDisk.Rescue
                 using var process = new Process { StartInfo = startInfo };
                 if (!process.Start())
                     return new ToolResult { Error = "Process.Start 返回 false" };
+                // FlyDisk 增量（T-M07）：整棵子进程树放进 Job Object（KILL_ON_JOB_CLOSE）；
+                // 正常退出后 CloseHandle(job) 也会清理 chkdsk 可能遗留的子进程；超时/取消时 TerminateJobObject。
+                try
+                {
+                    job = CreateKillOnCloseJob();
+                    if (job != IntPtr.Zero && !AssignProcessToJobObject(job, process.Handle))
+                    {
+                        if (echoOutput)
+                        {
+                            lock (ConsoleEchoLock) Console.Error.WriteLine("（提示：未能把 chkdsk 加入 Job Object，超时/取消将使用进程树终止回退。）");
+                        }
+                        CloseHandle(job);
+                        job = IntPtr.Zero;
+                    }
+                }
+                catch { }
                 if (declinePrompts)
                 {
                     try
@@ -1117,55 +1216,166 @@ namespace FlyDisk.Rescue
                     }
                 }
 
-                var outTask = process.StandardOutput.ReadToEndAsync();
-                var errTask = process.StandardError.ReadToEndAsync();
-                bool exited = timeoutMs <= 0
-                    ? WaitInfinite(process)
-                    : process.WaitForExit(timeoutMs);
-                if (!exited)
+                var stdout = new StringBuilder();
+                var stderr = new StringBuilder();
+                Task outTask = ReadToolStreamAsync(process.StandardOutput, stdout, echoOutput, false);
+                Task errTask = ReadToolStreamAsync(process.StandardError, stderr, echoOutput, true);
+                var sw = Stopwatch.StartNew();
+                long nextHeartbeatMs = 5000;
+                bool timedOut = false;
+                bool canceled = false;
+                while (!process.WaitForExit(100))
                 {
-                    try { process.Kill(entireProcessTree: true); } catch { }
-                    try { process.WaitForExit(3000); } catch { }
-                    return new ToolResult
+                    if (cancellationToken.IsCancellationRequested)
                     {
-                        Started = true,
-                        TimedOut = true,
-                        StdOut = ReadTaskText(outTask),
-                        StdErr = ReadTaskText(errTask),
-                    };
+                        canceled = true;
+                        break;
+                    }
+                    if (timeoutMs > 0 && sw.ElapsedMilliseconds >= timeoutMs)
+                    {
+                        timedOut = true;
+                        break;
+                    }
+                    if (echoOutput && sw.ElapsedMilliseconds >= nextHeartbeatMs)
+                    {
+                        lock (ConsoleEchoLock)
+                            Console.Error.WriteLine($"[{fileName} 运行中，已用时 {sw.ElapsedMilliseconds / 1000} 秒；按 Ctrl+C 可取消]");
+                        nextHeartbeatMs += 5000;
+                    }
+                }
+
+                // chkdsk 也可能自己响应 Ctrl+C 很快退出；只要用户要求取消，一律按取消结论与退出码 130 报告。
+                if (!timedOut && cancellationToken.IsCancellationRequested) canceled = true;
+                if (timedOut || canceled)
+                {
+                    if (job != IntPtr.Zero) TerminateJobObject(job, 1);
+                    try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                    try { process.WaitForExit(5000); } catch { }
+                }
+                else
+                {
+                    try { process.WaitForExit(); } catch { }
+                }
+                try { Task.WaitAll(new[] { outTask, errTask }, 3000); } catch { }
+
+                string outText, errText;
+                lock (stdout) outText = stdout.ToString();
+                lock (stderr) errText = stderr.ToString();
+                int exitCode = -1;
+                if (!timedOut && !canceled)
+                {
+                    try { exitCode = process.ExitCode; } catch { }
                 }
                 return new ToolResult
                 {
                     Started = true,
-                    ExitCode = process.ExitCode,
-                    StdOut = outTask.GetAwaiter().GetResult(),
-                    StdErr = errTask.GetAwaiter().GetResult(),
+                    TimedOut = timedOut,
+                    Canceled = canceled,
+                    ExitCode = exitCode,
+                    StdOut = outText,
+                    StdErr = errText,
                 };
             }
             catch (Exception ex)
             {
                 return new ToolResult { Error = ex.Message };
             }
+            finally
+            {
+                if (job != IntPtr.Zero) CloseHandle(job);
+            }
         }
 
-        private static bool WaitInfinite(Process process)
-        {
-            process.WaitForExit();
-            return true;
-        }
-
-        private static string ReadTaskText(System.Threading.Tasks.Task<string> task)
+        private static async Task ReadToolStreamAsync(StreamReader reader, StringBuilder sink, bool echo, bool isError)
         {
             try
             {
-                return task.Wait(1500) ? task.Result : string.Empty;
+                string? line;
+                while ((line = await reader.ReadLineAsync()) != null)
+                {
+                    lock (sink) sink.AppendLine(line);
+                    if (echo)
+                    {
+                        lock (ConsoleEchoLock)
+                        {
+                            if (isError) Console.Error.WriteLine(line); else Console.WriteLine(line);
+                        }
+                    }
+                }
             }
             catch
             {
-                return string.Empty;
+                // 进程被终止时流读取可能中断；已收集到的输出仍保留。
             }
         }
 
+        private static IntPtr CreateKillOnCloseJob()
+        {
+            IntPtr job = CreateJobObject(IntPtr.Zero, null);
+            if (job == IntPtr.Zero) return IntPtr.Zero;
+            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            bool ok = SetInformationJobObject(job, 9, ref info,
+                (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)));
+            if (!ok)
+            {
+                CloseHandle(job);
+                return IntPtr.Zero;
+            }
+            return job;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IO_COUNTERS
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string? lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(IntPtr hJob, int infoClass,
+            ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
         private static string? FirstNonEmptyLine(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return null;
