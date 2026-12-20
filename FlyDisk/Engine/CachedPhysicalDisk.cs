@@ -688,6 +688,9 @@ namespace FlyDisk.Engine
                 if (_journalDisposed || _journalFaulted) return true;
                 if (_journalInFlight > 0) return true;
                 if (_writeBack != null && _writeBack.Count > 0) return true;
+                // 空日志本来就是可重放的干净状态；Reset 会无条件 SetLength+Flush(true)，
+                // 每个空闲窗口重复 fsync 只是白白让机械盘/SSD 在无事可做时仍被排空缓存。
+                if (_journal.Length == WriteBackJournal.HeaderSizeV2) return true;
                 if (!_journal.Reset(out string resetError))
                 {
                     _journalFaulted = true;
