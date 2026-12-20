@@ -46,6 +46,8 @@ namespace FlyDisk.Engine
         Timeout = 4,
         /// <summary>上一次刷写还没退出（单飞闸），本轮不再叠一个线程</summary>
         Busy = 5,
+        /// <summary>FD-049：卷枚举/打开/IOCTL/设备名反查失败，不能把无法确认当成无卷放行。</summary>
+        QueryFailed = 6,
     }
 
     /// <summary>一次克隆盘刷写的结果（<see cref="Detail"/> 已本地化，可直接交界面展示）</summary>
@@ -177,16 +179,22 @@ namespace FlyDisk.Engine
         {
             long begin = Environment.TickCount64;
 
-            List<VolumeOccupancy.VolumeRef> volumes = VolumeOccupancy.GetVolumePaths(diskNumber,
-                out string? locateError, out _);
-            if (volumes.Count == 0)
+            VolumeQueryResult query = VolumeOccupancy.QueryVolumes(diskNumber);
+            if (query.Status == VolumeQueryStatus.Failed)
             {
-                // 没有卷 = 这块盘上没有任何文件系统在跑（未格式化 / 没挂载）：没有缓存可丢，放行。
-                LogService.DebugFile($"停止前刷写：磁盘 {diskNumber} 上没有已挂载的卷，无需刷写" +
-                                     (string.IsNullOrEmpty(locateError) ? string.Empty : $"（{locateError}）"));
+                // FD-049：枚举/打开/IOCTL/反查失败意味着「是否还有卷」未知；不能当无卷让关机账本标干净。
+                LogService.DebugFile($"停止前刷写：磁盘 {diskNumber} 的卷查询失败，不能当作无卷放行：{query.Error}");
+                return new CloneVolumeFlushResult(CloneVolumeFlushKind.QueryFailed,
+                    Locale.T("stop.fail.volumeQueryFailed", query.Error), Environment.TickCount64 - begin);
+            }
+            if (query.Status == VolumeQueryStatus.ConfirmedNone)
+            {
+                // 确认这块盘上没有任何文件系统在跑（未格式化 / 没挂载）：没有缓存可丢，放行。
+                LogService.DebugFile($"停止前刷写：磁盘 {diskNumber} 上确无已挂载的卷，无需刷写");
                 return new CloneVolumeFlushResult(CloneVolumeFlushKind.NoVolume, string.Empty,
                     Environment.TickCount64 - begin);
             }
+            IReadOnlyList<VolumeOccupancy.VolumeRef> volumes = query.Volumes;
 
             var flushed = new List<string>(volumes.Count);
             foreach (VolumeOccupancy.VolumeRef volume in volumes)
@@ -277,6 +285,8 @@ namespace FlyDisk.Engine
         LockFailed = 3,
         /// <summary>FD-046：调用方还没确认这一代克隆盘，空列表不能被当成「确认没有卷」放行。</summary>
         Unconfirmed = 4,
+        /// <summary>FD-049：卷查询本身失败，无法确认是否存在卷；不得当作 NoVolume 放行。</summary>
+        VolumeQueryFailed = 5,
     }
 
     /// <summary>
@@ -347,20 +357,20 @@ namespace FlyDisk.Engine
                     }
                     else
                     {
-                        try
+                        VolumeQueryResult query = VolumeOccupancy.QueryVolumes(diskNumber);
+                        if (query.Status == VolumeQueryStatus.Failed)
                         {
-                            List<VolumeOccupancy.VolumeRef> found =
-                                VolumeOccupancy.GetVolumePaths(diskNumber, out _, out _);
-                            volumes = new List<(string, string)>(found.Count);
-                            foreach (VolumeOccupancy.VolumeRef v in found)
-                                volumes.Add((v.DisplayRoot, v.VolumePath));
-                        }
-                        catch (Exception ex)
-                        {
-                            return new CloneVolumeLock(CloneVolumeLockKind.OpenFailed,
-                                Locale.T("stop.fail.volumeLockPrepare", ex.Message),
+                            // FD-049：查询失败不是「这块盘没有卷」。释放前面已锁的卷，拒绝继续到脱机/登出。
+                            LogService.DebugFile($"停止前锁卷：磁盘 {diskNumber} 的卷查询失败，拒绝停止（不当作无卷放行）：{query.Error}");
+                            ReleaseHandles(handles);
+                            handles.Clear();
+                            return new CloneVolumeLock(CloneVolumeLockKind.VolumeQueryFailed,
+                                Locale.T("stop.fail.volumeQueryFailed", query.Error),
                                 Environment.TickCount64 - begin, handles);
                         }
+                        volumes = new List<(string, string)>(query.Volumes.Count);
+                        foreach (VolumeOccupancy.VolumeRef v in query.Volumes)
+                            volumes.Add((v.DisplayRoot, v.VolumePath));
                     }
 
                     foreach ((string displayRoot, string volumePath) in volumes)
