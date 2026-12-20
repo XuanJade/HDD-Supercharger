@@ -1355,10 +1355,17 @@ namespace FlyDisk.Engine
             _startupLoginEstablished = false;
             _manualDisksBeforeMount = null;
 
+            // FD-067：从这里起已移交 StopCore 收尾，先置“停止中”。任何提示/等待异常都必须走清理，不能停在半停状态。
+            Volatile.Write(ref _cleanupPending, 1);
+            bool idle = false;
+            bool ledgerCommitted = false;
+            bool retainPendingForShutdown = false;
+            try
+            {
             // ③ 判空闲：只用于决定账本是干净还是脏，不是等待的终点。
             //    双写守卫已冻结（源盘可能被系统联机 / 出现同签名盘）时，L2 同样不可信：
             //    必须按脏账本落盘，下次启动强制校验；绝不能把“源盘可能已被别人写过”的缓存标成干净。
-            bool idle = disk == null || disk.WaitForIdle(StopIdleProbeMs);
+            idle = disk == null || disk.WaitForIdle(StopIdleProbeMs);
             bool sourceFaulted = disk?.WritesBlocked == true;
             bool journalReplayed = disk?.JournalNeedsDirtyLedger == true || _journalDirtyLedgerRequired;
             LedgerCommit commit = CloneVolumeStopGate.DecideStoppedLedger(
@@ -1391,7 +1398,6 @@ namespace FlyDisk.Engine
             }
 
             // ④a 提交账本：脏路径只写 index.bin，不碰容器
-            Volatile.Write(ref _cleanupPending, 1);
             try
             {
                 // 干净停止才写"源盘写入基线"（脏账本本来就不采信，写了也没人用）
@@ -1406,6 +1412,7 @@ namespace FlyDisk.Engine
             {
                 LogService.DebugFile($"提交 L2 账本时出错：{ex.Message}");
             }
+            ledgerCommitted = true;
 
             // ③ 继续（内联）：④b / ⑤ 必须等真正空闲。
             // FD-048：没有关机信号时仍是无限等待；收到关机信号后只再给 ShutdownIdleGraceMs，
@@ -1421,9 +1428,11 @@ namespace FlyDisk.Engine
                     LogService.DebugFile(
                         $"停止：关机收尾等待在途命令超过 {ShutdownIdleGraceMs} 毫秒仍未退出；账本已按脏提交，" +
                         "保留缓存与源盘句柄（_cleanupPending=1）后按关机时限有界返回，不再释放可能仍在使用的资源");
+                    retainPendingForShutdown = true;
                     return drainResult;
                 }
                 LogService.DebugFile($"停止：在途命令已退出（共等待约 {waitedMs / 1000} 秒），继续释放资源");
+                if (idleAfterWait) idle = true;
             }
 
             // 写回（脏路径）：账本已按脏提交，等所有在途命令真正退出后再刷；源盘数据仍必须写完。
@@ -1450,8 +1459,46 @@ namespace FlyDisk.Engine
                 LogService.DebugFile($"关闭源盘句柄时出错：{ex.Message}");
             }
 
-            Volatile.Write(ref _cleanupPending, 0);
             return drainResult;
+            }
+            catch (Exception ex)
+            {
+                // FD-067：target 已停、局部引用已摘除后，不能让提示/等待等异常把 _cleanupPending、缓存或设备句柄永久留下。
+                // 尽力把可能残留的已确认写留在可重放日志中并按脏账本收尾；释放完成与否都重新抛出，让调用方知道停止失败。
+                LogService.DebugFile($"停止收尾异常（{ex.GetType().Name}）：{ex.Message}；撤销残留内存缓冲并尝试释放资源");
+                try
+                {
+                    DrainResult? abandoned = null;
+                    try { abandoned = disk?.AbandonPendingWrites("停止收尾异常（撤销内存缓冲，保留可恢复的写回日志）"); }
+                    catch (Exception abandonEx) { LogService.DebugFile($"停止收尾异常：撤销内存缓冲失败：{abandonEx.Message}"); }
+                    if (abandoned != null)
+                        LogService.DebugFile($"停止收尾异常：已撤 {abandoned.DroppedBlocks} 块 / {abandoned.DroppedBytes} 字节 RAM 缓冲；JournalRecoveryPending={abandoned.JournalRecoveryPending}");
+                    if (!ledgerCommitted)
+                    {
+                        LastLedgerCommit = LedgerCommit.Dirty;
+                        try { cache?.FreezeForShutdown(); cache?.CommitLedger(LedgerCommit.Dirty, null); }
+                        catch (Exception ledgerEx) { LogService.DebugFile($"停止收尾异常：提交脏账本失败：{ledgerEx.Message}"); }
+                    }
+                }
+                finally
+                {
+                    try { cache?.Release(); }
+                    catch (Exception releaseEx) { LogService.DebugFile($"停止收尾异常：释放缓存失败：{releaseEx.Message}"); }
+                    try
+                    {
+                        if (restoreDeviceState) device?.RestoreAndClose();
+                        else device?.Dispose();
+                    }
+                    catch (Exception deviceEx) { LogService.DebugFile($"停止收尾异常：关闭源盘句柄失败：{deviceEx.Message}"); }
+                }
+                throw;
+            }
+            finally
+            {
+                // FD-048 的关机宽限返回有意保留现场时必须继续是 1；其余成功/异常收尾均归零。
+                if (!retainPendingForShutdown)
+                    Volatile.Write(ref _cleanupPending, 0);
+            }
         }
 
         /// <summary>
