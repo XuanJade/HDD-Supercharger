@@ -157,6 +157,9 @@ namespace FlyDisk.Engine
         /// </summary>
         internal static Action<string, long>? StreamFaultHook;
 
+        /// <summary>FD-082 测试注入：给 Inspect 提供可限定每次 Read 字节数的只读流（默认 null 仍直接打开真实文件）。</summary>
+        internal static Func<string, Stream>? InspectStreamHook;
+
         private static void TriggerFault(string operation, long value)
             => StreamFaultHook?.Invoke(operation, value);
 
@@ -303,7 +306,7 @@ namespace FlyDisk.Engine
                 if (!File.Exists(path)) return result;
                 header.Exists = true;
 
-                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                using Stream fs = InspectStreamHook?.Invoke(path) ?? new FileStream(path, FileMode.Open, FileAccess.Read,
                     FileShare.ReadWrite | FileShare.Delete);
                 header.Length = fs.Length;
                 if (!TryParseHeader(fs, fs.Length, header, out int headerSize))
@@ -362,14 +365,14 @@ namespace FlyDisk.Engine
                     while (remaining > 0)
                     {
                         int want = (int)Math.Min(buffer.Length, remaining);
-                        int n = fs.Read(buffer, 0, want);
-                        if (n != want)
+                        // FD-082：Stream.Read 允许短读，必须反复读满 want；只有真正 EOF 才是 truncated-record。
+                        if (!ReadExactly(fs, buffer, 0, want))
                         {
                             readOk = false;
                             break;
                         }
-                        crc = Crc32.Update(crc, buffer, 0, n);
-                        remaining -= n;
+                        crc = Crc32.Update(crc, buffer, 0, want);
+                        remaining -= want;
                     }
                     if (!readOk)
                     {
