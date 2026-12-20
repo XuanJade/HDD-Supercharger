@@ -126,6 +126,8 @@ namespace FlyDisk.Engine
         private long[] _preheatBlocks = Array.Empty<long>();
         private CancellationTokenSource? _preheatCts;
         private Task? _preheatTask;
+        // FD-075：预热的 CTS/Task 成对发布与回收；StopPreheat 的每个调用者都必须能等到该轮真正退出。
+        private readonly object _preheatGate = new object();
         private int _preheatDone;
         private volatile bool _preheatActive;
 
@@ -1907,12 +1909,17 @@ namespace FlyDisk.Engine
             LogService.DebugFile($"预热：开始，候选 {_preheatBlocks.Length} 块，延迟 {policy.PreheatDelaySeconds} 秒，" +
                                  $"限速 {policy.PreheatRateMBps} MB/s，只读 L2");
             var cts = new CancellationTokenSource();
-            _preheatCts = cts;
             Interlocked.Exchange(ref _preheatDone, 0);
-            _preheatActive = true;
+            lock (_preheatGate)
+            {
+                _preheatCts = cts;
+                _preheatActive = true;
+                // FD-075：任务与 CTS 在同一临界区成对发布；不可先发布 CTS 再在锁外赋 Task，
+                // 否则并发的 StopPreheat 会取走 CTS、却看不到任务而提前返回。
+                _preheatTask = Task.Run(() => PreheatLoop(policy, cts.Token));
+            }
             NotifyPreheat(Locale.T("engine.preheat.start", _preheatBlocks.Length,
                 policy.PreheatDelaySeconds, policy.PreheatRateMBps));
-            _preheatTask = Task.Run(() => PreheatLoop(policy, cts.Token));
         }
 
         /// <summary>UI 可主动取消；停止加速时也会自动调用。</summary>
@@ -1925,22 +1932,32 @@ namespace FlyDisk.Engine
 
         private void StopPreheat()
         {
-            CancellationTokenSource? cts = Interlocked.Exchange(ref _preheatCts, null);
-            if (cts == null)
+            CancellationTokenSource? cts;
+            Task? task;
+            lock (_preheatGate)
             {
-                _preheatActive = false;
-                return;
+                cts = _preheatCts;
+                task = _preheatTask;
+                try { cts?.Cancel(); } catch { /* 已释放 */ }
             }
-
-            try { cts.Cancel(); } catch { /* 已释放 */ }
-            Task? task = Interlocked.Exchange(ref _preheatTask, null);
-            // 必须等预热线程真正退出再让调用方去关缓存：它可能正卡在 _ioLock 上。
-            // 预热每块很短，取消后通常立即退出；这里不设超时，宁可等也不能让它在 Release 后碰缓存。
-            try { task?.Wait(); }
-            catch (AggregateException ex) when (ex.InnerException is OperationCanceledException) { }
-            catch (Exception ex) { LogService.DebugFile($"预热停止等待异常：{ex.Message}"); }
-            cts.Dispose();
-            _preheatActive = false;
+            // FD-075：不要在等待前把字段清空。并发的第二个 StopPreheat 必须拿到同一个 Task，
+            // 一起等预热线程真正退出；否则它会先返回，而调用方随后的清空/释放会让线程 UAF。
+            // 仍必须等预热线程真正退出再让调用方去关缓存：它可能正卡在 _ioLock 上。
+            if (task != null)
+            {
+                try { task.Wait(); }
+                catch (AggregateException ex) when (ex.InnerException is OperationCanceledException) { }
+                catch (Exception ex) { LogService.DebugFile($"预热停止等待异常：{ex.Message}"); }
+            }
+            lock (_preheatGate)
+            {
+                // 只回收自己看到的这一轮；迟到的调用者不能清掉随后 StartPreheat 发布的新一轮。
+                if (!ReferenceEquals(_preheatCts, cts) || !ReferenceEquals(_preheatTask, task)) return;
+                _preheatTask = null;
+                _preheatCts = null;
+                _preheatActive = false;
+                try { cts?.Dispose(); } catch { /* 已被释放也不影响已确认的退出 */ }
+            }
         }
 
         private void PreheatLoop(CachePolicy policy, CancellationToken ct)
