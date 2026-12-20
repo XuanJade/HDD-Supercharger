@@ -218,6 +218,68 @@ namespace FlyDisk.Engine
         private static long SaturatingAdd(long total, long value)
             => value > 0 && total > long.MaxValue - value ? long.MaxValue : total + value;
 
+        /// <summary>FD-071：只读比较不同日志的块区间；同一份日志内重复块由重放顺序定义，不算冲突。</summary>
+        internal static bool TryFindReplayOverlap(IReadOnlyList<JournalLocation> locations,
+            out long conflictBlock, out string firstPath, out string secondPath)
+        {
+            conflictBlock = -1;
+            firstPath = string.Empty;
+            secondPath = string.Empty;
+            // 每份日志先排序并合并自己的区间（同一日志的重复块仍由 ReplayFile 按原顺序处理）。
+            var spans = new List<(long Start, long End, int Owner)>();
+            for (int i = 0; i < locations.Count; i++)
+            {
+                JournalInspection inspection = locations[i].Inspection;
+                if (!inspection.RequiresAttention || !inspection.Header.HeaderValid) continue;
+                var own = new List<(long Start, long End)>();
+                foreach (BlockRange range in inspection.Ranges)
+                {
+                    if (range.BlockCount <= 0 || range.FirstBlock < 0) continue;
+                    long end = range.FirstBlock > long.MaxValue - range.BlockCount
+                        ? long.MaxValue : range.FirstBlock + range.BlockCount;
+                    if (end <= range.FirstBlock) continue;
+                    own.Add((range.FirstBlock, end));
+                }
+                if (own.Count == 0) continue;
+                own.Sort((x, y) => x.Start != y.Start ? x.Start.CompareTo(y.Start) : y.End.CompareTo(x.End));
+                long start = own[0].Start, end2 = own[0].End;
+                for (int j = 1; j < own.Count; j++)
+                {
+                    if (own[j].Start > end2)
+                    {
+                        spans.Add((start, end2, i));
+                        start = own[j].Start;
+                        end2 = own[j].End;
+                    }
+                    else if (own[j].End > end2) end2 = own[j].End;
+                }
+                spans.Add((start, end2, i));
+            }
+            spans.Sort((x, y) => x.Start != y.Start ? x.Start.CompareTo(y.Start) : x.End.CompareTo(y.End));
+            long activeEnd = -1;
+            int activeOwner = -1;
+            foreach (var span in spans)
+            {
+                if (span.Start < activeEnd)
+                {
+                    if (span.Owner != activeOwner)
+                    {
+                        conflictBlock = span.Start;
+                        firstPath = locations[activeOwner].Path;
+                        secondPath = locations[span.Owner].Path;
+                        return true;
+                    }
+                    if (span.End > activeEnd) activeEnd = span.End;
+                }
+                else
+                {
+                    activeEnd = span.End;
+                    activeOwner = span.Owner;
+                }
+            }
+            return false;
+        }
+
         public static JournalAssessment Assess(IReadOnlyList<JournalLocation> locations, BlockSourceInfo info,
             bool diskWasOnline, bool sameIdentityOnline, bool writeCounterProven,
             string? diskIdentity = null, int expectedBlockSize = 0)
@@ -275,6 +337,8 @@ namespace FlyDisk.Engine
             if (assessment.RequiresAttention)
             {
                 if (attentionJournals > 1) AddReason("multiple");
+                if (attentionJournals > 1 && TryFindReplayOverlap(locations, out _, out _, out _))
+                    AddReason("overlapping");
                 if (diskWasOnline) AddReason("diskOnline");
                 if (sameIdentityOnline) AddReason("sameIdentityOnline");
                 if (!writeCounterProven) AddReason("noCounterProof");
@@ -410,6 +474,15 @@ namespace FlyDisk.Engine
             {
                 case JournalDirective.Replay:
                 {
+                    // FD-071：多份日志区间重叠时，无论目录枚举顺序如何都拒绝；必须在第一份 ReplayFile 之前判定。
+                    if (pending.Count > 1 && JournalLocator.TryFindReplayOverlap(pending, out long conflictBlock,
+                            out string conflictFirstPath, out string conflictSecondPath))
+                    {
+                        string conflictMessage = Locale.T("engine.journal.replayConflict", conflictBlock,
+                            conflictFirstPath, conflictSecondPath);
+                        LogService.DebugFile($"写回日志重放已拒绝：{conflictMessage}");
+                        throw new IOException(conflictMessage);
+                    }
                     var stopwatch = Stopwatch.StartNew();
                     int replayedBlocks = 0;
                     foreach (JournalLocation location in pending)
