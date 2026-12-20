@@ -927,6 +927,7 @@
   "engine.start.badListenAddress": "Listen address \"{0}\" is not a valid IP (the default should be 127.0.0.1).",
   "engine.start.emptyIqn": "Target IQN is empty (TargetIqn in config.json).",
   "engine.start.autoLoginFailed": "Failed to log in to iSCSI automatically: {0}\r\n\r\nTurn off \"Log in to iSCSI automatically\" in Settings and try again; once startup succeeds, connect to target {1} (endpoint {2}) manually from the iSCSI Initiator and enable CHAP logon in \"Advanced…\": user name FlyDisk, key from \"Settings → Local iSCSI access key…\".",
+  "engine.start.logoutUnconfirmed": "iSCSI logout after the startup failure could not be confirmed. To prevent the source disk and the clone disk from being writable at the same time, the source disk stays offline and will not be retried automatically.\r\nLogout accepted: {1}; still mounted: {2}; active connections: {3}.\r\nConfirm in the iSCSI Initiator that the session is disconnected, then start FlyDisk again; restart Windows if needed.\r\nOriginal error: {0}",
   "engine.iscsiCredential.notFound": "The local iSCSI access key file does not exist: {0}",
   "engine.iscsiCredential.corrupt": "The local iSCSI access key file is corrupt or uses an unsupported format: {0}",
   "engine.iscsiCredential.decryptFailed": "Failed to decrypt the local iSCSI access key (the file may have been copied from another machine or is corrupt): {0}",

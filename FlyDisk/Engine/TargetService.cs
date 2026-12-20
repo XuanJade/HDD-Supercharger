@@ -77,6 +77,14 @@ namespace FlyDisk.Engine
         /// </summary>
         private readonly CloneDiskDiscoveryGate _cloneDiscovery = new();
 
+        /// <summary>FD-050：本次启动已成功登录 iSCSI；之后任何失败都须先确认登出，才能恢复源盘联机。</summary>
+        private bool _startupLoginEstablished;
+        /// <summary>FD-050：启动失败收尾的可注入边界（测试专用；生产为 null，走真实发起端与连接探针）。</summary>
+        internal Func<bool>? StartupLogoutHook { get; set; }
+        internal Func<bool>? StartupMountedHook { get; set; }
+        internal Func<int>? StartupConnectionProbeHook { get; set; }
+        internal StartupFailureCleanupPlan? LastStartupFailureCleanupPlan { get; private set; }
+
         /// <summary>本代确认的克隆盘号（未确认 / 已登出 / 已停止时为空）</summary>
         public IReadOnlyList<int> CloneDiskNumbers => _cloneDiscovery.Snapshot().DiskNumbers;
 
@@ -382,6 +390,8 @@ namespace FlyDisk.Engine
             // FD-048：新会话清掉上一轮关机信号（须在持 _lifecycleLock 时做，避免与关机请求竞争）。
             _shutdownStop.ResetForStart();
             _cloneDiscovery.Reset();
+            _startupLoginEstablished = false;
+            LastStartupFailureCleanupPlan = null;
             // 诊断开关（逐笔高频痕迹是否落盘）必须在引擎起来之前设定
             LogService.TraceFileLoggingEnabled = _config.TraceFileLogging;
 
@@ -410,26 +420,78 @@ namespace FlyDisk.Engine
                 }
                 return result;
             }
-            catch (IscsiCloneCheckException)
+            catch (IscsiCloneCheckException ex)
             {
                 // 克隆盘类失败**刻意让源盘保持脱机**：整套重试只有"从脱机状态起步"才能绕开
                 // Windows 的"冗余路径"判定（见 TODO 的排障记录）。若恢复成联机再重试，等于原地重来一次。
                 //
-                // **必须先把刚建立的发起端会话摘掉**：整套重试会 new 一个 TargetService，新实例
-                // 没有旧实例的 _hasSession，无法替它登出；旧会话留着会让下一次 Login 直接返回
-                // ISDSC_TARGET_ALREADY_LOGGED_IN (0xEFFF003F)。这里 target 还没停，登出通常能成功。
-                DisconnectInitiatorWithRetry();
-                WaitForAutoConnectionGone();
-                StopCore(restoreDeviceState: false);
+                // FD-050：登出被接受、发起端不再挂载且本机连接归零才确认；确认后仍保持源盘脱机供整套重试。
+                // 任何一步未确认都不能恢复源盘，且转为非重试异常，避免在会话仍活着时自动重来。
+                RecoverFailedStartup(true, ex);
                 throw;
             }
-            catch
+            catch (Exception ex)
             {
                 // 走到这里的才是**真异常**（打开盘 / 建缓存 / 起 target / 自动登录的意外）：
-                // 把刚开出来的东西全退回，并把盘恢复成打开前的样子（不把用户的盘留在"看不见"的状态）
-                StopCore(restoreDeviceState: true);
+                // FD-050：登录成功过就先登出并确认；未确认时 StopCore 不恢复源盘，并由收尾入口抛清晰错误。
+                RecoverFailedStartup(false, ex);
                 throw;
             }
+        }
+
+        /// <summary>
+        /// FD-050：登录后的启动失败统一收尾。登出已确认才按旧语义恢复源盘（克隆盘类仍保持脱机供重试）；
+        /// 登出未确认则 StopCore 后保持源盘脱机，并抛非 IscsiCloneCheckException 的专用错误，禁止 UI 自动重试。
+        /// </summary>
+        private void RecoverFailedStartup(bool cloneCheckFailure, Exception originalFailure)
+        {
+            bool loginEstablished = _startupLoginEstablished;
+            _startupLoginEstablished = false;
+            StartupLogoutOutcome logout = default;
+            if (loginEstablished) logout = AttemptStartupLogoutAfterFailure();
+
+            StartupFailureCleanupPlan plan = StartupLoginCleanup.Decide(cloneCheckFailure, loginEstablished, logout);
+            LastStartupFailureCleanupPlan = plan;
+            if (plan == StartupFailureCleanupPlan.KeepOfflineLogoutUnconfirmed)
+            {
+                StopCore(restoreDeviceState: false);
+                string message = Locale.T("engine.start.logoutUnconfirmed", originalFailure.Message,
+                    logout.LogoutAccepted, logout.StillMounted, logout.ActiveConnections);
+                LogService.DebugFile($"启动失败：iSCSI 登出未确认（{logout}），源盘保持脱机且不自动重试：{originalFailure.Message}");
+                throw new IscsiStartupLogoutException(message, originalFailure);
+            }
+
+            StopCore(restoreDeviceState: plan == StartupFailureCleanupPlan.RestoreSourceAfterConfirmedLogout);
+        }
+
+        /// <summary>FD-050：按旧的重试节奏尝试摘除自动挂载会话，并用发起端状态 + 本机连接数确认结果。</summary>
+        private StartupLogoutOutcome AttemptStartupLogoutAfterFailure()
+        {
+            bool accepted;
+            try
+            {
+                accepted = StartupLogoutHook?.Invoke() ?? DisconnectInitiatorWithRetry();
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"启动失败：iSCSI 登出尝试异常，按未确认处理：{ex.Message}");
+                accepted = false;
+            }
+
+            StartupLogoutOutcome outcome;
+            try
+            {
+                outcome = StartupLoginCleanup.ConfirmLogout(accepted,
+                    () => StartupMountedHook?.Invoke() ?? _initiator.IsMounted,
+                    () => StartupConnectionProbeHook?.Invoke() ?? GetActiveConnectionCount());
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"启动失败：iSCSI 登出确认异常，按未确认处理：{ex.Message}");
+                outcome = new StartupLogoutOutcome(accepted, false, -1);
+            }
+            LogService.DebugFile($"启动失败：iSCSI 登出确认 {outcome}");
+            return outcome;
         }
 
         /// <summary>W8.2-10（C-1）：预热退化上限 = min(maxBlocks, L1 槽数/4)；无硬上限时用 maxBlocks。</summary>
@@ -622,6 +684,8 @@ namespace FlyDisk.Engine
                     throw new IscsiAutoLoginException(
                         Locale.T("engine.start.autoLoginFailed", mountError, _config.TargetIqn, ListenEndpoint));
                 }
+                // FD-050：从这一刻起任何启动异常都必须先确认登出；登录失败仍走旧路径（尚未建立会话）。
+                _startupLoginEstablished = true;
 
                 // 登录完成后立刻复核：克隆盘从这一刻起进入系统视野；源盘的脱机若被系统回滚成联机，
                 // 这里（以及运行期随每秒快照的复核）会记下「脱机 是→否」的变化，作为"倒置"的现场证据。
@@ -1234,6 +1298,7 @@ namespace FlyDisk.Engine
             _sourceInfo = null;
             _device = null;
             _cloneDiscovery.Reset();
+            _startupLoginEstablished = false;
             _manualDisksBeforeMount = null;
 
             // ③ 判空闲：只用于决定账本是干净还是脏，不是等待的终点。
@@ -2392,6 +2457,15 @@ namespace FlyDisk.Engine
     public sealed class IscsiAutoLoginException : Exception
     {
         public IscsiAutoLoginException(string message) : base(message) { }
+    }
+
+    /// <summary>
+    /// FD-050：登录成功后启动失败，但无法确认 iSCSI 会话已经摘除。
+    /// 为防源盘与克隆盘同时可写，源盘保持脱机；**不是** IscsiCloneCheckException，UI 不会自动重试。
+    /// </summary>
+    public sealed class IscsiStartupLogoutException : Exception
+    {
+        public IscsiStartupLogoutException(string message, Exception innerException) : base(message, innerException) { }
     }
 
     /// <summary>引擎启动 / 停止的结果分类：决定 UI 怎么处理</summary>
