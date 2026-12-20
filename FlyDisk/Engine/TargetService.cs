@@ -72,21 +72,19 @@ namespace FlyDisk.Engine
         private SmartCounterSnapshot _sourceCountersAtStart;
 
         /// <summary>
-        /// 本次会话登录后新出现的克隆盘号（iSCSI 会话枚举出来的那些盘）。
-        /// 用途：占用查询的选盘框标注"(加速中)"；强制停止后"重新联机"的守卫（同签名双盘）。
-        /// 停止时清空。
+        /// FD-045/046/047：克隆盘发现是本会话代次确认的状态（NoLogin/Checking/Confirmed/Failed/LoggedOut）。
+        /// 盘号与身份只从本状态机发布；登出成功、新一轮检查或 StopCore 都会让旧代及旧盘号立即作废。
         /// </summary>
-        private readonly List<int> _cloneDiskNumbers = new();
+        private readonly CloneDiskDiscoveryGate _cloneDiscovery = new();
 
-        /// <summary>克隆盘号（未加速 / 已停止时为空）</summary>
-        public IReadOnlyList<int> CloneDiskNumbers => _cloneDiskNumbers;
+        /// <summary>本代确认的克隆盘号（未确认 / 已登出 / 已停止时为空）</summary>
+        public IReadOnlyList<int> CloneDiskNumbers => _cloneDiscovery.Snapshot().DiskNumbers;
 
         /// <summary>
-        /// 手动挂载模式下的基线：target 启动时系统里已有的盘号。用户在「iSCSI 发起程序」里
-        /// 手动登录后，新出现的差集才是克隆盘；<see cref="Target_OnAuthorizationRequest"/> 用它触发一次检查。
+        /// 本次登录前的基线：target 启动时系统里已有的盘号。登录后新出现的差集才是克隆盘；
+        /// 自动登录与手动挂载都用它触发 / 核对当前代检查。
         /// </summary>
         private HashSet<int>? _manualDisksBeforeMount;
-        private int _manualCloneCheckStarted;
 
         /// <summary>
         /// 手动挂载后发现克隆盘异常（脱机 / 只读 / 未出现）时抛出已本地化的说明，供界面写入主日志。
@@ -377,6 +375,7 @@ namespace FlyDisk.Engine
             _diskIdentity = PhysicalDiskHandle.DescribeIdentity(target);
             EngineResult rejected = Validate(target);
             if (!rejected.Ok) return rejected;
+            _cloneDiscovery.Reset();
 
             // 诊断开关（逐笔高频痕迹是否落盘）必须在引擎起来之前设定
             LogService.TraceFileLoggingEnabled = _config.TraceFileLogging;
@@ -601,14 +600,16 @@ namespace FlyDisk.Engine
             _lastSourceReadOnly = null;
             TraceSourceDiskAttributes();
 
-            // 登录前系统视野的基线已在 listen 之前取好（见上）；这里只复位手动模式状态。
-            _manualDisksBeforeMount = null;
-            Interlocked.Exchange(ref _manualCloneCheckStarted, 0);
+            // 登录前系统视野的基线已在 listen 之前取好（见上）；自动 / 手动登录都用它作差集。
+            _manualDisksBeforeMount = disksBeforeMount;
 
             // 自动登录可以关闭（设置里「启用自动 iSCSI 登录」）：关闭时 target 照常 listen，
             // 由用户到「iSCSI 发起程序」里手动挂载；挂载成功后同样要检查克隆盘是否被系统判为冗余路径。
             if (_config.EnableAutoIscsiLogin)
             {
+                if (!_cloneDiscovery.TryBeginCheck(out long checkToken))
+                    throw new InvalidOperationException("克隆盘检查状态冲突：自动登录前应处于可检查状态。");
+
                 bool mounted = _initiator.Connect(_config.TargetIqn, _config.ListenAddress, _config.ListenPort,
                     credential, out string mountError);
                 if (!mounted)
@@ -623,12 +624,15 @@ namespace FlyDisk.Engine
 
                 // 克隆盘进系统视野后检查它有没有被系统保持脱机 / 只读（"被判为源盘的冗余路径"就是这种表现）。
                 // **不通过就抛专用异常** ⇒ 调用方整批终止（这是"加速完了盘却用不了"唯一的自动发现点）。
-                string? cloneProblem = CheckCloneDisk(disksBeforeMount);
-                if (cloneProblem != null) throw new IscsiCloneCheckException(cloneProblem);
+                string? cloneProblem = CheckCloneDisk(disksBeforeMount, checkToken);
+                if (cloneProblem != null)
+                {
+                    _cloneDiscovery.Fail(checkToken, cloneProblem);
+                    throw new IscsiCloneCheckException(cloneProblem);
+                }
             }
             else
             {
-                _manualDisksBeforeMount = disksBeforeMount;
                 LogService.DebugFile("自动 iSCSI 登录已关闭（由用户手动挂载；需启用 CHAP 登录：用户名 FlyDisk，密钥见「设置 → 本地 iSCSI 访问密钥…」；登录后会在 OnAuthorizationRequest 里检查克隆盘）");
             }
 
@@ -710,33 +714,92 @@ namespace FlyDisk.Engine
                         return EngineResult.RejectStop(StopFailureKind.VolumeBusy,
                             Locale.T("stop.fail.skipRequested"), 0, 0);
 
-                    int[] cloneDisks = _cloneDiskNumbers.ToArray();
-                    Report(StopPhase.LockingVolumes);
-                    CloneVolumeLock volumeLock = CloneVolumeLock.Acquire(cloneDisks);
-                    if (!volumeLock.Success)
-                    {
-                        LogService.DebugFile($"停止加速：克隆卷锁定失败或无法确认，拒绝停止（{volumeLock.Problem}）");
-                        return EngineResult.RejectStop(StopFailureKind.VolumeBusy,
-                            volumeLock.Problem, 0, 0);
-                    }
-                    stopGuard = new CloneVolumeStopGuard(volumeLock);
+                    CloneDiskDiscoverySnapshot cloneSnapshot = _cloneDiscovery.Snapshot();
+                    if (cloneSnapshot.State == CloneDiskDiscoveryState.Checking)
+                        cloneSnapshot = _cloneDiscovery.WaitForResolution(cloneSnapshot.Generation,
+                            CloneDiskWaitMs + 1000);
 
-                    if (_skipStopRequested)
+                    if (cloneSnapshot.State == CloneDiskDiscoveryState.Checking)
                     {
-                        string rollback = stopGuard.Rollback();
+                        LogService.DebugFile("停止加速：克隆盘确认尚未完成，拒绝停止（未锁卷、未脱机、未登出）");
                         return EngineResult.RejectStop(StopFailureKind.VolumeBusy,
-                            Locale.T("stop.fail.skipRequested") +
-                            (rollback.Length > 0 ? " " + rollback : string.Empty), 0, 0);
+                            Locale.T("stop.fail.cloneGateChecking"), 0, 0);
+                    }
+                    if (cloneSnapshot.State == CloneDiskDiscoveryState.Failed)
+                    {
+                        string reason = Locale.T("stop.fail.cloneGateFailed",
+                            cloneSnapshot.FailureReason ?? string.Empty);
+                        LogService.DebugFile($"停止加速：{reason}");
+                        return EngineResult.RejectStop(StopFailureKind.VolumeBusy, reason, 0, 0);
                     }
 
-                    Report(StopPhase.OffliningClone);
-                    if (!stopGuard.TryOffline(cloneDisks,
-                            disk => { bool ok = TryOfflineCloneForStop(disk, out string err); return (ok, err); },
-                            TryReonlineCloneForStop, out string offlineProblem))
+                    int[] cloneDisks = Array.Empty<int>();
+                    if (cloneSnapshot.StopAction == CloneDiskStopAction.UseConfirmedDisks)
                     {
-                        LogService.DebugFile($"停止加速：克隆盘临时脱机失败，拒绝停止（{offlineProblem}）");
+                        if (!VerifyConfirmedCloneSnapshot(cloneSnapshot, out string confirmProblem))
+                        {
+                            LogService.DebugFile($"停止加速：{confirmProblem}");
+                            return EngineResult.RejectStop(StopFailureKind.VolumeBusy, confirmProblem, 0, 0);
+                        }
+                        cloneDisks = cloneSnapshot.DiskNumbers;
+                    }
+                    else if (cloneSnapshot.StopAction != CloneDiskStopAction.SkipVolumes)
+                    {
                         return EngineResult.RejectStop(StopFailureKind.VolumeBusy,
-                            offlineProblem, 0, 0);
+                            Locale.T("stop.fail.cloneGateUnconfirmed"), 0, 0);
+                    }
+                    else
+                    {
+                        LogService.DebugFile($"停止加速：克隆盘状态为 {cloneSnapshot.State}，不锁卷、不脱机，继续登出与清理");
+                    }
+
+                    if (cloneDisks.Length > 0)
+                    {
+                        Report(StopPhase.LockingVolumes);
+                        CloneVolumeLock volumeLock = CloneVolumeLock.Acquire(cloneDisks);
+                        if (!volumeLock.Success)
+                        {
+                            LogService.DebugFile($"停止加速：克隆卷锁定失败或无法确认，拒绝停止（{volumeLock.Problem}）");
+                            return EngineResult.RejectStop(StopFailureKind.VolumeBusy,
+                                volumeLock.Problem, 0, 0);
+                        }
+                        stopGuard = new CloneVolumeStopGuard(volumeLock);
+
+                        // 等待检查 / 取得锁可能跨过登出或新一轮检查：旧代的盘号绝不能再用于脱机。
+                        if (!_cloneDiscovery.IsCurrent(cloneSnapshot))
+                        {
+                            string rollback = stopGuard.Rollback();
+                            return EngineResult.RejectStop(StopFailureKind.VolumeBusy,
+                                Locale.T("stop.fail.cloneGateStale") +
+                                (rollback.Length > 0 ? " " + rollback : string.Empty), 0, 0);
+                        }
+
+                        if (_skipStopRequested)
+                        {
+                            string rollback = stopGuard.Rollback();
+                            return EngineResult.RejectStop(StopFailureKind.VolumeBusy,
+                                Locale.T("stop.fail.skipRequested") +
+                                (rollback.Length > 0 ? " " + rollback : string.Empty), 0, 0);
+                        }
+
+                        // 真正脱机前再核对一次：盘号可能已被拔插后的别的盘复用。
+                        if (!VerifyConfirmedCloneSnapshot(cloneSnapshot, out string recheckProblem))
+                        {
+                            string rollback = stopGuard.Rollback();
+                            return EngineResult.RejectStop(StopFailureKind.VolumeBusy,
+                                recheckProblem +
+                                (rollback.Length > 0 ? " " + rollback : string.Empty), 0, 0);
+                        }
+
+                        Report(StopPhase.OffliningClone);
+                        if (!stopGuard.TryOffline(cloneDisks,
+                                disk => { bool ok = TryOfflineCloneForStop(disk, out string err); return (ok, err); },
+                                TryReonlineCloneForStop, out string offlineProblem))
+                        {
+                            LogService.DebugFile($"停止加速：克隆盘临时脱机失败，拒绝停止（{offlineProblem}）");
+                            return EngineResult.RejectStop(StopFailureKind.VolumeBusy,
+                                offlineProblem, 0, 0);
+                        }
                     }
                 }
 
@@ -756,6 +819,7 @@ namespace FlyDisk.Engine
                 bool logoutOk = DisconnectInitiatorWithRetry();
                 if (logoutOk)
                 {
+                    _cloneDiscovery.MarkLoggedOut();
                     stopGuard?.Commit();
                     if (verifyVolumes) LastStopFlushMs = Environment.TickCount64 - guardStart;
                 }
@@ -845,7 +909,17 @@ namespace FlyDisk.Engine
             {
                 int budgetMs = EffectiveShutdownFlushBudgetMs;
                 bool allFlushed = true;
-                foreach (int diskNumber in _cloneDiskNumbers.ToArray())
+                CloneDiskDiscoverySnapshot cloneSnapshot = _cloneDiscovery.Snapshot();
+                if (cloneSnapshot.State == CloneDiskDiscoveryState.NoLogin ||
+                    cloneSnapshot.State == CloneDiskDiscoveryState.LoggedOut) return true;
+                if (cloneSnapshot.State != CloneDiskDiscoveryState.Confirmed ||
+                    cloneSnapshot.Disks.Count == 0)
+                {
+                    LogService.DebugFile($"关机停止：克隆盘确认状态为 {cloneSnapshot.State}，" +
+                                         "无法确认要刷写的克隆卷，不能把账本标为干净");
+                    return false;
+                }
+                foreach (int diskNumber in cloneSnapshot.DiskNumbers)
                 {
                     if (!TryProbeCloneDisk(diskNumber)) continue;
 
@@ -1149,9 +1223,8 @@ namespace FlyDisk.Engine
             // 历史：远程形态已下线；这里不碰块源，只结束 iSCSI 这一层。
             _sourceInfo = null;
             _device = null;
-            _cloneDiskNumbers.Clear();
+            _cloneDiscovery.Reset();
             _manualDisksBeforeMount = null;
-            Interlocked.Exchange(ref _manualCloneCheckStarted, 0);
 
             // ③ 判空闲：只用于决定账本是干净还是脏，不是等待的终点。
             //    双写守卫已冻结（源盘可能被系统联机 / 出现同签名盘）时，L2 同样不可信：
@@ -1585,8 +1658,8 @@ namespace FlyDisk.Engine
         /// 一旦命中只冻结写，不自动停服——停服要等用户在 UI 拍板；
         /// 读继续放行，避免只读程序被误伤。
         ///
-        /// 同签名检查要等 <see cref="_cloneDiskNumbers"/> 已知（自动登录 / 手动登录检查完成后），
-        /// 否则刚出现的克隆盘会被误判为“另一块同签名盘”。
+        /// 同签名检查依赖当前代的确认状态：Checking 时不能把空盘号当作「没有克隆盘」，
+        /// Confirmed 时排除本代盘号；Failed 是未知/双写风险，必须冻结写入而不是放行。
         /// </summary>
         private void CheckSourceGuard()
         {
@@ -1608,14 +1681,22 @@ namespace FlyDisk.Engine
                     return;
                 }
 
-                // ② 同签名在线盘。克隆盘本身是预期的在线副本，必须排除。
-                if (_cloneDiskNumbers.Count == 0) return;
+                // ② 同签名在线盘。克隆盘本身是预期的在线副本，必须排除；未知状态不得 fail-open。
+                CloneDiskDiscoverySnapshot cloneSnap = _cloneDiscovery.Snapshot();
+                if (cloneSnap.State == CloneDiskDiscoveryState.Checking) return;
+                if (cloneSnap.State == CloneDiskDiscoveryState.LoggedOut) return;
+                if (cloneSnap.State == CloneDiskDiscoveryState.Failed)
+                {
+                    FaultSourceGuard(Locale.T("engine.guard.cloneUnknown",
+                        cloneSnap.FailureReason ?? string.Empty));
+                    return;
+                }
                 string identity = _diskIdentity ?? string.Empty;
                 if (identity.Length == 0) return;
 
                 // 克隆盘与源盘**在探测之前**就跳过：源盘被本程序独占、探也探不到；克隆盘更不该
                 // 每 2 秒被打开一次——它正是停止时要登出的那块设备，任何裸盘句柄都可能让登出失败。
-                var skip = new HashSet<int>(_cloneDiskNumbers) { device.DiskNumber };
+                var skip = new HashSet<int>(cloneSnap.DiskNumbers) { device.DiskNumber };
                 foreach (PhysicalDiskInfo other in ScanProbedDisks(skip))
                 {
                     if (!other.IsOnline) continue;
@@ -1870,13 +1951,62 @@ namespace FlyDisk.Engine
         /// ⚠ 已知盲区：上次崩溃残留的克隆盘在登录前就已在系统里，不落在差集里 ⇒ 本检查不报；
         /// 那种情形由启动期的 <see cref="IscsiInitiator.CleanupStale"/> 负责清理。
         /// </summary>
-        private string? CheckCloneDisk(HashSet<int> diskNumbersBefore)
+        /// <summary>
+        /// FD-045：停止锁卷前重验「这一代确认的盘号仍是当时那几块盘」。任何读取失败 / 身份不匹配 /
+        /// 代次已过期都拒绝；绝不拿旧盘号猜测，也绝不把未经确认的空列表当成"没有卷"。
+        /// 只做 Probe（不锁卷、不脱机），调用方负责失败时不解锁未取的资源。
+        /// </summary>
+        private bool VerifyConfirmedCloneSnapshot(CloneDiskDiscoverySnapshot snapshot, out string problem)
+        {
+            if (snapshot.State != CloneDiskDiscoveryState.Confirmed ||
+                !_cloneDiscovery.IsCurrent(snapshot))
+            {
+                problem = Locale.T("stop.fail.cloneGateStale");
+                return false;
+            }
+            if (snapshot.Disks.Count == 0 || snapshot.Disks.Count != snapshot.DiskNumbers.Length)
+            {
+                problem = Locale.T("stop.fail.cloneGateUnconfirmed");
+                return false;
+            }
+            foreach (CloneDiskEvidence expected in snapshot.Disks)
+            {
+                PhysicalDiskInfo current;
+                try
+                {
+                    current = PhysicalDiskHandle.Probe(expected.DiskNumber);
+                }
+                catch (Exception ex)
+                {
+                    problem = Locale.T("stop.fail.cloneGateIdentityChanged",
+                        expected.DiskNumber, ex.Message);
+                    return false;
+                }
+                if (!expected.Matches(current))
+                {
+                    problem = Locale.T("stop.fail.cloneGateIdentityChanged",
+                        expected.DiskNumber, current.Model);
+                    return false;
+                }
+            }
+            if (!_cloneDiscovery.IsCurrent(snapshot))
+            {
+                problem = Locale.T("stop.fail.cloneGateStale");
+                return false;
+            }
+            problem = string.Empty;
+            return true;
+        }
+
+        private string? CheckCloneDisk(HashSet<int> diskNumbersBefore, long checkToken)
         {
             long deadline = Environment.TickCount64 + CloneDiskWaitMs;
             // 每块克隆盘只自动联机一次：失败后不再反复改系统状态，直接把原问题报给上层。
             var onlineAttempted = new HashSet<int>();
             while (true)
             {
+                if (!_cloneDiscovery.IsChecking(checkToken))
+                    return Locale.T("engine.start.cloneCheckStale");
                 var appeared = new List<PhysicalDiskInfo>();
                 foreach (int n in ScanProbedDiskNumbers())
                 {
@@ -1906,9 +2036,10 @@ namespace FlyDisk.Engine
                                 "克隆盘检查：源盘不是脱机状态（或属性读不到），拒绝通过克隆盘检查（防止同签名双写）");
                             return Locale.T("engine.start.sourceNotOffline");
                         }
-                        // 记下克隆盘号：占用查询要靠它标注"(加速中)"，重新联机的守卫也要用它
-                        _cloneDiskNumbers.Clear();
-                        foreach (PhysicalDiskInfo disk in appeared) _cloneDiskNumbers.Add(disk.DiskNumber);
+                        // 只允许当前代 Checking 发布盘号与身份；登出 / Reset / 新一轮检查之后，
+                        // 迟到的扫描结果不能再覆盖当前状态。
+                        if (!_cloneDiscovery.Confirm(checkToken, appeared))
+                            return Locale.T("engine.start.cloneCheckStale");
                         return null;
                     }
 
@@ -1927,6 +2058,8 @@ namespace FlyDisk.Engine
                     bool attempted = false;
                     foreach (PhysicalDiskInfo disk in appeared)
                     {
+                        if (!_cloneDiscovery.IsChecking(checkToken))
+                            return Locale.T("engine.start.cloneCheckStale");
                         if (disk.IsOnline) continue;
                         if (!onlineAttempted.Add(disk.DiskNumber)) continue;
 
@@ -2076,22 +2209,27 @@ namespace FlyDisk.Engine
             LogService.DebugFile($"发起程序登录：{args.InitiatorName}（{args.InitiatorEndPoint}）");
             OnInitiatorConnected?.Invoke(args.InitiatorName, Convert.ToString(args.InitiatorEndPoint) ?? string.Empty);
 
-            // 手动挂载模式：登录事件就是"克隆盘应该出现了"的信号。不能在 target 工作线程上等
-            // （CheckCloneDisk 最多轮询 10 秒），交给线程池；检查会顺带尝试把脱机克隆盘联机一次。
-            if (!_config.EnableAutoIscsiLogin && _manualDisksBeforeMount != null &&
-                Interlocked.Exchange(ref _manualCloneCheckStarted, 1) == 0)
+            // 手动挂载 / 登出后重登：在交线程池之前就同步进入 Checking。这样授权回调刚返回时
+            // 停止安全门看到的是"尚未确认"，不会拿空盘号直接走锁卷 / 脱机 / 登出。
+            // CheckCloneDisk 最多轮询 10 秒，不能占用 target 工作线程。
+            HashSet<int>? before = _manualDisksBeforeMount;
+            CloneDiskDiscoveryState state = _cloneDiscovery.Snapshot().State;
+            if (before != null &&
+                (state == CloneDiskDiscoveryState.NoLogin || state == CloneDiskDiscoveryState.Failed ||
+                 state == CloneDiskDiscoveryState.LoggedOut) &&
+                _cloneDiscovery.TryBeginCheck(out long checkToken))
             {
-                HashSet<int> before = _manualDisksBeforeMount;
+                HashSet<int> baseline = new(before);
                 _ = System.Threading.Tasks.Task.Run(() =>
                 {
                     try
                     {
-                        string? problem = CheckCloneDisk(before);
+                        string? problem = CheckCloneDisk(baseline, checkToken);
                         if (problem == null)
                         {
                             LogService.DebugFile("手动挂载：克隆盘检查通过");
                         }
-                        else
+                        else if (_cloneDiscovery.Fail(checkToken, problem))
                         {
                             LogService.DebugFile($"手动挂载：{problem}");
                             OnCloneDiskIssue?.Invoke(problem);
@@ -2099,6 +2237,7 @@ namespace FlyDisk.Engine
                     }
                     catch (Exception ex)
                     {
+                        _cloneDiscovery.Fail(checkToken, ex.Message);
                         LogService.DebugFile($"手动挂载：克隆盘检查异常（已忽略）：{ex.Message}");
                     }
                 });
@@ -2109,8 +2248,8 @@ namespace FlyDisk.Engine
         {
             LogService.DebugFile($"会话结束：{args.InitiatorName}（原因：{args.Reason}）");
 
-            // 手动模式允许用户断开后再连；下一次登录要重新检查（上一次可能已把克隆盘联机）。
-            if (!_config.EnableAutoIscsiLogin) Interlocked.Exchange(ref _manualCloneCheckStarted, 0);
+            // 会话已结束：本代确认的盘号立即作废（无论自动 / 手动）。下一次登录会重新进入 Checking。
+            _cloneDiscovery.MarkLoggedOut();
         }
 
         /// <summary>

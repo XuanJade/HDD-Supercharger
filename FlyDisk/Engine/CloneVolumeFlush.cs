@@ -275,6 +275,8 @@ namespace FlyDisk.Engine
         NoVolume = 1,
         OpenFailed = 2,
         LockFailed = 3,
+        /// <summary>FD-046：调用方还没确认这一代克隆盘，空列表不能被当成「确认没有卷」放行。</summary>
+        Unconfirmed = 4,
     }
 
     /// <summary>
@@ -331,6 +333,9 @@ namespace FlyDisk.Engine
         {
             long begin = Environment.TickCount64;
             var handles = new List<SafeFileHandle>();
+            if (diskNumbers == null || diskNumbers.Count == 0)
+                return new CloneVolumeLock(CloneVolumeLockKind.Unconfirmed,
+                    Locale.T("stop.fail.cloneGateUnconfirmed"), 0, handles);
             try
             {
                 foreach (int diskNumber in diskNumbers)
