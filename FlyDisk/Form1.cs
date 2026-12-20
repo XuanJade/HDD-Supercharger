@@ -1500,6 +1500,12 @@ namespace FlyDisk
             }
         }
 
+        internal enum StopSkipSessionAction { ResetEngine, RequestEngine }
+
+        /// <summary>FD-081：跳过请求是整轮停止的粘性意图，不得在下一块盘开始前被清掉；每盘只决定如何同步给该盘引擎。</summary>
+        internal static StopSkipSessionAction NextStopSkipSessionAction(bool requestPending)
+            => requestPending ? StopSkipSessionAction.RequestEngine : StopSkipSessionAction.ResetEngine;
+
         /// <summary>
         /// W8.2-4（C-6）：「跳过本轮（强制停止）」= 先 T3 危险确认，再让正在等待的正常停止尽快退出，
         /// 随后由 StopTarget 走 ForceStop（一律脏账本）。
@@ -2836,12 +2842,15 @@ namespace FlyDisk
                 {
                     if (!session.Engine.IsRunning) continue;
 
-                    _stopSkipRequested = false;
                     _stopPhase = StopPhase.LockingVolumes;
                     _stopRound = 0;
                     _stopRoundCount = 0;
                     _stopProgressStartMs = Environment.TickCount64;
-                    session.Engine.ResetSkipStop();
+                    // FD-081：跳过一旦确认，对整个多盘轮次生效（_stopSkipRequested 只在轮次首尾清）。
+                    if (NextStopSkipSessionAction(_stopSkipRequested) == StopSkipSessionAction.RequestEngine)
+                        session.Engine.RequestSkipStop();
+                    else
+                        session.Engine.ResetSkipStop();
 
                     // W8.0：停止前要先确认这块盘上的卷已经写空——刷几百 MB 脏页会花几秒，
                     // 先说一句，免得用户以为按钮卡住了。
