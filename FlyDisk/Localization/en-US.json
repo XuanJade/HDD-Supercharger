@@ -465,6 +465,7 @@
   "main.log.occupyVerifyAborted": "L2 verification cancelled: the usage check did not pass (the disk is left untouched).",
   "main.log.cloneRetry": "Clone disk problem detected: waiting 1 second for the freshly mounted iSCSI session to settle, then stopping acceleration and logging out iSCSI (the disk stays offline), and retrying the whole start…",
   "main.log.stopFailed": "Stop failed: {0}",
+  "main.log.stopSessionException": "Error while finishing stop for one disk (remaining disks will still be stopped): {0}",
   "main.log.stopOccupancyScan": "Stop failed: checking which programs are using this disk…",
   "main.log.bitnessWarning32": "⚠ Running the 32-bit (win-x86) build: the L1 cache's unmanaged memory is capped at about 4 GB by the 32-bit address space (regardless of how much RAM you have), so \"cannot allocate a new Slab\" appears early and throughput drops sharply. Use the 64-bit build — publish RID win-x64; note that win-x86 is 32-bit, do not mix them up.",
   "main.log.updateAvailable": "New version available: current {0}, repository has {1}. Click the bottom-right corner to open the repo, or visit {2}",

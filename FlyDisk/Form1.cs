@@ -2821,6 +2821,32 @@ namespace FlyDisk
             return (false, error);
         }
 
+        /// <summary>
+        /// FD-068：逐个执行停止收尾。某一块盘抛异常只交给 onError 并继续其余盘；
+        /// 回调本身出错也不得打断后续盘。保持当前 SynchronizationContext（UI 续体仍在 UI 线程）。
+        /// </summary>
+        internal static async Task StopSessionsIsolatedAsync<T>(
+            IReadOnlyList<T> sessions, Func<T, Task> stopOne, Action<T, Exception> onError, Func<bool>? shouldStop = null)
+        {
+            foreach (T session in sessions)
+            {
+                if (shouldStop != null && shouldStop()) break;
+                try
+                {
+                    await stopOne(session);
+                }
+                catch (Exception ex)
+                {
+                    try
+                    {
+                        try { onError(session, ex); }
+                        catch (Exception reportEx) { LogService.DebugFile($"停止收尾异常上报失败（继续其他盘）：{reportEx.Message}"); }
+                    }
+                    catch { }
+                }
+            }
+        }
+
         private async void StopTarget()
         {
             _targetOperationPending = true;
@@ -2839,9 +2865,12 @@ namespace FlyDisk
                 int stoppedCount = 0;
                 bool anyLeftOffline = false;
 
-                foreach (Session session in _sessions.ToArray())
+                // FD-068：一个盘的收尾异常只记录并提示，不能让其余盘留在加速中。
+                var sessionErrors = new List<string>();
+                await StopSessionsIsolatedAsync(_sessions.ToArray(), async session =>
                 {
-                    if (!session.Engine.IsRunning) continue;
+                    if (_shutdownClosing) return;
+                    if (!session.Engine.IsRunning) return;
 
                     _stopPhase = StopPhase.LockingVolumes;
                     _stopRound = 0;
@@ -2898,7 +2927,7 @@ namespace FlyDisk
                     };
                     EngineResult stopped = await Task.Run(() => session.Engine.Stop(true, drainPrompt, progress));
                     // FD-048：关机收尾已接管（独立有界任务），这里不能再弹任何停止失败/重联框。
-                    if (_shutdownClosing) { anyLeftOffline = true; break; }
+                    if (_shutdownClosing) { anyLeftOffline = true; return; }
                     if (!stopped.Ok)
                     {
                         // W8.2-4（C-6）：用户已确认跳过本轮 ⇒ 不弹普通失败分支，直接强制停止（脏账本）。
@@ -2910,15 +2939,15 @@ namespace FlyDisk
                             {
                                 Dialogs.Fail(this, Locale.T("stop.fail.title"),
                                     Dialogs.Body(forcedResult.Message, Locale.T("stop.force.failed")));
-                                continue;
+                                return;
                             }
-                            ReportDrainResult(session, forcedResult.Drain);
                             _sessions.Remove(session);
+                            ReportDrainResult(session, forcedResult.Drain);
                             Log(Locale.T("main.log.stopForced", DiskText.Full(session.Disk, forceOffline: true),
                                 LedgerText(session.Engine.LastLedgerCommit)));
                             stoppedCount++;
                             anyLeftOffline = true;
-                            continue;
+                            return;
                         }
 
                         // **每块失败盘各问一次**：能正常停的就正常停，用户还需要知道是哪块盘出了问题
@@ -2931,10 +2960,11 @@ namespace FlyDisk
                             stoppedCount++;
                             anyLeftOffline = true;
                         }
-                        continue;
+                        return;
                     }
 
                     stoppedCount++;
+                    _sessions.Remove(session);
                     ReportDrainResult(session, stopped.Drain);
                     if (session.Engine.LastStopFlushMs > 0)
                     {
@@ -2943,7 +2973,6 @@ namespace FlyDisk
                     }
                     Log(Locale.T("main.log.stopLedger", DiskText.Full(session.Disk, forceOffline: true),
                         LedgerText(session.Engine.LastLedgerCommit)));
-                    _sessions.Remove(session);
 
                     // 停止后是否保持脱机：用了 L2 的盘默认**必须**保持（跨重启的账本才敢采信）；
                     // 用户打开「停止加速后自动联机」（需求 2）后，连 L2 盘也交回系统，
@@ -2968,7 +2997,7 @@ namespace FlyDisk
                                 Log(Locale.T("main.log.reonlineJournalBlocked",
                                     DiskText.Short(diskNumber), journalBlocks));
                             }
-                            continue;
+                            return;
                         }
                         string onlineError = string.Empty;
                         bool online = await Task.Run(() =>
@@ -2984,6 +3013,28 @@ namespace FlyDisk
                             anyLeftOffline = true;
                             Log(Locale.T("main.log.stoppedDiskAutoOnlineFailed", DiskText.Short(diskNumber), onlineError));
                         }
+                    }
+                }, (session, ex) =>
+                {
+                    string diskText = "?";
+                    try { diskText = DiskText.Full(session.Disk, forceOffline: true); } catch { }
+                    sessionErrors.Add(diskText + "：" + ex.Message);
+                    try { LogService.DebugFile($"停止加速：{diskText} 收尾异常，继续处理其余盘：{ex}"); } catch { }
+                }, () => _shutdownClosing);
+
+                if (sessionErrors.Count > 0 && !_shutdownClosing)
+                {
+                    foreach (string item in sessionErrors)
+                    {
+                        try { Log(Locale.T("main.log.stopSessionException", item)); } catch { }
+                    }
+                    try
+                    {
+                        Dialogs.Fail(this, Locale.T("dialog.stopRejected"), string.Join("\r\n", sessionErrors));
+                    }
+                    catch (Exception ex)
+                    {
+                        try { LogService.DebugFile($"停止异常提示失败：{ex.Message}"); } catch { }
                     }
                 }
 
@@ -3067,8 +3118,8 @@ namespace FlyDisk
                 return false;
             }
 
-            ReportDrainResult(session, forced.Drain);
             _sessions.Remove(session);
+            ReportDrainResult(session, forced.Drain);
             Log(Locale.T("main.log.stopForced", DiskText.Full(session.Disk, forceOffline: true),
                 LedgerText(session.Engine.LastLedgerCommit)));
             return true;

@@ -465,6 +465,7 @@
   "main.log.occupyVerifyAborted": "已取消 L2 校验：未通过占用检查（硬盘保持原状）。",
   "main.log.cloneRetry": "检测到克隆盘异常：等 1 秒让刚建立的 iSCSI 会话稳定，再停止加速、摘掉连接（磁盘保持脱机），然后整装重来一次…",
   "main.log.stopFailed": "停止失败：{0}",
+  "main.log.stopSessionException": "停止加速收尾异常（其余盘仍会继续停止）：{0}",
   "main.log.stopOccupancyScan": "停止失败：正在检查是哪几个程序占用了这块盘…",
   "main.log.bitnessWarning32": "⚠ 当前运行的是 32 位（win-x86）版本：L1 缓存的非托管内存被 32 位地址空间限制在约 4GB 以内（与物理内存多少无关），会过早出现「无法分配新的 Slab」，导致性能大幅下降。请改用 64 位版本——发布 RID 用 win-x64；注意 win-x86 是 32 位，别搞混。",
   "main.log.updateAvailable": "发现新版本：当前 {0}，仓库最新 {1}。可以点击右下角进入仓库查看更新，或前往 {2}",
