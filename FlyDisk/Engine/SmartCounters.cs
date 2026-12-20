@@ -55,8 +55,12 @@ namespace FlyDisk.Engine
 
         private const byte AtaCommandSmart = 0xB0;
         private const byte SmartFeaturesReadData = 0xD0;
-        private const byte SmartLbaLow = 0x4F;
-        private const byte SmartLbaMid = 0xC2;
+        private const byte SmartSectorCount = 0x01;
+        private const byte SmartLbaLow = 0x01;
+        private const byte SmartLbaMid = 0x4F;
+        private const byte SmartLbaHigh = 0xC2;
+        private const byte SmartDevice = 0xA0;
+        private const byte SmartCdbFlags = 0x0E;
 
         private const byte AttrTotalLbaWritten = 0xF1;
         private const byte AttrTotalLbaRead = 0xF2;
@@ -182,6 +186,18 @@ namespace FlyDisk.Engine
 
         #region ATA PASS-THROUGH（直连 SATA）
 
+        /// <summary>
+        /// ATA_PASS_THROUGH_EX.CurrentTaskFile 的 8 个任务文件字节：Features/SectorCount/LBA_LOW/
+        /// LBA_MID/LBA_HIGH/Device/Command/Reserved。SMART 命令的低字节寄存器顺序与 SCSI CDB 一致，
+        /// 不能在 LBA_LOW 前漏掉 SectorCount=1，否则后面的 LBA_MID/HIGH 会整体错位。
+        /// 本机 ATA IOCTL 被 Windows 拒绝，无法真机验这条直连路径；此构造供静态回归锁定布局。
+        /// </summary>
+        internal static byte[] BuildAtaTaskFile() => new[]
+        {
+            SmartFeaturesReadData, SmartSectorCount, SmartLbaLow, SmartLbaMid,
+            SmartLbaHigh, SmartDevice, AtaCommandSmart, (byte)0x00
+        };
+
         private static bool TryAtaPassThrough(SafeFileHandle handle, byte[] data, out string detail)
         {
             int structSize = Marshal.SizeOf(typeof(ATA_PASS_THROUGH_EX));
@@ -200,15 +216,8 @@ namespace FlyDisk.Engine
                     TimeOutValue = (uint)TimeoutSeconds,
                     DataBufferOffset = (IntPtr)structSize,
                     PreviousTaskFile = new byte[8],
-                    CurrentTaskFile = new byte[8]
+                    CurrentTaskFile = BuildAtaTaskFile()
                 };
-                request.CurrentTaskFile[0] = SmartFeaturesReadData;   // Features
-                request.CurrentTaskFile[1] = 0x01;                    // Sector count
-                request.CurrentTaskFile[2] = SmartLbaLow;             // LBA low
-                request.CurrentTaskFile[3] = SmartLbaMid;             // LBA mid
-                request.CurrentTaskFile[4] = 0x00;                    // LBA high
-                request.CurrentTaskFile[5] = 0xA0;                    // Device
-                request.CurrentTaskFile[6] = AtaCommandSmart;         // Command
 
                 Marshal.StructureToPtr(request, buffer, false);
                 if (!DeviceIoControl(handle, IOCTL_ATA_PASS_THROUGH, buffer, (uint)total,
@@ -288,6 +297,44 @@ namespace FlyDisk.Engine
 
         #region SCSI ATA PASS-THROUGH（USB 桥）
 
+        /// <summary>
+        /// 按 SAT 的 ATA PASS-THROUGH (12)/(16) 字段布局构造 SMART READ DATA CDB。
+        /// 12 字节：Features[3]、SectorCount[4]、LBA_LOW[5]、LBA_MID[6]、LBA_HIGH[7]、Device[8]、Command[9]。
+        /// 16 字节：上述 8 位寄存器是 16 位字段的低字节，位于 [4]/[6]/[8]/[10]/[12]/[13]/[14]，
+        /// 对应高字节 [3]/[5]/[7]/[9]/[11] 全 0。flags=0x0E 为只读诊断在 L:/K: 上实际验证成功的值。
+        /// </summary>
+        internal static byte[] BuildAtaPassThroughCdb(bool cdb16)
+        {
+            if (!cdb16)
+            {
+                return new[]
+                {
+                    (byte)0xA1, (byte)0x08, SmartCdbFlags, SmartFeaturesReadData, SmartSectorCount,
+                    SmartLbaLow, SmartLbaMid, SmartLbaHigh, SmartDevice, AtaCommandSmart, (byte)0x00, (byte)0x00
+                };
+            }
+            return new[]
+            {
+                (byte)0x85, (byte)0x08, SmartCdbFlags, (byte)0x00, SmartFeaturesReadData,
+                (byte)0x00, SmartSectorCount, (byte)0x00, SmartLbaLow, (byte)0x00,
+                SmartLbaMid, (byte)0x00, SmartLbaHigh, SmartDevice, AtaCommandSmart, (byte)0x00
+            };
+        }
+
+        /// <summary>
+        /// 读取 sense 中统一展示用的 SenseKey/ASC/ASCQ。固定格式为 0x70/0x71（Key[2]/ASC[12]/ASCQ[13]）；
+        /// descriptor 格式 0x72 的布局是 Key[1]/ASC[2]/ASCQ[3]，旧代码按 fixed 读取会把描述符字节误报成 sense。
+        /// </summary>
+        internal static (byte SenseKey, byte Asc, byte AscQ) DecodeAtaSense(byte[] sense)
+        {
+            if (sense == null || sense.Length == 0) return (0, 0, 0);
+            if ((sense[0] & 0x7F) == 0x72 && sense.Length >= 4)
+                return ((byte)(sense[1] & 0x0F), sense[2], sense[3]);
+            if (sense.Length >= 14)
+                return ((byte)(sense[2] & 0x0F), sense[12], sense[13]);
+            return (0, 0, 0);
+        }
+
         private static bool TryScsiAtaPassThrough(SafeFileHandle handle, byte[] data, bool cdb16, out string detail)
         {
             IntPtr dataBuffer = IntPtr.Zero;
@@ -312,37 +359,9 @@ namespace FlyDisk.Engine
                     SenseInfoOffset = (uint)structSize,
                     Cdb = new byte[16]
                 };
-                request.Cdb[0] = cdb16 ? (byte)0x85 : (byte)0xA1;      // ATA PASS-THROUGH (16 / 12)
-                request.Cdb[1] = 0x08;                                  // PIO Data-In
-                request.Cdb[2] = 0x90;                                  // T_LENGTH=2, T_DIR=1
-                if (cdb16)
-                {
-                    request.Cdb[3] = 0x00;
-                    request.Cdb[4] = SmartFeaturesReadData;
-                    request.Cdb[5] = 0x00;
-                    request.Cdb[6] = 0x01;
-                    request.Cdb[7] = 0x00;
-                    request.Cdb[8] = SmartLbaLow;
-                    request.Cdb[9] = 0x00;
-                    request.Cdb[10] = SmartLbaMid;
-                    request.Cdb[11] = 0x00;
-                    request.Cdb[12] = 0x00;
-                    request.Cdb[13] = 0xA0;
-                    request.Cdb[14] = AtaCommandSmart;
-                    request.Cdb[15] = 0x00;
-                }
-                else
-                {
-                    request.Cdb[3] = SmartFeaturesReadData;
-                    request.Cdb[4] = 0x01;
-                    request.Cdb[5] = SmartLbaLow;
-                    request.Cdb[6] = SmartLbaMid;
-                    request.Cdb[7] = 0x00;
-                    request.Cdb[8] = 0xA0;
-                    request.Cdb[9] = AtaCommandSmart;
-                    request.Cdb[10] = 0x00;
-                    request.Cdb[11] = 0x00;
-                }
+                byte[] cdb = BuildAtaPassThroughCdb(cdb16);
+                request.CdbLength = (byte)cdb.Length;
+                Array.Copy(cdb, request.Cdb, cdb.Length);
 
                 // SCSI_PASS_THROUGH_DIRECT 的 SenseInfo 跟在本结构之后；把请求 + sense 放进同一块缓冲
                 Marshal.StructureToPtr(request, requestBuffer, false);
@@ -358,9 +377,9 @@ namespace FlyDisk.Engine
                 var status = Marshal.PtrToStructure<SCSI_PASS_THROUGH_DIRECT>(requestBuffer);
                 byte[] sense = new byte[SenseBytes];
                 Marshal.Copy(IntPtr.Add(requestBuffer, structSize), sense, 0, SenseBytes);
-                byte senseKey = (byte)(sense[2] & 0x0F);
+                var decodedSense = DecodeAtaSense(sense);
                 detail = $"returned={returned}, ScsiStatus=0x{status.ScsiStatus:X2}, " +
-                         $"SenseKey=0x{senseKey:X2}, ASC=0x{sense[12]:X2}, ASCQ=0x{sense[13]:X2}";
+                         $"SenseKey=0x{decodedSense.SenseKey:X2}, ASC=0x{decodedSense.Asc:X2}, ASCQ=0x{decodedSense.AscQ:X2}";
 
                 if (status.ScsiStatus != 0) return false;
 
