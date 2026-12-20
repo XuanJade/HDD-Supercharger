@@ -1185,13 +1185,25 @@ namespace FlyDisk.Engine
                         allowNonEmptyJournal, out int pendingBlocks))
                 {
                     error = Locale.T("engine.reonline.journalPending", diskNumber, pendingBlocks);
-                    LogService.DebugFile($"重新联机被拒绝：磁盘 {diskNumber} 仍有 {pendingBlocks} 块写回日志待处理");
+                    LogService.DebugFile($"重新联机被拒绝：磁盘 {diskNumber} 仍有待处理的写回日志（{pendingBlocks} 块可重放；可能损坏或不可校验）");
                     return false;
                 }
-                if (pendingBlocks > 0)
+                // FD-004：allowNonEmptyJournal 只来自强警告 + 二次确认。确认后、联机前必须把待处理
+                // 日志改名为审计文件；改名失败要 fail-closed，绝不能口头“放弃”却把原日志留在原处。
+                if (allowNonEmptyJournal)
                 {
-                    LogService.DebugFile(
-                        $"重新联机：用户完成强警告/二次确认后，放弃 {pendingBlocks} 块写回日志并继续联机磁盘 {diskNumber}");
+                    JournalAbandonResult abandoned = JournalLocator.AbandonForReonline(_config, sourceInfo, identity);
+                    if (!abandoned.Success)
+                    {
+                        error = Locale.T("engine.reonline.journalAbandonFailed", diskNumber, abandoned.Error);
+                        LogService.DebugFile($"重新联机被拒绝：磁盘 {diskNumber} 的写回日志作废失败：{abandoned.Error}");
+                        return false;
+                    }
+                    if (abandoned.AuditPaths.Count > 0)
+                    {
+                        LogService.DebugFile(
+                            $"重新联机：用户完成强警告/二次确认后，已将磁盘 {diskNumber} 的 {abandoned.AuditPaths.Count} 份写回日志（{abandoned.PendingBlocks} 块可重放）改名为 .abandoned-* 审计文件并放弃重放：{string.Join("; ", abandoned.AuditPaths)}");
+                    }
                 }
             }
             catch (Exception ex)

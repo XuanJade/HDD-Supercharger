@@ -55,6 +55,18 @@ namespace FlyDisk.Engine
         public JournalAssessment Assessment { get; set; } = new();
     }
 
+    /// <summary>FD-004：用户明确放弃日志后，把待处理的 wb.journal 改名为同目录审计文件的结果。</summary>
+    public sealed class JournalAbandonResult
+    {
+        public bool Success { get; set; } = true;
+        public int PendingBlocks { get; set; }
+        public List<string> OriginalPaths { get; set; } = new();
+        public List<string> AuditPaths { get; set; } = new();
+        public string Error { get; set; } = string.Empty;
+        public string FailedPath { get; set; } = string.Empty;
+        public List<string> RollbackFailures { get; set; } = new();
+    }
+
     /// <summary>
     /// W8.2-1 写回日志定位与事实判定：
     /// 候选卷 = L2Disks[].CacheVolume + AppState.L2DiskSnapshots[].CacheVolume（去重），
@@ -278,8 +290,88 @@ namespace FlyDisk.Engine
         public static bool CheckReonlineAllowed(DiskConfig config, BlockSourceInfo info, string? diskIdentity,
             bool allowNonEmptyJournal, out int pendingBlocks, int expectedBlockSize = 0)
         {
-            pendingBlocks = CountPendingBlocks(config, info, diskIdentity, expectedBlockSize);
-            return pendingBlocks <= 0 || allowNonEmptyJournal;
+            List<JournalLocation> locations = Locate(config, info, diskIdentity);
+            JournalAssessment assessment = Assess(locations, info, diskWasOnline: false, sameIdentityOnline: false,
+                writeCounterProven: false, diskIdentity, expectedBlockSize);
+            pendingBlocks = assessment.PendingBlocks;
+            // FD-004：RequiresAttention 与 PendingBlocks 独立；坏头/坏尾可能 0 块，不能按块数放行。
+            return !assessment.RequiresAttention || allowNonEmptyJournal;
+        }
+
+        /// <summary>
+        /// FD-004：仅在用户完成强警告 + 二次确认后调用。把每份 RequiresAttention 的日志原地改名为
+        /// 同目录 .abandoned-* 审计文件（保留原字节，放弃重放），不删除文件；任何一步失败则尽力回滚并返回失败。
+        /// 只有干净的 64 B 空头不会改名。
+        /// </summary>
+        public static JournalAbandonResult AbandonForReonline(DiskConfig config, BlockSourceInfo info,
+            string? diskIdentity)
+        {
+            var result = new JournalAbandonResult();
+            List<JournalLocation> locations;
+            try
+            {
+                locations = Locate(config, info, diskIdentity);
+            }
+            catch (Exception ex)
+            {
+                result.Success = false;
+                result.Error = ex.Message;
+                LogService.DebugFile($"重新联机前定位写回日志失败：{ex}");
+                return result;
+            }
+
+            var pending = new List<JournalLocation>();
+            foreach (JournalLocation location in locations)
+            {
+                if (!location.Inspection.RequiresAttention) continue;
+                pending.Add(location);
+                result.PendingBlocks += location.Inspection.BlockCount;
+            }
+            if (pending.Count == 0) return result;
+
+            string stamp = DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfffffff'Z'");
+            for (int i = 0; i < pending.Count; i++)
+            {
+                string source = pending[i].Path;
+                string auditPath = source + ".abandoned-" + stamp + "-" +
+                    Guid.NewGuid().ToString("N").Substring(0, 8);
+                try
+                {
+                    File.Move(source, auditPath);
+                    result.OriginalPaths.Add(source);
+                    result.AuditPaths.Add(auditPath);
+                    LogService.DebugFile($"重新联机前放弃写回日志：{source} 已改名为审计文件 {auditPath}（不删除、不改写）；本次共 {result.PendingBlocks} 块可重放");
+                }
+                catch (Exception ex)
+                {
+                    result.Success = false;
+                    result.FailedPath = source;
+                    result.Error = $"无法将 {source} 改名为审计文件：{ex.Message}";
+                    LogService.DebugFile($"重新联机前放弃写回日志失败：{result.Error}");
+                    for (int j = result.OriginalPaths.Count - 1; j >= 0; j--)
+                    {
+                        string original = result.OriginalPaths[j];
+                        string audit = result.AuditPaths[j];
+                        try
+                        {
+                            File.Move(audit, original);
+                            result.OriginalPaths.RemoveAt(j);
+                            result.AuditPaths.RemoveAt(j);
+                            LogService.DebugFile($"重新联机前放弃写回日志已回滚：{audit} → {original}");
+                        }
+                        catch (Exception rollbackError)
+                        {
+                            string rollbackText = $"{audit} → {original}：{rollbackError.Message}";
+                            result.RollbackFailures.Add(rollbackText);
+                            LogService.DebugFile($"重新联机前放弃写回日志回滚失败：{rollbackText}");
+                        }
+                    }
+                    if (result.RollbackFailures.Count > 0)
+                        result.Error += "；回滚失败：" + string.Join("；", result.RollbackFailures);
+                    return result;
+                }
+            }
+            return result;
         }
     }
 

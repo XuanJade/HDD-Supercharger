@@ -219,7 +219,7 @@ namespace FlyDisk
             pendingBlocks = assessment.PendingBlocks;
             string diskText = DiskText.Full(disk, forceOffline: true);
             string body = Locale.T("journal.reonline.body", diskText, PathsText(assessment),
-                assessment.PendingBlocks, BytesText(assessment));
+                assessment.PendingBlocks, BytesText(assessment), BuildFacts(assessment));
             int choice = Dialogs.ChooseDanger(owner, Locale.T("journal.reonline.title"), body,
                 Locale.T("journal.reonline.force"), Locale.T("journal.reonline.cancel"));
             if (choice != 0) return false;
