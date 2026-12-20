@@ -803,6 +803,12 @@ namespace FlyDisk.Engine
         {
             WriteGroupState? group = _threadWriteGroup;
             if (group == null) return;
+            if (!ReferenceEquals(group.Owner, this))
+            {
+                // FD-055：错误盘上的撤销也必须通过真正持锁的原盘清理，不能退出未持有的 _writeGate。
+                group.Owner.AbortWriteGroup();
+                return;
+            }
             _threadWriteGroup = null;
             group.Writes.Clear();
             group.Overlay.Clear();
@@ -814,7 +820,13 @@ namespace FlyDisk.Engine
         {
             WriteGroupState? group = _threadWriteGroup;
             if (group == null) throw new InvalidOperationException("no active write group");
-            if (!ReferenceEquals(group.Owner, this)) throw new InvalidOperationException("write group belongs to another disk");
+            if (!ReferenceEquals(group.Owner, this))
+            {
+                // FD-055：错误属主的拒绝原来在 try 之外抛出，_threadWriteGroup 与 _writeGate 永久泄漏。
+                // 先让原地主按自己的锁 ABBA 无关地清理，再拒绝误用；清理本身已释放 Monitor，不能留在 finally 之前。
+                group.Owner.AbortWriteGroup();
+                throw new InvalidOperationException("write group belongs to another disk");
+            }
             _threadWriteGroup = null;
             long reserved = 0;
             bool inFlight = false;
