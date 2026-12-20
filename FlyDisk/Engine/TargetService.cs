@@ -2167,9 +2167,25 @@ namespace FlyDisk.Engine
             return true;
         }
 
+        // FD-065：启动窗口里出现的新盘不一定是本次登录产生的克隆盘。其它热插拔/桥接盘的
+        // 脱机或只读状态不是本程序的“冗余路径”问题，绝不能对它 TryOnline(clear read-only)。
+        // 只按源盘身份（两侧非空且忽略大小写/首尾空白的序列号）+ 容量 + 扇区大小认定；
+        // 不比较可能被 INQUIRY 截断的展示型号或总线类型，避免误拒真正克隆盘。
+        internal static bool IsCloneDiskCandidate(PhysicalDiskInfo? candidate, BlockSourceInfo? source)
+        {
+            if (candidate == null || source == null) return false;
+            string sourceSerial = (source.SerialNumber ?? string.Empty).Trim();
+            string candidateSerial = (candidate.SerialNumber ?? string.Empty).Trim();
+            if (sourceSerial.Length == 0 || candidateSerial.Length == 0) return false;
+            return string.Equals(sourceSerial, candidateSerial, StringComparison.OrdinalIgnoreCase)
+                && candidate.SizeBytes == source.SizeBytes
+                && candidate.BytesPerSector == source.BytesPerSector;
+        }
+
         private string? CheckCloneDisk(HashSet<int> diskNumbersBefore, long checkToken)
         {
             long deadline = Environment.TickCount64 + CloneDiskWaitMs;
+            BlockSourceInfo? sourceInfo = _sourceInfo;
             // 每块克隆盘只自动联机一次：失败后不再反复改系统状态，直接把原问题报给上层。
             var onlineAttempted = new HashSet<int>();
             while (true)
@@ -2182,7 +2198,17 @@ namespace FlyDisk.Engine
                     if (diskNumbersBefore.Contains(n)) continue;
                     try
                     {
-                        appeared.Add(PhysicalDiskHandle.Probe(n));
+                        PhysicalDiskInfo observed = PhysicalDiskHandle.Probe(n);
+                        if (!IsCloneDiskCandidate(observed, sourceInfo))
+                        {
+                            // FD-065：这不是本次源盘的克隆盘（或源盘身份缺失，无法确认）。
+                            // 只记日志，绝不改变它的联机/只读状态，也不让它阻止本次克隆盘检查。
+                            LogService.DebugFile(
+                                $"克隆盘检查：忽略无关新盘 {observed.DiskNumber}（{observed.Model}，{observed.SizeText}）：" +
+                                "序列号/容量/扇区与源盘不符，不改变其联机或只读状态");
+                            continue;
+                        }
+                        appeared.Add(observed);
                     }
                     catch (Exception ex)
                     {
