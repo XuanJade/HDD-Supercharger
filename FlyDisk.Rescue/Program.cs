@@ -97,6 +97,7 @@ namespace FlyDisk.Rescue
             }
 
             string iqn = RescueSettings.DefaultTargetIqn;
+            Check(BlockingProcessNames.Contains("FlyDisk") && BlockingProcessNames.Contains("FlyDisk.EngineHost"), "guard includes UI and EngineHost");
             Check(IscsiRescue.IsKnownTargetName(iqn, iqn), "IQN base match");
             Check(IscsiRescue.IsKnownTargetName(iqn + "-2", iqn), "IQN -2 match");
             Check(IscsiRescue.IsKnownTargetName(iqn + "-3", iqn), "IQN -3 match");
@@ -233,7 +234,7 @@ namespace FlyDisk.Rescue
             Console.WriteLine("================================================");
             Console.WriteLine($"FlyDisk Rescue 状态  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             Console.WriteLine("================================================");
-            Console.WriteLine($"FlyDisk.exe：{DescribeFlyDiskProcesses()}");
+            Console.WriteLine($"FlyDisk 进程：{DescribeFlyDiskProcesses()}");
             Console.WriteLine($"数据目录：{RescueSettings.DataDirectory}");
             Console.WriteLine($"config.json：{(settings.ConfigPresent ? "存在" : "不存在")} | state.json：{(settings.StatePresent ? "存在" : "不存在")}");
             Console.WriteLine($"iSCSI 配置：IQN={settings.TargetIqn}  地址={settings.ListenAddress}:{settings.ListenPort}");
@@ -800,15 +801,21 @@ namespace FlyDisk.Rescue
             }
         }
 
+        private static readonly string[] BlockingProcessNames = { "FlyDisk", "FlyDisk.EngineHost" };
+
         private static string DescribeFlyDiskProcesses()
         {
             try
             {
-                Process[] processes = Process.GetProcessesByName("FlyDisk");
-                if (processes.Length == 0) return "未运行";
-                string text = "正在运行（PID " + string.Join(",", processes.Select(p => p.Id)) + "）";
-                foreach (Process process in processes) process.Dispose();
-                return text;
+                var parts = new List<string>();
+                foreach (string name in BlockingProcessNames)
+                {
+                    Process[] processes = Process.GetProcessesByName(name);
+                    if (processes.Length == 0) continue;
+                    parts.Add(name + ".exe PID " + string.Join(",", processes.Select(p => p.Id)));
+                    foreach (Process process in processes) process.Dispose();
+                }
+                return parts.Count == 0 ? "未运行" : "正在运行（" + string.Join("；", parts) + "）";
             }
             catch (Exception ex)
             {
@@ -820,16 +827,21 @@ namespace FlyDisk.Rescue
         {
             try
             {
-                Process[] processes = Process.GetProcessesByName("FlyDisk");
-                if (processes.Length == 0) return true;
-                string pids = string.Join(",", processes.Select(p => p.Id));
-                foreach (Process process in processes) process.Dispose();
-                Console.Error.WriteLine($"FlyDisk.exe 正在运行（PID {pids}）。请先正常停止加速并退出主程序；救援工具不会在它运行时改盘。");
+                var running = new List<string>();
+                foreach (string name in BlockingProcessNames)
+                {
+                    Process[] processes = Process.GetProcessesByName(name);
+                    if (processes.Length == 0) continue;
+                    running.Add(name + ".exe PID " + string.Join(",", processes.Select(p => p.Id)));
+                    foreach (Process process in processes) process.Dispose();
+                }
+                if (running.Count == 0) return true;
+                Console.Error.WriteLine($"FlyDisk 引擎进程正在运行（{string.Join("；", running)}）。请先正常停止加速并退出主程序及 EngineHost；救援工具不会在它运行时改盘。");
                 return false;
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"无法确认 FlyDisk.exe 是否在运行：{ex.Message}。为避免冲突，已中止。");
+                Console.Error.WriteLine($"无法确认 FlyDisk 进程是否在运行：{ex.Message}。为避免冲突，已中止。");
                 return false;
             }
         }
