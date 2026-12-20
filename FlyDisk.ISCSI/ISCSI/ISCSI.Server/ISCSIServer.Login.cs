@@ -6,6 +6,7 @@
  */
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using ISCSI.Logging;
 using Utilities;
 
@@ -19,7 +20,8 @@ namespace ISCSI.Server
             // RFC 3720: Command numbering starts with the first login request on the first connection of a session
             if (request.Continue)
             {
-                connection.AddTextToSequence(request.InitiatorTaskTag, request.LoginParametersText);
+                if (!connection.TryAddTextToSequence(request.InitiatorTaskTag, request.LoginParametersText))
+                    return RejectLoginTextSequence(request, connection);
                 LoginResponsePDU partialResponse = GetPartialLoginResponsePDU(request, connection);
                 if (partialResponse.Status != LoginResponseStatusName.Success)
                 {
@@ -29,7 +31,9 @@ namespace ISCSI.Server
             }
             else
             {
-                string text = connection.AddTextToSequence(request.InitiatorTaskTag, request.LoginParametersText);
+                if (!connection.TryAddTextToSequence(request.InitiatorTaskTag, request.LoginParametersText))
+                    return RejectLoginTextSequence(request, connection);
+                string text = connection.GetTextSequence(request.InitiatorTaskTag);
                 connection.RemoveTextSequence(request.InitiatorTaskTag);
                 KeyValuePairList<string, string> loginParameters = KeyValuePairUtils.GetKeyValuePairList(text);
                 if (connection.Session == null)
@@ -53,6 +57,21 @@ namespace ISCSI.Server
                 }
                 return finalResponse;
             }
+        }
+
+        // FD-002：登录文本超限时拒绝并清掉本次未完成序列（及本次新建的会话），不留下半条登录状态。
+        private LoginResponsePDU RejectLoginTextSequence(LoginRequestPDU request, ConnectionParameters connection)
+        {
+            Log(Severity.Warning, "[{0}] Initiator error: Login text sequence exceeds {1} bytes or {2} pending sequences",
+                connection.ConnectionIdentifier, MaxLoginTextBytes, MaxLoginTextSequences);
+            connection.RemoveTextSequence(request.InitiatorTaskTag);
+            LoginResponsePDU response = GetLoginResponseTemplate(request);
+            response.Transit = false;
+            response.Continue = false;
+            response.Status = LoginResponseStatusName.InitiatorError;
+            response.ExpCmdSN = request.CmdSN;
+            CleanUpFailedLogin(connection);
+            return response;
         }
 
         private LoginResponsePDU GetPartialLoginResponsePDU(LoginRequestPDU request, ConnectionParameters connection)
@@ -90,15 +109,24 @@ namespace ISCSI.Server
 
                 // For a new session, the request TSIH is zero,
                 // As part of the response, the target generates a TSIH.
-                connection.Session = m_sessionManager.StartSession(initiatorName, request.ISID);
+                string sessionType = requestParameters.ValueOf("SessionType");
+                bool isDiscovery = sessionType == "Discovery";
+                ISCSISession newSession;
+                if (!m_sessionManager.TryStartSession(initiatorName, request.ISID, isDiscovery,
+                        MaxActiveSessions, MaxDiscoverySessions, MaxUnauthenticatedSessions, out newSession))
+                {
+                    Log(Severity.Warning, "[{0}] Too many sessions: login rejected (active={1}, discovery={2}, unauthenticated={3})",
+                        connection.ConnectionIdentifier, MaxActiveSessions, MaxDiscoverySessions, MaxUnauthenticatedSessions);
+                    return LoginResponseStatusName.TooManyConnections;
+                }
+                connection.Session = newSession;
                 connection.SessionCreated = true;
                 connection.CID = request.CID;
                 Log(Severity.Verbose, "[{0}] Session has been started", connection.Session.SessionIdentifier);
                 connection.Session.CommandNumberingStarted = true;
                 connection.Session.ExpCmdSN = request.CmdSN;
 
-                string sessionType = requestParameters.ValueOf("SessionType");
-                if (sessionType == "Discovery")
+                if (isDiscovery)
                 {
                     connection.Session.IsDiscovery = true;
                 }
@@ -137,7 +165,7 @@ namespace ISCSI.Server
                     else
                     {
                         // add a new connection to the session
-                        if (m_connectionManager.GetSessionConnections(existingSession).Count > existingSession.MaxConnections)
+                        if (m_connectionManager.GetSessionConnections(existingSession).Count >= existingSession.MaxConnections)
                         {
                             return LoginResponseStatusName.TooManyConnections;
                         }
@@ -240,7 +268,13 @@ namespace ISCSI.Server
 
                 if (request.Transit)
                 {
-                    if (request.NextStage == 3)
+                    if (session.IsDiscovery && request.NextStage != 1)
+                    {
+                        // FD-002：合法 Discovery 只能先进入运营协商（NextStage=1），不得从 CSG=0 直接跳到 FullFeature。
+                        Log(Severity.Warning, "[{0}] Initiator error: Discovery cannot jump from stage 0 to NextStage {1}", connectionIdentifier, request.NextStage);
+                        response.Status = LoginResponseStatusName.InitiatorError;
+                    }
+                    else if (request.NextStage == 3)
                     {
                         connection.IsFullFeaturePhase = true;
                         session.IsFullFeaturePhase = true;
@@ -279,7 +313,12 @@ namespace ISCSI.Server
             response.TSIH = session.TSIH;
             response.Status = LoginResponseStatusName.Success;
 
-            UpdateOperationalParameters(requestParameters, connection);
+            if (!UpdateOperationalParameters(requestParameters, connection))
+            {
+                Log(Severity.Warning, "[{0}] Initiator error: Invalid or out-of-range operational login parameter", connection.ConnectionIdentifier);
+                response.Status = LoginResponseStatusName.InitiatorError;
+                return response;
+            }
             response.LoginParameters = GetLoginResponseOperationalParameters(connection);
 
             if (request.Transit)
@@ -333,74 +372,64 @@ namespace ISCSI.Server
             return response;
         }
 
-        private static void UpdateOperationalParameters(KeyValuePairList<string, string> loginParameters, ConnectionParameters connection)
+        /// <summary>
+        /// FD-002：运营协商阶段的全部数值/布尔键先完整校验再从局部结果一次性赋值。
+        /// 未知键（例如 ErrorRecoveryLevel）仍按上游行为忽略；已知键畸形、超大、负数或越界时返回 false，
+        /// 由调用者回 InitiatorError 并由发送线程关闭当前连接，绝不把 FormatException / OverflowException 抛出接收线程。
+        /// </summary>
+        private static bool UpdateOperationalParameters(KeyValuePairList<string, string> loginParameters, ConnectionParameters connection)
         {
             ISCSISession session = connection.Session;
-            string value = loginParameters.ValueOf("MaxRecvDataSegmentLength");
-            if (value != null)
-            {
-                connection.InitiatorMaxRecvDataSegmentLength = Convert.ToInt32(value);
-            }
+            const int MaxSegmentBytes = 16 * 1024 * 1024;
+            int? maxRecv = null, maxConnections = null, maxBurst = null, firstBurst = null;
+            int? timeToWait = null, timeToRetain = null, maxOutstandingR2T = null;
+            bool? initialR2T = null, immediateData = null, dataPduInOrder = null, dataSequenceInOrder = null;
+            if (!TryParseOptionalInt(loginParameters, "MaxRecvDataSegmentLength", 512, MaxSegmentBytes, out maxRecv)) return false;
+            if (!TryParseOptionalInt(loginParameters, "MaxConnections", 1, 65535, out maxConnections)) return false;
+            if (!TryParseOptionalInt(loginParameters, "MaxBurstLength", 512, MaxSegmentBytes, out maxBurst)) return false;
+            if (!TryParseOptionalInt(loginParameters, "FirstBurstLength", 512, MaxSegmentBytes, out firstBurst)) return false;
+            if (!TryParseOptionalInt(loginParameters, "DefaultTime2Wait", 0, 3600, out timeToWait)) return false;
+            if (!TryParseOptionalInt(loginParameters, "DefaultTime2Retain", 0, 3600, out timeToRetain)) return false;
+            if (!TryParseOptionalInt(loginParameters, "MaxOutstandingR2T", 1, 65535, out maxOutstandingR2T)) return false;
+            if (!TryParseOptionalBool(loginParameters, "InitialR2T", out initialR2T)) return false;
+            if (!TryParseOptionalBool(loginParameters, "ImmediateData", out immediateData)) return false;
+            if (!TryParseOptionalBool(loginParameters, "DataPDUInOrder", out dataPduInOrder)) return false;
+            if (!TryParseOptionalBool(loginParameters, "DataSequenceInOrder", out dataSequenceInOrder)) return false;
 
-            value = loginParameters.ValueOf("MaxConnections");
-            if (value != null)
-            {
-                session.MaxConnections = Math.Min(Convert.ToInt32(value), ISCSIServer.DesiredParameters.MaxConnections);
-            }
+            if (maxRecv.HasValue) connection.InitiatorMaxRecvDataSegmentLength = maxRecv.Value;
+            if (maxConnections.HasValue) session.MaxConnections = Math.Min(maxConnections.Value, ISCSIServer.DesiredParameters.MaxConnections);
+            if (initialR2T.HasValue) session.InitialR2T = initialR2T.Value || ISCSIServer.DesiredParameters.InitialR2T;
+            if (immediateData.HasValue) session.ImmediateData = immediateData.Value && ISCSIServer.DesiredParameters.ImmediateData;
+            if (maxBurst.HasValue) session.MaxBurstLength = Math.Min(maxBurst.Value, ISCSIServer.DesiredParameters.MaxBurstLength);
+            if (firstBurst.HasValue) session.FirstBurstLength = Math.Min(firstBurst.Value, ISCSIServer.DesiredParameters.FirstBurstLength);
+            if (dataPduInOrder.HasValue) session.DataPDUInOrder = dataPduInOrder.Value || ISCSIServer.DesiredParameters.DataPDUInOrder;
+            if (dataSequenceInOrder.HasValue) session.DataSequenceInOrder = dataSequenceInOrder.Value || ISCSIServer.DesiredParameters.DataSequenceInOrder;
+            if (timeToWait.HasValue) session.DefaultTime2Wait = Math.Max(timeToWait.Value, ISCSIServer.DesiredParameters.DefaultTime2Wait);
+            if (timeToRetain.HasValue) session.DefaultTime2Retain = Math.Min(timeToRetain.Value, ISCSIServer.DesiredParameters.DefaultTime2Retain);
+            if (maxOutstandingR2T.HasValue) session.MaxOutstandingR2T = Math.Min(maxOutstandingR2T.Value, ISCSIServer.DesiredParameters.MaxOutstandingR2T);
+            return true;
+        }
 
-            value = loginParameters.ValueOf("InitialR2T");
-            if (value != null)
-            {
-                session.InitialR2T = (value == "Yes") || ISCSIServer.DesiredParameters.InitialR2T;
-            }
+        private static bool TryParseOptionalInt(KeyValuePairList<string, string> loginParameters, string key, int min, int max, out int? parsed)
+        {
+            parsed = null;
+            string value = loginParameters.ValueOf(key);
+            if (value == null) return true;
+            int number;
+            if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out number) || number < min || number > max)
+                return false;
+            parsed = number;
+            return true;
+        }
 
-            value = loginParameters.ValueOf("ImmediateData");
-            if (value != null)
-            {
-                session.ImmediateData = (value == "Yes") && ISCSIServer.DesiredParameters.ImmediateData;
-            }
-
-            value = loginParameters.ValueOf("MaxBurstLength");
-            if (value != null)
-            {
-                session.MaxBurstLength = Math.Min(Convert.ToInt32(value), ISCSIServer.DesiredParameters.MaxBurstLength);
-            }
-
-            value = loginParameters.ValueOf("FirstBurstLength");
-            if (value != null)
-            {
-                session.FirstBurstLength = Math.Min(Convert.ToInt32(value), ISCSIServer.DesiredParameters.FirstBurstLength);
-            }
-
-            value = loginParameters.ValueOf("DataPDUInOrder");
-            if (value != null)
-            {
-                session.DataPDUInOrder = (value == "Yes") || ISCSIServer.DesiredParameters.DataPDUInOrder;
-            }
-
-            value = loginParameters.ValueOf("DataSequenceInOrder");
-            if (value != null)
-            {
-                session.DataSequenceInOrder = (value == "Yes") || ISCSIServer.DesiredParameters.DataSequenceInOrder;
-            }
-
-            value = loginParameters.ValueOf("DefaultTime2Wait");
-            if (value != null)
-            {
-                session.DefaultTime2Wait = Math.Max(Convert.ToInt32(value), ISCSIServer.DesiredParameters.DefaultTime2Wait);
-            }
-
-            value = loginParameters.ValueOf("DefaultTime2Retain");
-            if (value != null)
-            {
-                session.DefaultTime2Retain = Math.Min(Convert.ToInt32(value), ISCSIServer.DesiredParameters.DefaultTime2Retain);
-            }
-
-            value = loginParameters.ValueOf("MaxOutstandingR2T");
-            if (value != null)
-            {
-                session.MaxOutstandingR2T = Math.Min(Convert.ToInt32(value), ISCSIServer.DesiredParameters.MaxOutstandingR2T);
-            }
+        private static bool TryParseOptionalBool(KeyValuePairList<string, string> loginParameters, string key, out bool? parsed)
+        {
+            parsed = null;
+            string value = loginParameters.ValueOf(key);
+            if (value == null) return true;
+            if (value == "Yes") { parsed = true; return true; }
+            if (value == "No") { parsed = false; return true; }
+            return false;
         }
 
         private static KeyValuePairList<string, string> GetLoginResponseOperationalParameters(ConnectionParameters connection)

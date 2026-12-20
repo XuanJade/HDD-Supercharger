@@ -22,6 +22,14 @@ namespace ISCSI.Server
     {
         public const int DefaultPort = 3260;
 
+        // FD-002：登录入口是任意本机用户可达的边界，必须有界。上限只约束未完成/发现会话这类高占用状态，
+        // 正常已认证的普通会话另有总上限兜底。数值与单元测试共同固定，调大前需评估内存/线程占用。
+        public const int MaxActiveSessions = 128;
+        public const int MaxDiscoverySessions = 8;
+        public const int MaxUnauthenticatedSessions = 32;
+        public const int MaxLoginTextBytes = 65536;
+        public const int MaxLoginTextSequences = 16;
+
         private Socket m_listenerSocket;
         private bool m_listening;
         private Thread m_keepAliveThread;
@@ -186,75 +194,85 @@ namespace ISCSI.Server
         private void ConnectRequestCallback(IAsyncResult ar)
         {
             Socket listenerSocket = (Socket)ar.AsyncState;
-
-            Socket clientSocket;
+            Socket clientSocket = null;
             try
-            {
-                clientSocket = listenerSocket.EndAccept(ar);
-            }
-            catch (ObjectDisposedException)
-            {
-                return;
-            }
-            catch (SocketException)
-            {
-                return;
-            }
-
-            Log(Severity.Information, "New connection has been accepted");
-
-            ConnectionState state = new ConnectionState();
-            state.ConnectionParameters.InitiatorEndPoint = clientSocket.RemoteEndPoint as IPEndPoint;
-            // Disable the Nagle Algorithm for this tcp socket:
-            clientSocket.NoDelay = true;
-            // FlyDisk 增量：加大收发缓冲。发送线程是单线程，缓冲太小会让它每条响应都在流控上等，
-            // 真机实测每条 4K 响应 37.6 us，其中大头就是这次等待。
-            if (SocketBufferBytes > 0)
             {
                 try
                 {
-                    clientSocket.SendBufferSize = SocketBufferBytes;
-                    clientSocket.ReceiveBufferSize = SocketBufferBytes;
-                }
-                catch (SocketException)
-                {
-                    // 设不上就用系统默认，不影响功能
-                }
-            }
-            state.ClientSocket = clientSocket;
-            Thread senderThread = new Thread(delegate()
-            {
-                ProcessSendQueue(state);
-            });
-            senderThread.IsBackground = true;
-            senderThread.Start();
-
-            ISCSIConnectionReceiveBuffer buffer = state.ReceiveBuffer;
-            try
-            {
-                clientSocket.BeginReceive(buffer.Buffer, buffer.WriteOffset, buffer.AvailableLength, 0, ReceiveCallback, state);
-            }
-            catch (ObjectDisposedException)
-            {
-                Log(Severity.Debug, "[OnConnectRequest] BeginReceive ObjectDisposedException");
-            }
-            catch (SocketException ex)
-            {
-                Log(Severity.Debug, "[OnConnectRequest] BeginReceive SocketException: {0}", ex.Message);
-            }
-            // FlyDisk 增量（W8.4）：Stop() 可能在本回调与重新挂起 Accept 之间关闭监听 socket；
-            // 原实现会在线程池抛出未处理的 ObjectDisposedException，这里按 m_listening 门禁并吞掉关闭竞态。
-            if (m_listening)
-            {
-                try
-                {
-                    m_listenerSocket.BeginAccept(ConnectRequestCallback, m_listenerSocket);
+                    clientSocket = listenerSocket.EndAccept(ar);
                 }
                 catch (ObjectDisposedException)
                 {
+                    return;
                 }
                 catch (SocketException)
                 {
+                    return;
+                }
+
+                Log(Severity.Information, "New connection has been accepted");
+
+                ConnectionState state = new ConnectionState();
+                state.ConnectionParameters.InitiatorEndPoint = clientSocket.RemoteEndPoint as IPEndPoint;
+                // Disable the Nagle Algorithm for this tcp socket:
+                clientSocket.NoDelay = true;
+                // FlyDisk 增量：加大收发缓冲。发送线程是单线程，缓冲太小会让它每条响应都在流控上等，
+                // 真机实测每条 4K 响应 37.6 us，其中大头就是这次等待。
+                if (SocketBufferBytes > 0)
+                {
+                    try
+                    {
+                        clientSocket.SendBufferSize = SocketBufferBytes;
+                        clientSocket.ReceiveBufferSize = SocketBufferBytes;
+                    }
+                    catch (SocketException)
+                    {
+                        // 设不上就用系统默认，不影响功能
+                    }
+                }
+                state.ClientSocket = clientSocket;
+                Thread senderThread = new Thread(delegate()
+                {
+                    RunSenderLoopSafely(state);
+                });
+                senderThread.IsBackground = true;
+                senderThread.Start();
+
+                ISCSIConnectionReceiveBuffer buffer = state.ReceiveBuffer;
+                try
+                {
+                    clientSocket.BeginReceive(buffer.Buffer, buffer.WriteOffset, buffer.AvailableLength, 0, ReceiveCallback, state);
+                }
+                catch (ObjectDisposedException)
+                {
+                    Log(Severity.Debug, "[OnConnectRequest] BeginReceive ObjectDisposedException");
+                }
+                catch (SocketException ex)
+                {
+                    Log(Severity.Debug, "[OnConnectRequest] BeginReceive SocketException: {0}", ex.Message);
+                }
+            }
+            // FD-002：接受连接/缓冲区设置/启动发送线程的任何非预期异常不得从 IOCP 回调逃逸杀进程；
+            // 只关闭这一个客户端，并在 finally 中重新挂 Accept（Stop 已先置 m_listening=false）。
+            catch (Exception ex)
+            {
+                try { Log(Severity.Error, "[OnConnectRequest] Unexpected exception: {0}", ex.Message); } catch { }
+                try { if (clientSocket != null) clientSocket.Close(); } catch { }
+            }
+            finally
+            {
+                if (m_listening)
+                {
+                    try
+                    {
+                        m_listenerSocket.BeginAccept(ConnectRequestCallback, m_listenerSocket);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                    catch (SocketException)
+                    {
+                    }
                 }
             }
         }
@@ -342,7 +360,18 @@ namespace ISCSI.Server
 
             ISCSIConnectionReceiveBuffer buffer = state.ReceiveBuffer;
             buffer.SetNumberOfBytesReceived(numberOfBytesReceived);
-            ProcessConnectionBuffer(state);
+            // FD-002：ProcessPDU 内任何未被针对性处理的异常都不能逃出 IOCP 接收回调。
+            try
+            {
+                ProcessConnectionBuffer(state);
+            }
+            catch (Exception ex)
+            {
+                try { Log(Severity.Error, "[{0}] Receive processing failed: {1}", state.ConnectionIdentifier, ex.Message); } catch { }
+                try { HandleConnectionTermination(state); } catch { }
+                try { clientSocket.Close(); } catch { }
+                return;
+            }
 
             try
             {
@@ -480,6 +509,21 @@ namespace ISCSI.Server
         {
             string? text = Environment.GetEnvironmentVariable(name);
             return int.TryParse(text, out int value) && value >= 0 ? value : fallback;
+        }
+
+        // FD-002：发送线程是独立后台线程，异常逃逸会终止整个进程。只兜底非预期异常并关当前连接。
+        private void RunSenderLoopSafely(ConnectionState state)
+        {
+            try
+            {
+                ProcessSendQueue(state);
+            }
+            catch (Exception ex)
+            {
+                try { Log(Severity.Error, "[{0}] Send loop failed by unexpected exception: {1}", state.ConnectionIdentifier, ex.Message); } catch { }
+                try { state.SendQueue.Abort(); } catch { }
+                try { state.ClientSocket.Close(); } catch { }
+            }
         }
 
         private void ProcessSendQueue(ConnectionState state)

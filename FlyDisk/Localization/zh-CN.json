@@ -925,6 +925,7 @@
   "main.log.l2WriteCountersUnchanged": "L2 预检：{0} 的源盘写入计数自上次正常停止后没有变化 ⇒ 直接采信账本。",
   "main.log.l2CountersUnavailableInternal": "L2 预检：{0} 读不到写入计数（内建盘）⇒ 按原有判据（脱机 + 账本干净）放行。",
   "engine.start.badListenAddress": "监听地址“{0}”不是合法 IP（默认应为 127.0.0.1）。",
+  "engine.start.listenAddressLoopbackOnly": "监听地址“{0}”不安全：iSCSI 目标只允许本机回环地址 127.0.0.1，不能监听局域网或通配地址。",
   "engine.start.emptyIqn": "目标 IQN 为空（config.json 的 TargetIqn）。",
   "engine.start.autoLoginFailed": "自动 iSCSI 登录失败：{0}\r\n\r\n请到「设置」关闭「启用自动 iSCSI 登录」后重试；启动成功后，再到「iSCSI 发起程序」手动连接目标 {1}（端点 {2}），连接时在「高级…」里启用 CHAP 登录：用户名 FlyDisk，密钥见「设置 → 本地 iSCSI 访问密钥…」。",
   "engine.start.logoutUnconfirmed": "启动失败后的 iSCSI 登出未能确认，为防源盘与克隆盘同时可写，源盘保持脱机且不会自动重试。\r\n登出是否接受：{1}；仍挂载：{2}；活动连接：{3}。\r\n请先在 iSCSI 发起程序中确认会话已断开，再重新启动 FlyDisk；必要时重启系统。\r\n原始错误：{0}",

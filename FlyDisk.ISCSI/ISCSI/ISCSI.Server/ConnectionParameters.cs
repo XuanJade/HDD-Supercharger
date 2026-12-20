@@ -67,6 +67,23 @@ namespace ISCSI.Server
         // Dictionary of current transfers: <transfer-tag, TransferEntry>
         private Dictionary<uint, TransferEntry> m_transfers = new Dictionary<uint, TransferEntry>();
 
+        // FD-002：登录文本协商有界。一个 task tag 的单条/续包累计长度受限，且同时挂起的未完成序列数受限。
+        public bool TryAddTextToSequence(uint initiatorTaskTag, string text)
+        {
+            text = text ?? string.Empty;
+            string precedingText;
+            if (m_textSequences.TryGetValue(initiatorTaskTag, out precedingText))
+            {
+                if (precedingText.Length > ISCSIServer.MaxLoginTextBytes - text.Length) return false;
+                m_textSequences[initiatorTaskTag] = precedingText + text;
+                return true;
+            }
+            if (m_textSequences.Count >= ISCSIServer.MaxLoginTextSequences || text.Length > ISCSIServer.MaxLoginTextBytes)
+                return false;
+            m_textSequences.Add(initiatorTaskTag, text);
+            return true;
+        }
+
         public string AddTextToSequence(uint initiatorTaskTag, string text)
         {
             string precedingText;
@@ -82,6 +99,12 @@ namespace ISCSI.Server
                 m_textSequences.Add(initiatorTaskTag, text);
                 return text;
             }
+        }
+
+        public string GetTextSequence(uint initiatorTaskTag)
+        {
+            string text;
+            return m_textSequences.TryGetValue(initiatorTaskTag, out text) ? text : null;
         }
 
         public void RemoveTextSequence(uint initiatorTaskTag)

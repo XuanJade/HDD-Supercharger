@@ -925,6 +925,7 @@
   "main.log.l2WriteCountersUnchanged": "L2 preflight: the source write counter of {0} has not changed since the last clean stop ⇒ the ledger is trusted.",
   "main.log.l2CountersUnavailableInternal": "L2 preflight: cannot read the write counter of {0} (internal disk) ⇒ falling back to the original rule (offline + clean ledger) and continuing.",
   "engine.start.badListenAddress": "Listen address \"{0}\" is not a valid IP (the default should be 127.0.0.1).",
+  "engine.start.listenAddressLoopbackOnly": "Listen address \"{0}\" is unsafe: the iSCSI target may listen only on the local loopback address 127.0.0.1, not on a LAN or wildcard address.",
   "engine.start.emptyIqn": "Target IQN is empty (TargetIqn in config.json).",
   "engine.start.autoLoginFailed": "Failed to log in to iSCSI automatically: {0}\r\n\r\nTurn off \"Log in to iSCSI automatically\" in Settings and try again; once startup succeeds, connect to target {1} (endpoint {2}) manually from the iSCSI Initiator and enable CHAP logon in \"Advanced…\": user name FlyDisk, key from \"Settings → Local iSCSI access key…\".",
   "engine.start.logoutUnconfirmed": "iSCSI logout after the startup failure could not be confirmed. To prevent the source disk and the clone disk from being writable at the same time, the source disk stays offline and will not be retried automatically.\r\nLogout accepted: {1}; still mounted: {2}; active connections: {3}.\r\nConfirm in the iSCSI Initiator that the session is disconnected, then start FlyDisk again; restart Windows if needed.\r\nOriginal error: {0}",

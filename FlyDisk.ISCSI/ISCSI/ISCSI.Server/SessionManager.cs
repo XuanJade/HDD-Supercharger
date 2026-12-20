@@ -28,6 +28,34 @@ namespace ISCSI.Server
             return session;
         }
 
+        // FD-002：在同一个会话表锁内完成容量判断与 Add，避免并发登录同时通过检查后无限创建会话。
+        public bool TryStartSession(string initiatorName, ulong isid, bool isDiscovery,
+            int maxSessions, int maxDiscoverySessions, int maxUnauthenticatedSessions, out ISCSISession session)
+        {
+            lock (m_activeSessions)
+            {
+                int discoveryCount = 0;
+                int unauthenticatedCount = 0;
+                foreach (ISCSISession existing in m_activeSessions)
+                {
+                    if (existing.IsDiscovery) discoveryCount++;
+                    if (!existing.IsDiscovery && !existing.IsFullFeaturePhase) unauthenticatedCount++;
+                }
+                if (m_activeSessions.Count >= maxSessions ||
+                    (isDiscovery && discoveryCount >= maxDiscoverySessions) ||
+                    (!isDiscovery && unauthenticatedCount >= maxUnauthenticatedSessions))
+                {
+                    session = null;
+                    return false;
+                }
+                ushort tsih = GetNextTSIH();
+                session = new ISCSISession(initiatorName, isid, tsih);
+                session.IsDiscovery = isDiscovery;
+                m_activeSessions.Add(session);
+                return true;
+            }
+        }
+
         public ISCSISession FindSession(string initiatorName, ulong isid, ushort tsih)
         {
             lock (m_activeSessions)

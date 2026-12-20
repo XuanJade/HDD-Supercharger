@@ -485,9 +485,18 @@ namespace FlyDisk
 
         private void btnSave_Click(object sender, EventArgs e)
         {
-            _config.ListenAddress = string.IsNullOrWhiteSpace(txtListenAddress.Text)
-                ? "127.0.0.1"
+            string effectiveListenAddress = string.IsNullOrWhiteSpace(txtListenAddress.Text)
+                ? ListenAddressPolicy.LoopbackOnlyAddress
                 : txtListenAddress.Text.Trim();
+            // FD-002：在改配置对象前拒绝非回环地址；不关闭窗口、不污染传入的 working clone。
+            if (!ListenAddressPolicy.IsLoopbackOnly(effectiveListenAddress))
+            {
+                Dialogs.Fail(this, Locale.T("dialog.fail.configSave"),
+                    Locale.T("engine.start.listenAddressLoopbackOnly", effectiveListenAddress));
+                txtListenAddress.Focus();
+                return;
+            }
+            _config.ListenAddress = effectiveListenAddress;
             _config.ListenPort = (int)numListenPort.Value;
             _config.EnableAutoIscsiLogin = chkAutoIscsiLogin.Checked;
 

@@ -1505,6 +1505,10 @@ namespace FlyDisk.Engine
         /// </summary>
         private EngineResult Validate(PhysicalDiskInfo info)
         {
+            // FD-002：监听地址在脱机/绑定之前先强制为唯一 IPv4 回环地址；不再接受通配或局域网地址。
+            if (!ListenAddressPolicy.IsLoopbackOnly(_config.ListenAddress))
+                return EngineResult.Reject(Locale.T("engine.start.listenAddressLoopbackOnly", _config.ListenAddress ?? ""));
+
             if (info.DiskNumber < 0)
                 return EngineResult.Reject(Locale.T("engine.start.noDisk"));
 
@@ -1598,10 +1602,6 @@ namespace FlyDisk.Engine
                 //     引擎只做加速；也因此**引擎这边不再有任何"要用户先拍板"的返回值**。
                 //     见 AGENTS.md §2.3 的职责边界。
             }
-
-            // ⑦ 监听地址要能解析（否则下面 IPAddress.Parse 会抛一个看不出原因的异常）
-            if (!IPAddress.TryParse(_config.ListenAddress, out _))
-                return EngineResult.Reject(Locale.T("engine.start.badListenAddress", _config.ListenAddress));
 
             if (string.IsNullOrWhiteSpace(_config.TargetIqn))
                 return EngineResult.Reject(Locale.T("engine.start.emptyIqn"));
