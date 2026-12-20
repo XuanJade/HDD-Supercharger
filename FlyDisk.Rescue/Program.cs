@@ -920,7 +920,9 @@ namespace FlyDisk.Rescue
             string confirmPrompt = deep
                 ? $"确认运行 chkdsk {args} 深度检查/修复（可能数小时）？"
                 : $"确认运行 chkdsk {args}？";
-            if (!Confirm(confirmPrompt, assumeYes))
+            // T-M07：/r 深度扫描的额外确认不受 --yes 豁免（机械盘可能数小时），必须在此再键入 y/yes/是。
+            if (deep && assumeYes) Console.WriteLine("--deep /r 的额外确认不受 --yes 豁免：请输入 y 继续（其它/EOF = 取消）。");
+            if (!Confirm(confirmPrompt, assumeYes && !deep))
             {
                 Console.WriteLine("已取消。");
                 return 1;
