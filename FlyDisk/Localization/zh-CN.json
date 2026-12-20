@@ -365,6 +365,8 @@
   "stop.fail.volumeNoHandle": "无法打开 {0} 的卷来锁定或刷空（错误码 {1}）。",
   "stop.fail.volumeLockFailed": "克隆卷 {0} 上有打开的文件或无法锁定（错误码 {1}）；请关闭占用该盘的程序后再停止。",
   "stop.fail.volumeLockPrepare": "无法检查克隆盘的卷（{0}）。",
+  "stop.fail.volumeLockTimeout": "等待克隆卷锁定或刷空超过 {0} 秒仍未返回；没有继续脱机或登出。请稍后重试，或在确认风险后选择「强制停止」。",
+  "stop.fail.volumeLockBusy": "上一次克隆卷锁定仍在等待系统返回；本轮不重复锁卷。请稍后重试，或在确认风险后选择「强制停止」。",
   "stop.fail.volumeQueryFailed": "无法确认克隆盘的卷：{0} 为避免把查询失败误判为无卷，已拒绝停止；请检查后重试。",
   "stop.fail.cloneOfflineFailed": "无法将克隆盘 {0} 临时脱机（{1}）；停止已取消，盘保持原样。",
   "stop.fail.cloneOnlineRollbackFailed": "克隆盘 {0} 恢复联机失败：{1}。",

@@ -281,6 +281,12 @@ namespace FlyDisk.Engine
         Unconfirmed = 4,
         /// <summary>FD-049：卷查询本身失败，无法确认是否存在卷；不得当作 NoVolume 放行。</summary>
         VolumeQueryFailed = 5,
+        /// <summary>T-M09-S2：FSCTL_LOCK_VOLUME/等卷刷空超时未返回；停止已拒绝，等后台调用结束后自动解锁。</summary>
+        LockTimeout = 6,
+        /// <summary>T-M09-S2：上一轮被放弃的锁卷调用仍在内核等待；本次不叠新线程。</summary>
+        LockBusy = 7,
+        /// <summary>T-M09-S2：等待锁卷时收到用户「跳过本轮」信号。</summary>
+        LockCanceled = 8,
     }
 
     /// <summary>
@@ -421,6 +427,73 @@ namespace FlyDisk.Engine
                     Locale.T("stop.fail.volumeLockPrepare", ex.Message),
                     Environment.TickCount64 - begin, handles);
             }
+        }
+
+        // 真机读数：源盘只读后约 30–45 秒 Windows 就会进入事件风暴/调度停顿，可能连 50ms 超时轮询都拿不到 CPU。
+        // 25 秒：既覆盖健康场景实测的卷锁定 15–21 秒，又在风暴前留出提示与强停窗口。超时只拒绝本轮停止，不当作锁成功。
+        internal const int DefaultAcquireTimeoutMs = 25000;
+        private static int _boundedAcquireInFlight;
+
+        /// <summary>
+        /// T-M09-S2：有界取得克隆卷锁。FSCTL_LOCK_VOLUME 在卷刷空被源盘写失败拖住时可能阻塞数分钟；
+        /// 不能把停止线程永久留在它里面。把整个 Acquire 放到独立线程，最多等 timeoutMs；
+        /// 超时/用户跳过时立刻拒绝本轮停止（不继续脱机或登出），后台调用若稍后才成功，由 continuation
+        /// 立即 UnlockAndClose，绝不留锁；未退出前 _boundedAcquireInFlight 保持 1，后续停止返回 LockBusy，
+        /// 不叠第二个锁卷线程。这里绝不放宽安全门：超时只返回失败，不当作锁成功继续。
+        /// </summary>
+        public static CloneVolumeLock AcquireBounded(IReadOnlyList<int> diskNumbers, int timeoutMs,
+            Func<bool>? skipRequested = null)
+        {
+            if (timeoutMs <= 0) throw new ArgumentOutOfRangeException(nameof(timeoutMs));
+            long begin = Environment.TickCount64;
+            if (Interlocked.CompareExchange(ref _boundedAcquireInFlight, 1, 0) != 0)
+                return new CloneVolumeLock(CloneVolumeLockKind.LockBusy,
+                    Locale.T("stop.fail.volumeLockBusy"), 0, new List<SafeFileHandle>());
+
+            Task<CloneVolumeLock> acquire = Task.Factory.StartNew(() => Acquire(diskNumbers),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            bool canceled = false;
+            while (!acquire.IsCompleted)
+            {
+                long elapsed = Environment.TickCount64 - begin;
+                if (skipRequested != null && skipRequested()) { canceled = true; break; }
+                if (elapsed >= timeoutMs) break;
+                Thread.Sleep((int)Math.Min(50, timeoutMs - elapsed));
+            }
+
+            if (acquire.IsCompleted)
+            {
+                Interlocked.Exchange(ref _boundedAcquireInFlight, 0);
+                return acquire.GetAwaiter().GetResult();
+            }
+
+            // 调用方先返回失败；内核里的调用还不能取消。等它什么时候返回，立即释放它可能拿到的锁并关句柄。
+            _ = acquire.ContinueWith(t =>
+            {
+                try
+                {
+                    if (t.Status == TaskStatus.RanToCompletion) t.Result.UnlockAndClose();
+                }
+                catch (Exception ex)
+                {
+                    LogService.DebugFile($"停止前锁卷：超时放弃的锁卷线程收尾异常（已忽略）：{ex.Message}");
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _boundedAcquireInFlight, 0);
+                }
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+            long waited = Environment.TickCount64 - begin;
+            if (canceled)
+            {
+                LogService.DebugFile("停止前锁卷：用户选择跳过本轮，停止等待锁卷并拒绝本次正常停止（后台锁卷线程结束后自会解锁）");
+                return new CloneVolumeLock(CloneVolumeLockKind.LockCanceled,
+                    Locale.T("stop.fail.skipRequested"), waited, new List<SafeFileHandle>());
+            }
+            LogService.DebugFile($"停止前锁卷：等待 {timeoutMs} 毫秒仍未返回，按超时拒绝停止（没有继续脱机/登出；后台锁卷线程结束后自会解锁并关闭句柄）");
+            return new CloneVolumeLock(CloneVolumeLockKind.LockTimeout,
+                Locale.T("stop.fail.volumeLockTimeout", timeoutMs / 1000.0), waited, new List<SafeFileHandle>());
         }
 
         public void UnlockAndClose()

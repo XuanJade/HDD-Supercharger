@@ -365,6 +365,8 @@
   "stop.fail.volumeNoHandle": "Cannot open the volume {0} to lock or flush it (error {1}).",
   "stop.fail.volumeLockFailed": "Clone volume {0} has open files or could not be locked (error {1}); close programs using the disk and try again.",
   "stop.fail.volumeLockPrepare": "Could not inspect the clone disk's volumes ({0}).",
+  "stop.fail.volumeLockTimeout": "Timed out after {0} seconds waiting to lock or flush the clone volume; no offline or logout was attempted. Try again later, or choose Force stop after accepting the risk.",
+  "stop.fail.volumeLockBusy": "The previous clone-volume lock attempt is still waiting for Windows to respond; this round will not start another lock attempt. Try again later, or choose Force stop after accepting the risk.",
   "stop.fail.volumeQueryFailed": "Could not determine the clone disk's volumes: {0} Stop was refused rather than treating the failed query as no volumes.",
   "stop.fail.cloneOfflineFailed": "Could not take clone disk {0} offline temporarily ({1}); stop was cancelled and the disk was left unchanged.",
   "stop.fail.cloneOnlineRollbackFailed": "Could not bring clone disk {0} back online: {1}.",

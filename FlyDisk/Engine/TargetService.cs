@@ -829,7 +829,8 @@ namespace FlyDisk.Engine
                     if (cloneDisks.Length > 0)
                     {
                         Report(StopPhase.LockingVolumes);
-                        CloneVolumeLock volumeLock = CloneVolumeLock.Acquire(cloneDisks);
+                        CloneVolumeLock volumeLock = CloneVolumeLock.AcquireBounded(cloneDisks,
+                            CloneVolumeLock.DefaultAcquireTimeoutMs, () => _skipStopRequested);
                         if (!volumeLock.Success)
                         {
                             LogService.DebugFile($"停止加速：克隆卷锁定失败或无法确认，拒绝停止（{volumeLock.Problem}）");
