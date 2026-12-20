@@ -974,11 +974,20 @@ namespace FlyDisk.Engine
         /// 关机路径的**尽力**刷写：不拒绝、不重试，只把"刷干净了没有"如实报给调用方。
         /// 刷不干净不算错误（关机不能因为一块盘卡住就不走），代价是账本按脏提交。
         /// </summary>
+        /// <summary>FD-062：共享关机刷写预算的剩余毫秒；到期或超时返回 0（不会再按盘重置一份预算）。</summary>
+        internal static int RemainingShutdownFlushMs(long deadlineTick, long nowTick)
+        {
+            long remaining = deadlineTick - nowTick;
+            if (remaining <= 0) return 0;
+            return remaining > int.MaxValue ? int.MaxValue : (int)remaining;
+        }
+
         private bool FlushCloneVolumesForShutdown()
         {
             try
             {
                 int budgetMs = EffectiveShutdownFlushBudgetMs;
+                long flushDeadlineTick = Environment.TickCount64 + budgetMs;
                 bool allFlushed = true;
                 CloneDiskDiscoverySnapshot cloneSnapshot = _cloneDiscovery.Snapshot();
                 if (cloneSnapshot.State == CloneDiskDiscoveryState.NoLogin ||
@@ -994,14 +1003,22 @@ namespace FlyDisk.Engine
                 {
                     if (!TryProbeCloneDisk(diskNumber)) continue;
 
-                    // B-1：预算放宽到默认 15 s，并等刷写线程真正退出后再返回，
-                    // 避免随后拆 target 时还有线程握着克隆卷句柄。
-                    CloneVolumeFlushResult flush = CloneVolumeFlush.FlushDisk(diskNumber, budgetMs,
+                    // FD-062：所有克隆卷共享同一个关机预算 deadline（旧实现每盘各给一整份预算，
+                    // 多盘会把关机等待放大 N 倍）；任一盘超时/预算耗尽立刻停止再等下一盘。
+                    int remainingMs = RemainingShutdownFlushMs(flushDeadlineTick, Environment.TickCount64);
+                    if (remainingMs <= 0)
+                    {
+                        allFlushed = false;
+                        LogService.DebugFile($"关机停止：共享刷写预算 {budgetMs} ms 已用完，不再等待克隆盘 {diskNumber} 及其余卷");
+                        break;
+                    }
+                    CloneVolumeFlushResult flush = CloneVolumeFlush.FlushDisk(diskNumber, remainingMs,
                         waitForThreadExit: true);
                     if (flush.Kind == CloneVolumeFlushKind.Ok || flush.Kind == CloneVolumeFlushKind.NoVolume) continue;
 
                     allFlushed = false;
-                    LogService.DebugFile($"关机停止：克隆盘 {diskNumber} 没能刷空（{flush.Kind}，预算 {budgetMs} ms）：{flush.Detail}");
+                    LogService.DebugFile($"关机停止：克隆盘 {diskNumber} 没能刷空（{flush.Kind}，共享预算共 {budgetMs} ms，本次剩余预算 {remainingMs} ms）：{flush.Detail}");
+                    if (flush.Kind == CloneVolumeFlushKind.Timeout) break;
                 }
                 return allFlushed;
             }

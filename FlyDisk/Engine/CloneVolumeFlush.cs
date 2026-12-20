@@ -95,13 +95,16 @@ namespace FlyDisk.Engine
         /// <summary>单飞闸：0 = 空闲，1 = 有一轮刷写（可能已被超时放弃，但线程仍在跑）</summary>
         private static int _inFlight;
 
+        /// <summary>FD-062：仅测试注入的窄 seam；null 时跑真实卷刷写。</summary>
+        internal static Func<int, CloneVolumeFlushResult>? CoreHook;
+
         /// <summary>
         /// 刷写 <paramref name="diskNumber"/> 这块盘上的**所有卷**；最多等 <paramref name="timeoutMs"/> 毫秒。
         /// 不抛异常：所有失败都折成 <see cref="CloneVolumeFlushResult"/> 的分类。
         /// </summary>
         /// <param name="waitForThreadExit">
-        /// W8.2-4（B-1）：为 true 时超时后继续等刷写线程真正退出再返回（关机路径不得与仍在
-        /// 持卷句柄的刷写线程并发拆 target）。返回值仍按超时分类（保守落脏账本）。
+        /// 兼容保留：FD-062 起无论 true/false，超时都立即按 <see cref="CloneVolumeFlushKind.Timeout"/> 返回，
+        /// 不再无界等待不可取消的刷写线程；线程未退出时单飞闸仍保持 Busy，账本按脏提交。
         /// </param>
         public static CloneVolumeFlushResult FlushDisk(int diskNumber, int timeoutMs, bool waitForThreadExit = false)
         {
@@ -121,7 +124,7 @@ namespace FlyDisk.Engine
             {
                 try
                 {
-                    holder.Value = FlushDiskCore(diskNumber);
+                    holder.Value = CoreHook?.Invoke(diskNumber) ?? FlushDiskCore(diskNumber);
                 }
                 catch (Exception ex)
                 {
@@ -149,23 +152,14 @@ namespace FlyDisk.Engine
             if (!finished)
             {
                 long waited = Environment.TickCount64 - begin;
-                if (waitForThreadExit)
-                {
-                    LogService.DebugFile($"关机刷写：磁盘 {diskNumber} 超过 {timeoutMs} 毫秒仍未返回，" +
-                                         "等待刷写线程真正退出后再拆 target");
-                    try { task.Wait(); }
-                    catch (Exception ex)
-                    {
-                        LogService.DebugFile($"关机刷写：等待刷写线程退出时异常：{ex.Message}");
-                    }
-                    long total = Environment.TickCount64 - begin;
-                    LogService.DebugFile($"关机刷写：磁盘 {diskNumber} 刷写线程已退出（共等待 {total} 毫秒）；" +
-                                         "仍按超时处理并落脏账本");
-                    return new CloneVolumeFlushResult(CloneVolumeFlushKind.Timeout,
-                        Locale.T("stop.fail.volumeFlushTimeout", timeoutMs / 1000.0), total);
-                }
-                LogService.DebugFile($"停止前刷写：磁盘 {diskNumber} 超过 {timeoutMs} 毫秒仍未返回，按超时处理" +
-                                     "（刷写线程继续跑，结束后自行释放句柄）");
+                // FD-062：FlushFileBuffers 不可取消。预算耗尽就必须交回控制权；
+                // 旧关机路径在此义务外再 task.Wait()，会把关机拖到线程退出为止（可能永久）。
+                // 线程仍在跑时 _inFlight 保持 1，单飞闸阻止叠线程；调用方按超时落脏账本。
+                LogService.DebugFile(waitForThreadExit
+                    ? $"关机刷写：磁盘 {diskNumber} 超过 {timeoutMs} 毫秒仍未返回，按超时处理并落脏账本" +
+                      "（不再无界等刷写线程退出；线程结束后自行释放句柄）"
+                    : $"停止前刷写：磁盘 {diskNumber} 超过 {timeoutMs} 毫秒仍未返回，按超时处理" +
+                      "（刷写线程继续跑，结束后自行释放句柄）");
                 return new CloneVolumeFlushResult(CloneVolumeFlushKind.Timeout,
                     Locale.T("stop.fail.volumeFlushTimeout", timeoutMs / 1000.0), waited);
             }
