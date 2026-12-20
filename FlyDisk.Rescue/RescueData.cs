@@ -292,9 +292,9 @@ namespace FlyDisk.Rescue
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // DriveInfo 枚举失败时仍使用已登记卷
+                scan.Warnings.Add($"枚举固定卷失败，可能漏扫未登记的缓存日志：{ex.Message}");
             }
 
             foreach (string root in roots)

@@ -296,126 +296,40 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>只读解析日志头与记录（不修改文件；失败/尾巴只作为检查结果返回）。</summary>
+        /// <summary>
+        /// 只读检查日志（不写盘、不改日志）。原 FD-069/082 的格式与 CRC 校验已下沉到公用的
+        /// <see cref="JournalTrustProbe"/>；Rescue 安全门共用同一实现，避免两处判据漂移。
+        /// </summary>
         public static JournalInspection Inspect(string path)
         {
-            var result = new JournalInspection();
-            var header = new JournalHeaderInfo { Path = path };
-            result.Header = header;
-            try
+            JournalTrustInfo trust = JournalTrustProbe.Inspect(path, InspectStreamHook);
+            var result = new JournalInspection
             {
-                if (!File.Exists(path)) return result;
-                header.Exists = true;
-
-                using Stream fs = InspectStreamHook?.Invoke(path) ?? new FileStream(path, FileMode.Open, FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete);
-                header.Length = fs.Length;
-                if (!TryParseHeader(fs, fs.Length, header, out int headerSize))
+                Header = new JournalHeaderInfo
                 {
-                    result.TailCorrupt = true;
-                    result.TailReason = string.IsNullOrEmpty(header.Error) ? "bad-header" : header.Error;
-                    result.ValidLength = 0;
-                    return result;
-                }
-                header.HeaderValid = true;
-                result.ValidLength = headerSize;
-
-                long pos = headerSize;
-                long total = fs.Length;
-                // FD-069：先除后加余数；DiskSize 接近 long.MaxValue 时也不溢出。
-                long capacityBlocks = CapacityBlocks(header.DiskSize, header.BlockSize);
-                byte[] recordHeader = new byte[RecordHeaderSize];
-                byte[] buffer = new byte[64 * 1024];
-
-                while (pos + RecordHeaderSize <= total)
-                {
-                    long recordStart = pos;
-                    fs.Position = pos;
-                    if (!ReadExactly(fs, recordHeader, 0, RecordHeaderSize))
-                    {
-                        result.TailCorrupt = true;
-                        result.TailReason = "truncated-record";
-                        break;
-                    }
-
-                    long firstBlock = BitConverter.ToInt64(recordHeader, 0);
-                    int blockCount = BitConverter.ToInt32(recordHeader, 8);
-                    int dataLength = BitConverter.ToInt32(recordHeader, 12);
-                    uint expectedCrc = BitConverter.ToUInt32(recordHeader, 16);
-
-                    if (firstBlock < 0 || blockCount <= 0 || dataLength <= 0 ||
-                        dataLength != (long)blockCount * header.BlockSize ||
-                        dataLength > MaxRecordBytes ||
-                        firstBlock > capacityBlocks - blockCount) // FD-069：不做可回绕的 firstBlock+blockCount
-                    {
-                        result.TailCorrupt = true;
-                        result.TailReason = "bad-record-header";
-                        break;
-                    }
-                    if (recordStart + RecordHeaderSize + (long)dataLength > total)
-                    {
-                        result.TailCorrupt = true;
-                        result.TailReason = "truncated-record";
-                        break;
-                    }
-
-                    uint crc = Crc32.Start();
-                    crc = Crc32.Update(crc, recordHeader, 0, 16);
-                    long remaining = dataLength;
-                    bool readOk = true;
-                    while (remaining > 0)
-                    {
-                        int want = (int)Math.Min(buffer.Length, remaining);
-                        // FD-082：Stream.Read 允许短读，必须反复读满 want；只有真正 EOF 才是 truncated-record。
-                        if (!ReadExactly(fs, buffer, 0, want))
-                        {
-                            readOk = false;
-                            break;
-                        }
-                        crc = Crc32.Update(crc, buffer, 0, want);
-                        remaining -= want;
-                    }
-                    if (!readOk)
-                    {
-                        result.TailCorrupt = true;
-                        result.TailReason = "truncated-record";
-                        break;
-                    }
-                    crc = Crc32.Finish(crc);
-                    if (crc != expectedCrc)
-                    {
-                        result.TailCorrupt = true;
-                        result.TailReason = "crc-mismatch";
-                        break;
-                    }
-
-                    // FD-069：累计计数到 int.MaxValue 后拒绝继续接受记录，避免回绕为负数。
-                    if (result.RecordCount == int.MaxValue || result.BlockCount > int.MaxValue - blockCount)
-                    {
-                        result.TailCorrupt = true;
-                        result.TailReason = "bad-record-header";
-                        break;
-                    }
-                    result.RecordCount++;
-                    result.BlockCount += blockCount;
-                    if (result.FirstBlock < 0) result.FirstBlock = firstBlock;
-                    result.LastBlock = firstBlock + blockCount - 1;
-                    result.Ranges.Add(new BlockRange(firstBlock, blockCount));
-                    pos = recordStart + RecordHeaderSize + (long)dataLength;
-                    result.ValidLength = pos;
-                }
-
-                if (pos < total && !result.TailCorrupt)
-                {
-                    result.TailCorrupt = true;
-                    result.TailReason = "truncated-record";
-                }
-            }
-            catch (Exception ex)
-            {
-                header.Error = ex.Message;
-                result.TailCorrupt = true;
-                result.TailReason = "read-error";
-            }
+                    Path = trust.Path,
+                    Exists = trust.Exists,
+                    Length = trust.Length,
+                    HeaderValid = trust.HeaderValid,
+                    Version = trust.Version,
+                    HeaderSize = trust.HeaderSize,
+                    BlockSize = trust.BlockSize,
+                    DiskSize = trust.DiskSize,
+                    IdentityHash = trust.IdentityHash,
+                    BytesPerSector = trust.BytesPerSector,
+                    SessionId = trust.SessionId,
+                    Error = trust.Error,
+                },
+                RecordCount = trust.RecordCount,
+                BlockCount = trust.BlockCount,
+                FirstBlock = trust.FirstBlock,
+                LastBlock = trust.LastBlock,
+                TailCorrupt = trust.TailCorrupt,
+                TailReason = trust.TailReason,
+                ValidLength = trust.ValidLength,
+            };
+            foreach (JournalTrustRange range in trust.Ranges)
+                result.Ranges.Add(new BlockRange(range.FirstBlock, range.BlockCount));
             return result;
         }
 

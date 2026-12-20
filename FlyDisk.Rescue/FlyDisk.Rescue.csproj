@@ -18,6 +18,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- 与主程序共用同一份只读写回日志可信探针（源码链接，不引用 FlyDisk.dll）。 -->
+    <Compile Include="..\FlyDisk\Engine\JournalTrustProbe.cs" Link="JournalTrustProbe.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="DiskAccessLibrary.Win32" Version="1.6.3" />
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.12" />
   </ItemGroup>

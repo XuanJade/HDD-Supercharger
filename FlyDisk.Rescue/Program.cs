@@ -13,12 +13,15 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Security.Principal;
+using FlyDisk.Engine;
 
 namespace FlyDisk.Rescue
 {
     internal static class Program
     {
         private const string Version = "0.9.0-beta";
+        private const string JournalRiskOverrideFlag = "--journal-risk-override";
+        private const string JournalRiskOverrideToken = "OVERRIDE-JOURNAL-RISK";
 
         private static int Main(string[] args)
         {
@@ -54,10 +57,11 @@ namespace FlyDisk.Rescue
 
             if (HasFlag(args, "--status")) return ShowStatus();
             if (HasFlag(args, "--cleanup")) return CmdCleanup(HasFlag(args, "--yes"));
-            if (HasFlag(args, "--restore")) return CmdRestore(HasFlag(args, "--yes"));
-            if (HasFlag(args, "--online")) return CmdOnline(GetValue(args, "--online"), HasFlag(args, "--yes"));
-            if (HasFlag(args, "--check")) return CmdCheck(GetValue(args, "--check"));
-            if (HasFlag(args, "--repair")) return CmdRepair(GetValue(args, "--repair"), HasFlag(args, "--deep"), HasFlag(args, "--yes"));
+            bool journalRiskOverride = HasFlag(args, JournalRiskOverrideFlag);
+            if (HasFlag(args, "--restore")) return CmdRestore(HasFlag(args, "--yes"), journalRiskOverride);
+            if (HasFlag(args, "--online")) return CmdOnline(GetValue(args, "--online"), HasFlag(args, "--yes"), journalRiskOverride);
+            if (HasFlag(args, "--check")) return CmdCheck(GetValue(args, "--check"), journalRiskOverride);
+            if (HasFlag(args, "--repair")) return CmdRepair(GetValue(args, "--repair"), HasFlag(args, "--deep"), HasFlag(args, "--yes"), journalRiskOverride);
 
             Console.Error.WriteLine("未知参数。使用 --help 查看用法。");
             return 2;
@@ -70,12 +74,12 @@ namespace FlyDisk.Rescue
             Console.WriteLine("用法：");
             Console.WriteLine("  FlyDisk.Rescue.exe                         交互式菜单（双击默认）");
             Console.WriteLine("  FlyDisk.Rescue.exe --status                只读状态：进程/磁盘/联机状态/iSCSI/日志/L2");
-            Console.WriteLine("  FlyDisk.Rescue.exe --restore [--yes]       清理 FlyDisk iSCSI 残留并联机历史目标盘");
+            Console.WriteLine("  FlyDisk.Rescue.exe --restore [--yes] [--journal-risk-override]       清理 FlyDisk iSCSI 残留并联机历史目标盘");
             Console.WriteLine("  FlyDisk.Rescue.exe --cleanup [--yes]       仅清理 FlyDisk iSCSI 残留会话/门户");
-            Console.WriteLine("  FlyDisk.Rescue.exe --online <磁盘号> [--yes] 联机指定磁盘（持久联机）");
+            Console.WriteLine("  FlyDisk.Rescue.exe --online <磁盘号> [--yes] [--journal-risk-override] 联机指定磁盘（持久联机）");
             Console.WriteLine("  FlyDisk.Rescue.exe --show-commands <盘符>  显示可复制的检查/修复命令");
-            Console.WriteLine("  FlyDisk.Rescue.exe --check <盘符>          fsutil 脏标志 + chkdsk /scan（只读检查）");
-            Console.WriteLine("  FlyDisk.Rescue.exe --repair <盘符> [--deep] [--yes]  运行 chkdsk /f（--deep 用 /r）");
+            Console.WriteLine("  FlyDisk.Rescue.exe --check <盘符> [--journal-risk-override]  fsutil 脏标志 + chkdsk /scan（只读检查）");
+            Console.WriteLine("  FlyDisk.Rescue.exe --repair <盘符> [--deep] [--yes] [--journal-risk-override]  运行 chkdsk /f（--deep 用 /r）");
             Console.WriteLine("  FlyDisk.Rescue.exe --self-test             非管理员也可运行的内部自检");
             Console.WriteLine();
             Console.WriteLine("安全约束：");
@@ -83,6 +87,11 @@ namespace FlyDisk.Rescue
             Console.WriteLine("  * 不修改 wb.journal / cache.dat / index.bin / config.json / state.json；");
             Console.WriteLine("  * 只清理 FlyDisk 配置 IQN 对应的 iSCSI 会话与门户，不碰其它 iSCSI 目标；");
             Console.WriteLine("  * chkdsk /f 与 /r 必须显式确认，拒绝对系统盘运行；建议先 --check。");
+            Console.WriteLine();
+            Console.WriteLine("写回日志安全门（--restore / --online / --check / --repair 共用）：");
+            Console.WriteLine("  * 发现非空、损坏、截断或状态未知的 wb.journal 时退出码 3，拒绝改盘；普通 --yes 不会绕过；");
+            Console.WriteLine($"  * 只有单独加 {JournalRiskOverrideFlag} 并在终端准确键入确认词 {JournalRiskOverrideToken} 才可越障；拒绝或输错退出码 1；");
+            Console.WriteLine("  * 请优先启动 FlyDisk 走 T6 日志重放/确认流程；--status 只读分类，--cleanup 不碰磁盘或日志故不设此门。");
             Console.WriteLine();
             Console.WriteLine($"日志：{RescueSettings.RescueLogPath}");
         }
@@ -94,6 +103,54 @@ namespace FlyDisk.Rescue
             {
                 if (!condition) throw new Exception($"self-test 失败：{name}");
                 checks++;
+            }
+
+            uint CrcUpdate(uint crc, byte[] data, int offset, int count)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    crc ^= data[offset + i];
+                    for (int bit = 0; bit < 8; bit++)
+                        crc = (crc & 1) != 0 ? 0xEDB88320u ^ (crc >> 1) : crc >> 1;
+                }
+                return crc;
+            }
+
+            byte[] BuildJournalHeader()
+            {
+                var h = new byte[64];
+                System.Text.Encoding.ASCII.GetBytes("FDWB").CopyTo(h, 0);
+                BitConverter.GetBytes(2).CopyTo(h, 4);
+                BitConverter.GetBytes(4096).CopyTo(h, 8);
+                BitConverter.GetBytes(64L * 1024 * 1024).CopyTo(h, 12);
+                BitConverter.GetBytes(64).CopyTo(h, 20);
+                BitConverter.GetBytes(123456L).CopyTo(h, 24);
+                BitConverter.GetBytes(512).CopyTo(h, 32);
+                BitConverter.GetBytes(999L).CopyTo(h, 40);
+                return h;
+            }
+
+            byte[] BuildJournalRecord(int firstBlock, int blockCount, int blockSize, byte fill)
+            {
+                int dataLength = checked(blockCount * blockSize);
+                var r = new byte[24 + dataLength];
+                BitConverter.GetBytes((long)firstBlock).CopyTo(r, 0);
+                BitConverter.GetBytes(blockCount).CopyTo(r, 8);
+                BitConverter.GetBytes(dataLength).CopyTo(r, 12);
+                var data = new byte[dataLength];
+                for (int i = 0; i < data.Length; i++) data[i] = (byte)(fill + i);
+                uint crc = CrcUpdate(0xFFFFFFFFu, r, 0, 16);
+                crc = CrcUpdate(crc, data, 0, data.Length);
+                BitConverter.GetBytes(~crc).CopyTo(r, 16);
+                data.CopyTo(r, 24);
+                return r;
+            }
+
+            RescueCacheScan OneJournalScan(string path, long length)
+            {
+                var scan = new RescueCacheScan();
+                scan.Journals.Add(new RescueJournalInfo { Path = path, Length = length, LastWriteTime = DateTime.Now });
+                return scan;
             }
 
             string iqn = RescueSettings.DefaultTargetIqn;
@@ -136,6 +193,68 @@ namespace FlyDisk.Rescue
             Check(settings.KnownIdentities.Contains("Model|SN5"), "state snapshot identity");
             Check(settings.CacheVolumes.Contains("F:\\"), "state cache volume");
             Check(warnings.Count == 0, "state parse warnings");
+
+            string tempRoot = Path.Combine(Path.GetTempPath(), "FlyDiskRescueSelfTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempRoot);
+            try
+            {
+                byte[] header = BuildJournalHeader();
+                string emptyPath = Path.Combine(tempRoot, "empty.journal");
+                File.WriteAllBytes(emptyPath, header);
+                JournalTrustInfo empty = JournalTrustProbe.Inspect(emptyPath);
+                Check(empty.Exists && empty.HeaderValid && empty.HeaderSize == 64 && empty.Version == 2 && empty.RecordCount == 0 && !empty.TailCorrupt && !empty.RequiresAttention, "journal probe valid empty v2 header");
+                Check(!JournalTrustProbe.Inspect(Path.Combine(tempRoot, "absent.journal")).Exists, "journal probe absent");
+                RescueJournalGateResult cleanGate = RescueJournalGate.Evaluate(OneJournalScan(emptyPath, empty.Length));
+                Check(!cleanGate.IsBlocked && cleanGate.BlockedCount == 0 && cleanGate.Items.Count == 1, "journal gate allows valid empty header");
+
+                byte[] record = BuildJournalRecord(10, 2, 4096, 0x5A);
+                var withRecord = new byte[header.Length + record.Length];
+                Array.Copy(header, 0, withRecord, 0, header.Length);
+                Array.Copy(record, 0, withRecord, header.Length, record.Length);
+                string recordPath = Path.Combine(tempRoot, "one-record.journal");
+                File.WriteAllBytes(recordPath, withRecord);
+                JournalTrustInfo one = JournalTrustProbe.Inspect(recordPath);
+                Check(one.HeaderValid && !one.TailCorrupt && one.RecordCount == 1 && one.BlockCount == 2 && one.FirstBlock == 10 && one.LastBlock == 11 && one.RequiresAttention, "journal probe valid one-record");
+                RescueJournalGateResult oneGate = RescueJournalGate.Evaluate(OneJournalScan(recordPath, one.Length));
+                Check(oneGate.IsBlocked && oneGate.BlockedCount == 1 && oneGate.Items[0].Reason.Contains("1 条有效记录 / 2 块"), "journal gate blocks nonempty record");
+
+                var badCrc = (byte[])withRecord.Clone(); badCrc[^1] ^= 0xFF;
+                string badCrcPath = Path.Combine(tempRoot, "crc-mismatch.journal");
+                File.WriteAllBytes(badCrcPath, badCrc);
+                JournalTrustInfo crcInfo = JournalTrustProbe.Inspect(badCrcPath);
+                Check(crcInfo.HeaderValid && crcInfo.TailCorrupt && crcInfo.TailReason == "crc-mismatch" && crcInfo.RequiresAttention, "journal probe crc mismatch");
+                Check(RescueJournalGate.Evaluate(OneJournalScan(badCrcPath, crcInfo.Length)).IsBlocked, "journal gate blocks crc mismatch");
+
+                var truncated = new byte[withRecord.Length - 1];
+                Array.Copy(withRecord, truncated, truncated.Length);
+                string truncPath = Path.Combine(tempRoot, "truncated.journal");
+                File.WriteAllBytes(truncPath, truncated);
+                JournalTrustInfo truncInfo = JournalTrustProbe.Inspect(truncPath);
+                Check(truncInfo.HeaderValid && truncInfo.TailCorrupt && truncInfo.TailReason == "truncated-record" && truncInfo.RequiresAttention, "journal probe truncated record");
+                Check(RescueJournalGate.Evaluate(OneJournalScan(truncPath, truncInfo.Length)).IsBlocked, "journal gate blocks truncated record");
+
+                string badHeaderPath = Path.Combine(tempRoot, "bad-header.journal");
+                var badHeaderBytes = new byte[65]; Array.Fill(badHeaderBytes, (byte)0x41);
+                File.WriteAllBytes(badHeaderPath, badHeaderBytes);
+                JournalTrustInfo badHead = JournalTrustProbe.Inspect(badHeaderPath);
+                Check(badHead.Exists && !badHead.HeaderValid && badHead.Error == "bad-magic" && badHead.RequiresAttention, "journal probe corrupt header");
+                RescueJournalGateResult badGate = RescueJournalGate.Evaluate(OneJournalScan(badHeaderPath, badHead.Length));
+                Check(badGate.IsBlocked && badGate.BlockedCount == 1 && badGate.Items[0].Reason.Contains("损坏"), "journal gate blocks corrupt header");
+
+                var warningScan = new RescueCacheScan(); warningScan.Warnings.Add("模拟扫描失败");
+                Check(RescueJournalGate.Evaluate(warningScan).IsBlocked, "journal gate blocks scan warning unknown");
+                var inconsistentScan = new RescueCacheScan(); inconsistentScan.NonEmptyJournalCount = 1;
+                Check(RescueJournalGate.Evaluate(inconsistentScan).IsBlocked, "journal gate blocks inconsistent nonempty count");
+                var vanishedScan = new RescueCacheScan(); vanishedScan.NonEmptyJournalCount = 1;
+                vanishedScan.Journals.Add(new RescueJournalInfo { Path = Path.Combine(tempRoot, "vanished.journal"), Length = 100, LastWriteTime = DateTime.Now });
+                RescueJournalGateResult vanishedGate = RescueJournalGate.Evaluate(vanishedScan);
+                Check(vanishedGate.IsBlocked && !vanishedGate.Items[0].Trust.Exists, "journal gate blocks vanished journal");
+                Check(HasFlag(new[] { "--journal-risk-override" }, JournalRiskOverrideFlag) && JournalRiskOverrideToken == "OVERRIDE-JOURNAL-RISK", "journal override flag and token");
+            }
+            finally
+            {
+                try { Directory.Delete(tempRoot, true); } catch { }
+            }
 
             Console.WriteLine($"self-test passed ({checks} checks)");
             return 0;
@@ -300,6 +419,7 @@ namespace FlyDisk.Rescue
             Console.WriteLine();
             Console.WriteLine("== 写回日志 / L2 缓存 ==");
             RescueCacheScan scan = settings.ScanCaches();
+            RescueJournalGateResult journalGate = RescueJournalGate.Evaluate(scan);
             Console.WriteLine($"  已扫描缓存目录 {scan.CacheDirectoryCount} 个，含 cache.dat/index.bin 的目录 {scan.CacheFileCount} 个");
             if (scan.Journals.Count == 0)
             {
@@ -307,19 +427,23 @@ namespace FlyDisk.Rescue
             }
             else
             {
-                foreach (RescueJournalInfo journal in scan.Journals)
+                foreach (RescueJournalGateItem item in journalGate.Items)
                 {
-                    string note = journal.Length > 64
-                        ? "可能含未落盘记录（本工具不会修改它）"
-                        : "空日志/仅文件头";
+                    RescueJournalInfo journal = item.Journal;
+                    string note = item.Blocked ? "阻塞：" + item.Reason : item.Reason;
                     Console.WriteLine($"  {journal.Path}  {journal.Length} 字节  修改于 {journal.LastWriteTime:yyyy-MM-dd HH:mm:ss}  {note}");
-                    if (journal.Length > 64)
+                    if (item.Blocked && item.Trust.HeaderValid)
                     {
-                        Console.WriteLine("    ! 建议先启动 FlyDisk 走日志重放/确认流程；联机或运行 chkdsk 前请确认数据风险。");
+                        Console.WriteLine("    ! 建议先启动 FlyDisk 走 T6 日志重放/确认流程；本工具不会修改它。");
                     }
                 }
+                if (journalGate.Items.Count < scan.Journals.Count)
+                    Console.WriteLine("  ! 有写回日志没有完成可信检查（见下方问题），按未知阻塞。");
             }
-            foreach (string warning in scan.Warnings) Console.WriteLine($"  ! {warning}");
+            foreach (string problem in journalGate.Problems) Console.WriteLine($"  ! {problem}");
+            Console.WriteLine(journalGate.IsBlocked
+                ? "  ! 写回日志安全门：当前阻塞（--restore/--online/--check/--repair 将退出码 3 拒绝，--yes 不绕过）"
+                : "  写回日志安全门：通过（无日志或仅有效空文件头）");
 
             Console.WriteLine();
             Console.WriteLine("== 日志文件 ==");
@@ -409,23 +533,14 @@ namespace FlyDisk.Rescue
 
         #region 恢复 / 清理 / 联机
 
-        private static int CmdRestore(bool assumeYes)
+        private static int CmdRestore(bool assumeYes, bool allowJournalRisk = false)
         {
             if (!EnsureNoFlyDiskRunning()) return 3;
 
             RescueSettings settings = RescueSettings.Load();
+            int? journalGate = EnforceJournalGate("restore", settings, allowJournalRisk);
+            if (journalGate.HasValue) return journalGate.Value;
             List<RescueDisk> disks = RescueDiskAccess.Enumerate();
-            RescueCacheScan scan = settings.ScanCaches();
-            bool nonEmptyJournal = scan.NonEmptyJournalCount > 0;
-            if (nonEmptyJournal)
-            {
-                Console.WriteLine("! 检测到可能非空的 wb.journal（写回日志）：");
-                foreach (RescueJournalInfo journal in scan.Journals.Where(j => j.Length > 64))
-                    Console.WriteLine($"    {journal.Path}  {journal.Length} 字节");
-                Console.WriteLine("  本工具不会修改或删除日志。若其中还有未落到源盘的已确认写，");
-                Console.WriteLine("  联机后直接使用磁盘/chkdsk 可能导致数据不一致；建议先启动 FlyDisk 走日志流程。");
-                Console.WriteLine();
-            }
 
             List<RescueDisk> targets = disks
                 .Where(d => d.Identity.Length > 0 && settings.KnownIdentities.Contains(d.Identity))
@@ -586,7 +701,7 @@ namespace FlyDisk.Rescue
             foreach (string message in result.Messages) Console.WriteLine($"  {message}");
         }
 
-        private static int CmdOnline(string? diskArg, bool assumeYes)
+        private static int CmdOnline(string? diskArg, bool assumeYes, bool allowJournalRisk = false)
         {
             if (!EnsureNoFlyDiskRunning()) return 3;
             if (!int.TryParse(diskArg, out int diskNumber) || diskNumber < 0)
@@ -620,6 +735,8 @@ namespace FlyDisk.Rescue
                 return 3;
             }
 
+            int? journalGate = EnforceJournalGate("online", settings, allowJournalRisk);
+            if (journalGate.HasValue) return journalGate.Value;
             if (IscsiRescue.IsServiceRunning())
             {
                 List<RescueIscsiSession> sessions = IscsiRescue.EnumerateMatchingSessions(settings.TargetIqn, out _);
@@ -672,7 +789,7 @@ namespace FlyDisk.Rescue
             return 0;
         }
 
-        private static int CmdCheck(string? driveArg)
+        private static int CmdCheck(string? driveArg, bool allowJournalRisk = false)
         {
             if (!EnsureNoFlyDiskRunning()) return 3;
             if (!NormalizeDriveLetter(driveArg, out string drive))
@@ -682,6 +799,9 @@ namespace FlyDisk.Rescue
             }
             if (!ValidateVolumeReady(drive)) return 4;
 
+            RescueSettings settings = RescueSettings.Load();
+            int? journalGate = EnforceJournalGate("check", settings, allowJournalRisk);
+            if (journalGate.HasValue) return journalGate.Value;
             Console.WriteLine($"正在检查卷 {drive}（只读）…");
             ToolResult fs = RunTool("fsutil.exe", $"dirty query {drive}", 5000);
             if (fs.Started && !fs.TimedOut)
@@ -701,7 +821,7 @@ namespace FlyDisk.Rescue
             return chk.Started && !chk.TimedOut ? chk.ExitCode : 1;
         }
 
-        private static int CmdRepair(string? driveArg, bool deep, bool assumeYes)
+        private static int CmdRepair(string? driveArg, bool deep, bool assumeYes, bool allowJournalRisk = false)
         {
             if (!EnsureNoFlyDiskRunning()) return 3;
             if (!NormalizeDriveLetter(driveArg, out string drive))
@@ -717,12 +837,8 @@ namespace FlyDisk.Rescue
             if (!ValidateVolumeReady(drive)) return 4;
 
             RescueSettings settings = RescueSettings.Load();
-            RescueCacheScan scan = settings.ScanCaches();
-            if (scan.NonEmptyJournalCount > 0)
-            {
-                Console.WriteLine("! 检测到可能非空的 wb.journal：运行 chkdsk 可能使源盘与该日志进一步不一致。");
-                Console.WriteLine("  建议先启动 FlyDisk 处理写回日志，并自行确认数据风险。");
-            }
+            int? journalGate = EnforceJournalGate("repair", settings, allowJournalRisk);
+            if (journalGate.HasValue) return journalGate.Value;
 
             string args = deep ? $"{drive} /r" : $"{drive} /f";
             Console.WriteLine($"即将运行：chkdsk {args}");
@@ -786,6 +902,55 @@ namespace FlyDisk.Rescue
         #endregion
 
         #region 通用辅助
+
+        /// <summary>
+        /// 在任何联机、清理残留、chkdsk 等动作之前统一检查写回日志可信分类。
+        /// 返回 null = 放行；3 = fail-closed 拒绝（未改盘）；1 = 用户已显式给越障标志但确认词不符（未改盘）。
+        /// </summary>
+        private static int? EnforceJournalGate(string operation, RescueSettings settings, bool allowOverride)
+        {
+            RescueCacheScan scan = settings.ScanCaches();
+            RescueJournalGateResult gate = RescueJournalGate.Evaluate(scan);
+            Console.WriteLine();
+            Console.WriteLine($"写回日志安全检查（{operation}）：发现 {gate.Items.Count} 个 wb.journal，阻塞 {gate.BlockedCount} 项，扫描问题 {gate.Problems.Count} 项。");
+            foreach (RescueJournalGateItem item in gate.Items)
+            {
+                Console.WriteLine($"  {(item.Blocked ? "BLOCK" : "OK")}  {item.Journal.Path}  {item.Journal.Length} 字节  {item.Reason}");
+                if (item.Blocked && item.Trust.HeaderValid)
+                    Console.WriteLine("    请先正常启动 FlyDisk 处理 T6 写回日志；不要在这里跳过已确认写的恢复。");
+            }
+            foreach (string problem in gate.Problems) Console.WriteLine("  ! " + problem);
+            if (!gate.IsBlocked)
+            {
+                Console.WriteLine("  通过：未发现 wb.journal，或所有日志都是有效的空文件头。");
+                return null;
+            }
+
+            Console.WriteLine("拒绝继续：发现非空/损坏/未知的写回日志。请先正常启动 FlyDisk 走 T6 重放或确认流程。");
+            Console.WriteLine("  本命令到此结束，未修改磁盘或日志；普通 --yes 不会绕过此安全门。");
+            RescueLog.Write($"{operation}: journal gate BLOCKED; overrideRequested={allowOverride}; blocked={gate.BlockedCount}; problems={gate.Problems.Count}; {gate.AuditText()}");
+            if (!allowOverride)
+            {
+                Console.WriteLine($"  如已确认数据丢失风险并确实要跳过安全检查，可额外加 {JournalRiskOverrideFlag}，还需在终端输入确认词 {JournalRiskOverrideToken}。");
+                return 3;
+            }
+
+            Console.WriteLine();
+            Console.WriteLine($"!! 已指定 {JournalRiskOverrideFlag}：这将绕开写回日志数据安全门。");
+            Console.WriteLine("!! 只有在已备份、且能接受未落盘已确认写丢失时才继续。");
+            Console.WriteLine($"请在终端准确键入确认词（不是 y/yes）：{JournalRiskOverrideToken}");
+            Console.Write("确认词（直接回车取消）：");
+            string? typed = Console.ReadLine();
+            if (!string.Equals((typed ?? string.Empty).Trim(), JournalRiskOverrideToken, StringComparison.Ordinal))
+            {
+                Console.WriteLine("确认词不匹配或输入已结束，已取消；未改盘。");
+                RescueLog.Write($"{operation}: journal gate OVERRIDE DECLINED; blocked={gate.BlockedCount}; problems={gate.Problems.Count}; {gate.AuditText()}");
+                return 1;
+            }
+            RescueLog.Write($"{operation}: journal gate OVERRIDE ACCEPTED - explicit user risk confirmation; blocked={gate.BlockedCount}; problems={gate.Problems.Count}; {gate.AuditText()}");
+            Console.WriteLine("已接受显式越障并写入 rescue.log 审计；继续执行原命令（其它确认照旧）。");
+            return null;
+        }
 
         private static bool IsAdmin()
         {
