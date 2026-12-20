@@ -250,53 +250,92 @@ namespace FlyDisk.Engine
                 return VolumeMembership.Failed;
             }
 
-            // 一块盘可能有多个 extent；给 8 个的余量（每个 extent 24 字节）。
-            var buffer = new byte[8 + 24 * 8];
-            if (!DeviceIoControl(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-                    IntPtr.Zero, 0, buffer, buffer.Length, out int returned, IntPtr.Zero))
+            // FD-084：extent 数不设 8 个的假上限。首次给 8 个余量；ERROR_MORE_DATA 时按头中的
+            // NumberOfDiskExtents 只重试一次，并用头里声明的数量校验真正返回的字节数。
+            VolumeExtentIoctl ioctl = buffer =>
             {
-                int ioctlError = Marshal.GetLastWin32Error();
-                failure = Locale.T("occupy.err.volumeExtent", volumePath, ioctlError);
-                notes.Add($"{volumePath}：IOCTL 失败，错误码 {ioctlError}");
-                return VolumeMembership.Failed;
-            }
-
-            if (returned < 8)
-            {
-                failure = Locale.T("occupy.err.volumeExtentTruncated", volumePath, 0, returned);
-                notes.Add($"{volumePath}：IOCTL 返回长度 {returned}，不足 8 字节");
-                return VolumeMembership.Failed;
-            }
-
-            uint count = BitConverter.ToUInt32(buffer, 0);
-            var found = new List<uint>();
-            long required = 8L + (long)count * 24L;
-            if (required > returned || required > buffer.Length)
-            {
-                // 声明的 extent 数超出实际返回的字节数：若就此 break，后面的盘号会被漏读，
-                // 于是「目标盘上的卷」可能被误判为「不属于目标盘」。这是查询失败，不是 NoMatch。
-                failure = Locale.T("occupy.err.volumeExtentTruncated", volumePath, count, returned);
-                notes.Add($"{volumePath}：IOCTL 声明 {count} 个 extent，但只返回 {returned} 字节（截断）");
-                return VolumeMembership.Failed;
-            }
-
-            for (int i = 0; i < count; i++)
-            {
-                // DISK_EXTENT 的字段顺序是 **DiskNumber 在最前**，之后才是 StartingOffset / ExtentLength：
-                //   ULONG DiskNumber (0) | 4 字节对齐填充 | LARGE_INTEGER StartingOffset (8) | LARGE_INTEGER ExtentLength (16)
-                // 每个 extent 占 24 字节。之前误按"偏移/长度/盘号"解析，读到的是 ExtentLength 的低 32 位，永远匹配不上。
-                int offset = 8 + i * 24;
-                found.Add(BitConverter.ToUInt32(buffer, offset));
-            }
-
-            bool matches = found.Contains((uint)diskNumber);
-            notes.Add($"{volumePath}：IOCTL 返回 {returned} 字节，extent 数 {count}，盘号 [{string.Join(",", found)}]"
-                      + (matches ? " ← 命中" : string.Empty));
+                bool ok = DeviceIoControl(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                    IntPtr.Zero, 0, buffer, buffer.Length, out int returned, IntPtr.Zero);
+                return (ok, returned, ok ? 0 : Marshal.GetLastWin32Error());
+            };
+            uint[]? found = ReadVolumeDiskNumbers(ioctl, volumePath, notes, out failure);
+            if (found == null) return VolumeMembership.Failed;
+            bool matches = Array.IndexOf(found, (uint)diskNumber) >= 0;
+            notes.Add($"{volumePath}：" + (matches ? $"命中目标盘 {diskNumber}" : $"不属于目标盘 {diskNumber}"));
             return matches ? VolumeMembership.Match : VolumeMembership.NoMatch;
         }
 
+        internal delegate (bool Ok, int Returned, int Error) VolumeExtentIoctl(byte[] buffer);
+
+        internal const int VolumeExtentHeaderBytes = 8;
+        internal const int VolumeExtentEntryBytes = 24;
+        internal const int MaxVolumeExtents = 4096;
+        private const int ERROR_MORE_DATA = 234;
+
         /// <summary>
-        /// 卷 → 给人看的根路径（`E:\`）。没有挂载点时退回卷 GUID 路径 `\\?\Volume{…}\`，
+        /// FD-084：读取一个卷的全部磁盘 extent 盘号。首次缓冲 8 个 extent；若 IOCTL 返回
+        /// ERROR_MORE_DATA，按返回头声明的 NumberOfDiskExtents 重新分配并只重试一次（上限 4096）。
+        /// 任何截断、越界、非法计数都返回 null + failure，不能把未知卷当成不属于目标盘。
+        /// </summary>
+        internal static uint[]? ReadVolumeDiskNumbers(VolumeExtentIoctl ioctl, string volumePath,
+            List<string> notes, out string? failure)
+        {
+            failure = null;
+            byte[] buffer = new byte[VolumeExtentHeaderBytes + VolumeExtentEntryBytes * 8];
+            (bool Ok, int Returned, int Error) call = ioctl(buffer);
+            // ERROR_MORE_DATA 时 lpBytesReturned 不保证包含头（有的实现返回 0）；失败时也读输出头，
+            // 若驱动连头都没写则 NumberOfDiskExtents 为 0，下面的边界检查会有界失败，不会误读。
+            if (!call.Ok && call.Error == ERROR_MORE_DATA)
+            {
+                uint declared = BitConverter.ToUInt32(buffer, 0);
+                long need = VolumeExtentHeaderBytes + (long)declared * VolumeExtentEntryBytes;
+                if (declared > 0 && declared <= MaxVolumeExtents && need > buffer.Length && need <= int.MaxValue)
+                {
+                    buffer = new byte[(int)need];
+                    call = ioctl(buffer);
+                }
+                else
+                {
+                    notes.Add($"{volumePath}：ERROR_MORE_DATA 声明的 extent 数 {declared} 无法安全扩展（上限 {MaxVolumeExtents}）");
+                }
+            }
+            if (!call.Ok)
+            {
+                failure = Locale.T("occupy.err.volumeExtent", volumePath, call.Error);
+                notes.Add($"{volumePath}：IOCTL 失败，错误码 {call.Error}");
+                return null;
+            }
+            if (call.Returned < VolumeExtentHeaderBytes || call.Returned > buffer.Length)
+            {
+                failure = Locale.T("occupy.err.volumeExtentTruncated", volumePath, 0, call.Returned);
+                notes.Add($"{volumePath}：IOCTL 返回长度 {call.Returned}，不合法的头长度");
+                return null;
+            }
+            uint count = BitConverter.ToUInt32(buffer, 0);
+            long required = VolumeExtentHeaderBytes + (long)count * VolumeExtentEntryBytes;
+            if (required > call.Returned || required > buffer.Length)
+            {
+                // 声明的 extent 数超出实际返回的字节数：若就此 break，后面的盘号会被漏读，
+                // 于是「目标盘上的卷」可能被误判为「不属于目标盘」。这是查询失败，不是 NoMatch。
+                failure = Locale.T("occupy.err.volumeExtentTruncated", volumePath, count, call.Returned);
+                notes.Add($"{volumePath}：IOCTL 声明 {count} 个 extent，但只返回 {call.Returned} 字节（截断）");
+                return null;
+            }
+            var found = new uint[count];
+            for (int i = 0; i < found.Length; i++)
+            {
+                // DISK_EXTENT 的字段顺序是 **DiskNumber 在最前**，之后才是 StartingOffset / ExtentLength：
+                //   ULONG DiskNumber (0) | 4 字节对齐填充 | LARGE_INTEGER StartingOffset (8) | LARGE_INTEGER ExtentLength (16)
+                // 每个 extent 占 24 字节。
+                int offset = VolumeExtentHeaderBytes + i * VolumeExtentEntryBytes;
+                found[i] = BitConverter.ToUInt32(buffer, offset);
+            }
+            notes.Add($"{volumePath}：IOCTL 返回 {call.Returned} 字节，extent 数 {count}，盘号 [{string.Join(",", found)}]");
+            return found;
+        }
+
+        /// <summary>
+        /// 卷 → 给人看的根路径（`E:\`）。没有挂载点时退回卷 GUID 路径 `\\?\Volume{…}\`,
         /// 这样结果里仍然能看出"打开的是哪个卷"。
         /// </summary>
         private static string GetDisplayRoot(string volumePath)
