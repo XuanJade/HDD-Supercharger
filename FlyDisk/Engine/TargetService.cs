@@ -1851,7 +1851,9 @@ namespace FlyDisk.Engine
                 // 克隆盘与源盘**在探测之前**就跳过：源盘被本程序独占、探也探不到；克隆盘更不该
                 // 每 2 秒被打开一次——它正是停止时要登出的那块设备，任何裸盘句柄都可能让登出失败。
                 var skip = new HashSet<int>(cloneSnap.DiskNumbers) { device.DiskNumber };
-                foreach (PhysicalDiskInfo other in ScanProbedDisks(skip))
+                // FD-066：这是每 2 秒一拍的双写守卫，刻意沿用 0..31：启动期的系统盘号枚举
+                // 会为每块盘短暂打开零访问句柄，不能在这里反复打开待登出的克隆盘。
+                foreach (PhysicalDiskInfo other in ScanProbedDisks(skip, includePresentDiskNumbers: false))
                 {
                     if (!other.IsOnline) continue;
                     if (!string.Equals(PhysicalDiskHandle.DescribeIdentity(other), identity,
@@ -2037,7 +2039,7 @@ namespace FlyDisk.Engine
 
         #region 克隆盘检查（诊断）
 
-        /// <summary>探测盘号的扫描上限。盘号只是枚举顺序，实际机器极少超过 8；多扫几个的代价可以忽略</summary>
+        /// <summary>旧扫描范围 0..31；FD-066 起它只是保底，不再假设实际盘号必小于它。</summary>
         private const int MaxProbedDiskNumber = 32;
 
         /// <summary>
@@ -2337,10 +2339,33 @@ namespace FlyDisk.Engine
         /// <paramref name="skip"/> 里的盘号**不会被打开**。运行期守卫用它跳过源盘与克隆盘：
         /// 克隆盘是停止时要登出的那块设备，守卫每 2 秒开它一次就可能让登出返回 0xEFFF0040（设备忙）。
         /// </summary>
-        private static List<PhysicalDiskInfo> ScanProbedDisks(HashSet<int>? skip = null)
+        /// <summary>FD-066：0..31 保底，加上系统实际存在的盘号（可大于等于 32），去重并排序。</summary>
+        internal static List<int> MergeProbedDiskNumbers(IEnumerable<int>? systemDiskNumbers)
         {
+            var numbers = new HashSet<int>();
+            for (int n = 0; n < MaxProbedDiskNumber; n++) numbers.Add(n);
+            if (systemDiskNumbers != null)
+                foreach (int n in systemDiskNumbers)
+                    if (n >= 0) numbers.Add(n);
+            var ordered = new List<int>(numbers);
+            ordered.Sort();
+            return ordered;
+        }
+
+        private static List<PhysicalDiskInfo> ScanProbedDisks(HashSet<int>? skip = null, bool includePresentDiskNumbers = true)
+        {
+            int[] systemNumbers = Array.Empty<int>();
+            if (includePresentDiskNumbers)
+            {
+                // FD-066：盘号是系统分配的，不是 0..31 的稠密顺序。只枚举盘号（零访问、
+                // 逐句柄关闭），具体每块盘能否被独占仍由下面的 Probe 决定。
+                (systemNumbers, string? enumError) = PhysicalDiskNumberEnumerator.EnumeratePresentDisks();
+                if (enumError != null)
+                    LogService.DebugFile($"盘号枚举不完整（仍将扫描已得到的实际盘号与 0..31）：{enumError}");
+            }
+
             var disks = new List<PhysicalDiskInfo>();
-            for (int n = 0; n < MaxProbedDiskNumber; n++)
+            foreach (int n in MergeProbedDiskNumbers(systemNumbers))
             {
                 if (skip != null && skip.Contains(n)) continue;
                 try
