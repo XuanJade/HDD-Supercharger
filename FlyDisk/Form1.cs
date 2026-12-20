@@ -657,6 +657,7 @@ namespace FlyDisk
                 {
                     _config.L2Disks = entries.Select(e => e.Clone()).ToList();
                     StateService.CaptureSnapshots(_config, _state);
+                    JournalLocator.PopulateRuntimeVolumes(_config, _state);
                     if (!ConfigService.Save(_config, out string saveError)) return saveError;
                     StateService.Save(_state, out _);
                     return null;

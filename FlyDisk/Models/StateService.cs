@@ -16,9 +16,11 @@
 // along with FlyDisk.  If not, see <https://www.gnu.org/licenses/>.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using FlyDisk.Engine;
 
 namespace FlyDisk.Models
 {
@@ -115,18 +117,80 @@ namespace FlyDisk.Models
         /// <summary>把配置条目里的派生数据回写到状态（保存 state.json 之前调用）</summary>
         public static void CaptureSnapshots(DiskConfig config, AppState state)
         {
-            state.L2DiskSnapshots.Clear();
+            // FD-003：已从配置移除的旧条目，只要它的写回日志还在/无法确认已空，
+            // 就必须保留身份与缓存卷快照，否则下次启动找不到日志，已确认写会静默丢失。
+            // 历史快照只在日志明确处理后再回收；正常条目仍按本次配置覆盖。
+            var keep = new List<L2DiskSnapshot>();
             foreach (L2DiskConfig entry in config.L2Disks)
             {
                 if (string.IsNullOrEmpty(entry.DiskIdentity)) continue;
                 if (entry.OwnerHash == 0 && entry.BytesPerSector <= 0) continue;
-                state.L2DiskSnapshots.Add(new L2DiskSnapshot
+                keep.Add(new L2DiskSnapshot
                 {
                     DiskIdentity = entry.DiskIdentity,
                     OwnerHash = entry.OwnerHash,
                     BytesPerSector = entry.BytesPerSector,
                     CacheVolume = entry.CacheVolume
                 });
+            }
+            foreach (L2DiskSnapshot previous in state.L2DiskSnapshots)
+            {
+                if (previous == null || string.IsNullOrEmpty(previous.DiskIdentity)) continue;
+                if (previous.OwnerHash == 0 && previous.BytesPerSector <= 0) continue;
+                if (keep.Exists(s => string.Equals(s.DiskIdentity, previous.DiskIdentity, StringComparison.Ordinal))) continue;
+                if (MayStillOwnPendingJournal(previous, config)) keep.Add(previous.Clone());
+            }
+            state.L2DiskSnapshots.Clear();
+            state.L2DiskSnapshots.AddRange(keep);
+        }
+
+        /// <summary>
+        /// 旧快照是否还需要保留：按运行期已知目录/标准缓存目录检查待处理日志，
+        /// 只有明确确认没有待处理日志才返回 false；目录不可达或探测异常按“仍需保留”处理。
+        /// </summary>
+        private static bool MayStillOwnPendingJournal(L2DiskSnapshot snapshot, DiskConfig config)
+        {
+            try
+            {
+                if (config.RuntimeJournalCacheDirectories != null)
+                {
+                    foreach (string directory in config.RuntimeJournalCacheDirectories)
+                    {
+                        if (!string.IsNullOrWhiteSpace(directory) && HasPendingJournalAt(directory)) return true;
+                    }
+                }
+
+                if (snapshot.OwnerHash == 0 || string.IsNullOrWhiteSpace(snapshot.CacheVolume)) return false;
+                string volumeRoot;
+                try { volumeRoot = SsdCacheService.NormalizeVolumeRoot(snapshot.CacheVolume); }
+                catch { return true; }
+                // 整卷离线/尚未挂载时无法确认日志为空：保留快照，等日志处理明确后再回收。
+                if (!Directory.Exists(volumeRoot)) return true;
+                string cacheDirectory;
+                try { cacheDirectory = SsdCacheService.GetDiskCacheDirectory(snapshot.CacheVolume, snapshot.OwnerHash); }
+                catch { return true; }
+                return HasPendingJournalAt(cacheDirectory);
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static bool HasPendingJournalAt(string directory)
+        {
+            try
+            {
+                try { File.GetAttributes(directory); }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return false; }
+                string journal = Path.Combine(directory, WriteBackJournal.FileName);
+                try { File.GetAttributes(journal); }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return false; }
+                return WriteBackJournal.Inspect(journal).RequiresAttention;
+            }
+            catch
+            {
+                return true;
             }
         }
 

@@ -50,6 +50,87 @@ namespace FlyDisk
         }
 
         /// <summary>
+        /// FD-003：删除 L2 条目 / 清空缓存前，必须先确认目录里没有尚未处理的写回日志。
+        /// 非空记录、损坏的头、坏尾都算待处理；只有“确认不存在目录”或“文件不存在”才算无日志。
+        /// 探测异常一律按待处理处理（fail-closed），不得静默丢掉日志定位。
+        /// </summary>
+        public static bool HasPendingWriteBackJournal(string directory, out string detail)
+        {
+            detail = string.Empty;
+            if (string.IsNullOrWhiteSpace(directory)) return false;
+
+            try
+            {
+                // File.Exists/Directory.Exists 对权限错误也返回 false：这里用 GetAttributes 区分“确实不存在”与“无法确认”。
+                try
+                {
+                    File.GetAttributes(directory);
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    detail = Locale.T("l2m.journalPendingUnreadable") + " (" + ex.Message + ")";
+                    return true;
+                }
+
+                string journalPath = Path.Combine(directory, WriteBackJournal.FileName);
+                try
+                {
+                    File.GetAttributes(journalPath);
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    detail = Locale.T("l2m.journalPendingUnreadable") + " (" + ex.Message + ")";
+                    return true;
+                }
+
+                JournalInspection inspection = WriteBackJournal.Inspect(journalPath);
+                if (!inspection.RequiresAttention) return false;
+
+                detail = inspection.BlockCount > 0
+                    ? Locale.T("l2m.journalPendingBlocks", inspection.BlockCount)
+                    : Locale.T("l2m.journalPendingUnreadable");
+                if (inspection.BlockCount <= 0 && !string.IsNullOrWhiteSpace(inspection.TailReason))
+                    detail += " (" + inspection.TailReason + ")";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                detail = Locale.T("l2m.journalPendingUnreadable") + " (" + ex.Message + ")";
+                return true;
+            }
+        }
+
+        /// <summary>FD-003：纯检查一批待删除目录；遇到第一个待处理日志就返回 false，不删任何文件。</summary>
+        public static bool ValidatePendingDeletes(IEnumerable<string> directories,
+            out string blockedDirectory, out string detail)
+        {
+            blockedDirectory = string.Empty;
+            detail = string.Empty;
+            if (directories == null) return true;
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string directory in directories)
+            {
+                if (string.IsNullOrWhiteSpace(directory) || !seen.Add(directory)) continue;
+                if (HasPendingWriteBackJournal(directory, out string pendingDetail))
+                {
+                    blockedDirectory = directory;
+                    detail = pendingDetail;
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
         /// **清空一份缓存**（只删容器与索引；目录里若还有 <c>wb.journal</c> 则保留，目录也保留）。
         ///
         /// W8.2-1：写回日志是“已向 Windows 回过成功”的写，**任何缓存管理动作都不得删除或修改它**；
@@ -1435,9 +1516,12 @@ namespace FlyDisk
             if (view == null) return;
             Row row = view.Data;
 
+            if (row.CacheDirectory.Length > 0 && RefuseIfPendingJournal(row.CacheDirectory)) return;
             if (!Dialogs.Confirm(this, Locale.T("l2m.delete"),
                     Locale.T("l2m.deleteConfirm", Describe(row)))) return;
 
+            // 确认期间可能有日志落盘：真正移除配置/排队删除前再查一次。
+            if (row.CacheDirectory.Length > 0 && RefuseIfPendingJournal(row.CacheDirectory)) return;
             // 文件删除**延后到「确定」**：这样「取消」不会已经删掉东西
             if (row.CacheDirectory.Length > 0 && Directory.Exists(row.CacheDirectory))
             {
@@ -1466,9 +1550,11 @@ namespace FlyDisk
             Row row = view.Data;
             if (row.CacheDirectory.Length == 0 || !Directory.Exists(row.CacheDirectory)) return;
 
+            if (RefuseIfPendingJournal(row.CacheDirectory)) return;
             if (!Dialogs.Confirm(this, Locale.T("l2m.clearContent"),
                     Locale.T("l2m.clearConfirm", Describe(row)))) return;
 
+            if (RefuseIfPendingJournal(row.CacheDirectory)) return;
             L2CacheInfo cache = SsdCacheService.DescribeL2Cache(row.CacheDirectory, _config);
             if (!L2Manage.TryClear(cache, out string error))
             {
@@ -1633,6 +1719,14 @@ namespace FlyDisk
             }
 
             // 删除动作在这里真正落盘（取消不会删文件）
+            // FD-003：整批预检必须在任何 TryClear 之前；有一项待处理就保持窗口与配置原样。
+            if (!L2Manage.ValidatePendingDeletes(_pendingDeletes, out string blockedDirectory,
+                    out string blockedDetail))
+            {
+                Dialogs.Notice(this, Locale.T("l2m.journalPendingBlockedTitle"),
+                    Locale.T("l2m.journalPendingBlocked", blockedDirectory, blockedDetail));
+                return;
+            }
             foreach (string dir in _pendingDeletes)
             {
                 L2CacheInfo cache = SsdCacheService.DescribeL2Cache(dir, _config);
@@ -1648,6 +1742,14 @@ namespace FlyDisk
 
             DialogResult = DialogResult.OK;
             Close();
+        }
+
+        private bool RefuseIfPendingJournal(string directory)
+        {
+            if (!L2Manage.HasPendingWriteBackJournal(directory, out string detail)) return false;
+            Dialogs.Notice(this, Locale.T("l2m.journalPendingBlockedTitle"),
+                Locale.T("l2m.journalPendingBlocked", directory, detail));
+            return true;
         }
 
         private string Describe(Row row)
