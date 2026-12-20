@@ -1113,7 +1113,13 @@ namespace FlyDisk.Engine
 
         private EngineResult ForceStopCore()
         {
-            if (!IsRunning) return EngineResult.Success;
+            if (!IsRunning)
+            {
+                // FD-064：正常停止已经进入单次 StopCore 收尾时不能谎称 ForceStop 成功并提前返回；
+                // 调用方必须等该次 Stop 完成（或是按关机宽限保留的待清理态，不允许再启动）。
+                if (IsStopping) return EngineResult.Reject(Locale.T("engine.stop.pending"));
+                return EngineResult.Success;
+            }
 
             TraceSourceDiskAttributes();
 
@@ -1455,9 +1461,22 @@ namespace FlyDisk.Engine
             Func<DrainResult, int>? drainPrompt)
         {
             if (disk == null) return null;
+            // FD-064：若用户在进入 drain 或两次重试之间已经确认跳过本轮，不再启动下一轮正常写回；
+            // 走 FD-043 的撤销内存缓冲并保留可恢复日志路径（账本由 DroppedBlocks 标脏）。
+            if (_skipStopRequested)
+            {
+                LogService.DebugFile("写回 drain：用户已跳过本轮，撤销内存缓冲（保留可恢复的写回日志，落脏账本）");
+                return disk.AbandonPendingWrites("用户选择跳过本轮（撤销内存缓冲，保留可恢复的写回日志）");
+            }
             DrainResult result = disk.DrainWrites();
             while (result.Incomplete)
             {
+                if (_skipStopRequested)
+                {
+                    LogService.DebugFile("写回 drain：本轮写回未完成且用户已跳过，撤销剩余内存缓冲（保留可恢复的写回日志，落脏账本）");
+                    result = disk.AbandonPendingWrites("用户选择跳过本轮（撤销内存缓冲，保留可恢复的写回日志）");
+                    break;
+                }
                 if (drainPrompt == null)
                 {
                     LogService.DebugFile(
@@ -1469,7 +1488,7 @@ namespace FlyDisk.Engine
 
                 // FD-048：询问放到独立工作项，生命周期锁的持有线程只等可被关机信号取消的结果；
                 // 关机信号以 choice=1（停止等待）走 FD-043 的保留写回日志 + 脏账本路径。
-                int choice = _shutdownStop.AwaitPrompt(() => drainPrompt(result));
+                int choice = _shutdownStop.AwaitPrompt(() => drainPrompt(result), skipRequested: () => _skipStopRequested);
                 if (choice == 1)
                 {
                     bool shutdownAbort = _shutdownStop.IsShutdownRequested;

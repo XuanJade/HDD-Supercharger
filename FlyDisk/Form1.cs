@@ -1519,7 +1519,8 @@ namespace FlyDisk
             _stopSkipRequested = true;
             foreach (Session session in _sessions.ToArray())
             {
-                if (session.Engine.IsRunning) session.Engine.RequestSkipStop();
+                // FD-064：StopCore 会先把 _server 置空（此时已非 IsRunning），但这次正常停止仍须收到跳过信号。
+                session.Engine.RequestSkipStop();
             }
             Log(Locale.T("main.log.stopSkipRequested"));
             RefreshStatus();

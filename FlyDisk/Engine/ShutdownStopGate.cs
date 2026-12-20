@@ -27,13 +27,14 @@ namespace FlyDisk.Engine
         /// 由 FD-043 的 AbandonPendingWrites 保留可恢复的写回日志并落脏账本）。
         /// 询问在独立工作项上执行，持锁线程不再同步回调 UI。
         /// </summary>
-        public int AwaitPrompt(Func<int> prompt, int pollMs = 20)
+        public int AwaitPrompt(Func<int> prompt, int pollMs = 20, Func<bool>? skipRequested = null)
         {
-            if (_shutdown.IsSet) return 1;
+            if (_shutdown.IsSet || (skipRequested?.Invoke() ?? false)) return 1;
             Task<int> task = Task.Run(prompt);
             while (true)
             {
-                if (_shutdown.IsSet)
+                // FD-064：用户确认「跳过本轮」与关机信号同义：停止等待该询问，走保留日志的放弃路径。
+                if (_shutdown.IsSet || (skipRequested?.Invoke() ?? false))
                 {
                     // 未被采用的询问即使以后失败，也不让异常浮出成为未观察任务异常。
                     _ = task.ContinueWith(t => _ = t.Exception, CancellationToken.None,
