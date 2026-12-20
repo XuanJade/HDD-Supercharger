@@ -9,14 +9,15 @@
 **只需要读两份**：本文件（工程约束与不变量）+ `D:\机械增压\FlyDisk_下一步工作清单与方案.md`（现状、下一步、决策点）。
 其它文档按需查 `docs/README.md`（索引），不必通读。
 
-**从工作区根目录（`D:\机械增压`）开新窗口**：先读 `D:\机械增压\AGENTS.md`（工作区地图与读取边界），再回到本文件。
+**从工作区根目录（`E:\桌面\机械增压`）开新窗口**：先读 `E:\桌面\机械增压\AGENTS.md`（工作区地图与读取边界），再回到本文件。本文中旧 `D:\机械增压` 为历史机器路径。
 **禁止递归扫描** `bin/`、`obj/`、`.vs/`、`docs/测试报告/`：前三个是生成物，最后一个是本机基准原始输出（已 git 忽略）。
 
-**当前状态（2026-12-17 更新）**
+**当前状态（2026-12-20 更新）**
 
+- **Gate 1 高优先 15 项完成（2026-12-20，静态测试 998/0，验证代码 HEAD `f17b367`）**：03 册的 FD-001～FD-004、FD-042～FD-052 全部完成并逐项提交（基线 `5bcd4f4` 起 14 个提交，新增 246 项测试）。仅高优先完成；**Gate 1 中低 32 项（FD-053～084，04 册）未开始，完整 Gate 1 验收未通过，不进入 Gate 2**。管理员真机待授权（源盘只用 `L:`、缓存盘只用 `M:` 整盘）。逐项证据与未授权真机待验见 `docs/Gate1_高优先修复执行记录_20261220.md`。
 - 分支 `feature/dual-mode`（**领先 `origin`，未推送**，见 `git log --oneline origin/feature/dual-mode..HEAD`）；**0.9.0-beta 已发布到 `hdd`（HDD-Supercharger）**：`main` 与 `feature/dual-mode` 已同步，tag `v0.9.0-beta`，发布包两套：`FlyDisk-v0.9.0-beta-win-x64.zip`（自包含）与 `FlyDisk-v0.9.0-beta-win-x64-lite.zip`（框架依赖，需 .NET 10 Desktop Runtime x64）。`origin` 未同步：`origin/feature/dual-mode` 仍在 `2451ca1`，`origin/main` 仍为 `0590664`；旧发布 tag `v0.2.0-beta` = `0247aab`。
 - **0.9.0-beta 文档面（2026-12-16）**：README / README_en 重写并换新跑分截图，新增 `docs/教程_5分钟上手.md` 与 `docs/发布说明_v0.9.0-beta.md`，`TODO.md` 按剩余事项重写，读缓存 `原理演示.html` 补 L1/L2 标签与入口，新增 `原理演示_写入.html`；`UpdateService` 的版本与仓库地址改为 `XuanJade/HDD-Supercharger`；`FlyDisk.csproj` 版本升至 `0.9.0-beta`；帮助文档修正“只支持读缓存”等旧文案。测试 593/593。
-- **静态测试 752/752 通过**（2026-12-17：原 707 项 + W8.4 CHAP/凭据 29 项 + W14 EngineHost 进程/IPC 16 项；含 W8.3 36 项、W9 紧凑分帧日志/重放与写放大方案 A、L1 方案 A、既有环境用例「缓冲排空后快路恢复」在系统内存越过 95% 水位时仍可能失败，以最新 RESULT 为准）。
+- **历史基线（2026-12-17）静态测试 752/752 通过**（原 707 项 + W8.4 CHAP/凭据 29 项 + W14 EngineHost 进程/IPC 16 项；含 W8.3 36 项、W9 紧凑分帧日志/重放与写放大方案 A、L1 方案 A、既有环境用例「缓冲排空后快路恢复」在系统内存越过 95% 水位时仍可能失败，以最新 RESULT 为准）。
 - **Gate A 已完成（2026-12-17，不写产品代码；反作弊快筛按用户指示暂缓）**：POC-0 **判死**（同 target 第二次登录 `0xEFFF003F` 被拒；双 target 同一 LUN 触发 disk 158 + **partmgr 59**，第二块盘 Offline+ReadOnly；未装 MPIO）；W11 应用级基准无收益（热读 FlyDisk 缓存 156–219 MB/s < Windows 文件缓存 666 MB/s；写/复制慢于裸盘，极速·保护最慢）；E2 判定 L1 独立价值 <10%（实测为负）→ 需出 L1/预热简化书面计划（不改默认值）；L2 RTO 5.35 GiB 占用崩溃后全量校验 43.9–95.4 s，推算 256 GiB 约 35–76 min/1 TiB 约 2.3–5.1 h → **W9 优先**；附带发现 L2 校验后直接启动触发 partmgr 59/克隆盘只读（先联机再 `TryOffline` 脱机可恢复）。记录见 `docs/GateA_低成本生死判定_记录_20261217.md`，原始数据在 `docs/测试报告/GateA/`（git 忽略）。
 - **启动兜底修复 + 启动冒烟（2026-12-17）**：`Program.Main` 改为顶层 try/catch + `Run()`；`SetUnhandledExceptionMode` / `ThreadException` / `AppDomain.UnhandledException` 提前到 `ApplicationConfiguration.Initialize()` 之后、`UIThemeHelper.Initialize()` 之前（后者在部分机器上会提前建出窗口句柄，原先必抛 `InvalidOperationException` 导致启动即崩）；`ReportCrash` 同时写 `debug-security.log`。新增仓库内 `smoke_startup.ps1`（管理员：启动真实 exe，断言窗口出现且不新增 `crash.log`，自动关闭；`-DryRun` 可非管理员验证路径）。构建 0 错误，593/593。
 - **独立救援工具 FlyDisk.Rescue（2026-12-17）**：新增独立控制台项目 `FlyDisk.Rescue/`（不引用主程序 `FlyDisk.dll` / WinForms / AntdUI，仅依赖 `DiskAccessLibrary.Win32` 与 `ServiceController`）。提供 `--status`（只读状态）、`--restore` / `--cleanup` / `--online`（FlyDisk 运行中拒绝；只清理配置 IQN 会话与门户；联机 `persist=true`）、`--show-commands` / `--check` / `--repair`（默认 `chkdsk /scan`，`/f` 与 `/r` 强确认、拒绝系统盘）、`--self-test`。不改 `wb.journal` / `cache.dat` / `index.bin` / `config.json` / `state.json`；构建 0 错误、自检 26 项通过；**尚未并入发布 zip**。
@@ -260,6 +261,19 @@
 - **日志**：UI 与宿主共用 `debug-security.log`；`LogService.DebugFile` 必须用共享打开（`FileMode.Append` + `FileShare.ReadWrite|Delete`）+ 重试，不能改回 `File.AppendAllText`（并发会静默丢日志）。
 - **验证/发布**：`_测试/UI/EngineHostTests.cs` 16 项（Wire 往返、宿主启动 ping/list、Start 拒绝 RPC、连接断开重连、shutdownIfIdle 退出）；Windows 服务注册与真实盘端到端需管理员真机。构建/发布必须把 `FlyDisk.EngineHost.exe` 与主程序放同一目录（当前 binDebug/发布脚本尚未并入 zip）。回退开关：`FLYDISK_LOCAL_ENGINE=1` 或移除宿主 exe。
 
+### 2.12 Gate 1 高优先级不变量（2026-12-20）
+
+- **写回日志放弃/容量**：`AbandonPendingWrites` 在源盘失败/超时/关机/用户强停时只撤 RAM 写回缓冲，保留已验证日志并记 `DrainResult.JournalRecoveryPending=true`、落脏账本；只有 `GuardFrozen`（双写守卫）分支可以 Reset 日志。`ReserveJournalSpace` 对 `needed > EffectiveMaxJournalBytes - HeaderSizeV2` 必须在修改/Reset 日志和预留前返回 false；单条记录仍 ≤8 MiB，超过时按连续整块拆成多个记录、同一次组 fsync，不提高上限、不改 FUA/FLUSH/fence。
+- **写回唤醒/空闲**：`DrainWrites`/搬运工等待使用自动复位事件，不能回到有界轮询空转；`TryResetJournalIfIdle` 在 `_journalLock` 内确认未故障后，空日志（长度=HeaderSizeV2）直接返回，不每窗重复 Reset+fsync。
+- **SCSI worker 故障终止**：任一 read/write/other worker 故障必须建立终止态：拒收新命令、错误完成在途/已排队命令和后续新命令、释放所有等待者、队列 Join 有界并可 `Stop`；每条命令只回调一次，不能留无人消费的队列。`ScsiParallelTarget.WorkersFaulted` 经 `CacheStats.ParallelWorkersFaulted` 暴露到快照/界面。
+- **克隆盘发现/停止顺序**：`CloneDiskDiscoveryGate` 提供不可变快照、代次和 token；登出立即作废旧盘号，旧 token/迟到检查不能发布；真正锁卷/临时脱机前用当前代次重新验证。手动授权在同步置 `Checking` 后检查；停止对检查等待有界，超时/失败/未确认拒绝停止，不得用空列表当作已确认而锁卷或登出。
+- **卷查询 fail-closed**：`VolumeOccupancy` 三态 `ConfirmedNone/Found/Failed`；卷枚举、打开、`DeviceIoControl`、`QueryDosDevice`、`FindNextVolumeW` 任一失败或 extent 截断均 Failed，不得当 NoVolume 放行停止/刷写。只有确认查询成功且无卷才是空卷。
+- **关机/启动失败/重联**：关机信号要唤醒停止等待（`ShutdownStopGate`），提示可被取消且收尾等待有界，超时保留需保留的状态；登录后启动失败必须确认登出（`LogoutAccepted && !StillMounted && ActiveConnections==0`）才恢复源盘，否则保持脱机不自动重试。重联 `allowNonEmptyJournal=false` 时坏头/坏尾/非空（`RequiresAttention || PendingBlocks>0`）必拒；显式允许后经 `AbandonForReonline` 同目录改名为 `.abandoned-*` 留原字节（失败回滚且不联机），绝不静默丢弃或 Reset。
+- **启动清理/仅回环/登录硬化**：启动 `CleanupStale` 必须先用 `EngineHostClient.ProbeExistingSessions()` 三态探测（只有确定无宿主/无活会话才全清；活 EngineHost 会话按精确 IQN/端口保护；Unknown/timeout fail-safe 不清理）。iSCSI 只能绑定 `127.0.0.1`（`ListenAddressPolicy`，拒 `0.0.0.0`/LAN/`::1`）；登录参数全部先验证，非法只拒该登录；限制未认证/discovery 会话数与登录文本；接收/发送异常只终止单连接。强制 CHAP 不削弱。
+- **L2 删除条目**：含 `wb.journal` 且 `WriteBackJournal.Inspect().RequiresAttention`（包括坏头/坏尾且 BlockCount=0）时拒绝清除/删除条目并提示先处理写回日志；空头/无日志才可清。运行时卷快照与 `OwnerHash` 在设置变更后仍须能定位待处理日志，旧快照确认无未处理日志后才回收；`TryClear` 仍永不改/删 `wb.journal`。
+
+逐项来源、提交、测试与未授权真机待验见 `docs/Gate1_高优先修复执行记录_20261220.md`。
+
 ---
 
 ## 三、目录结构（实际）
@@ -273,8 +287,9 @@ D:\机械增压\FlyDisk\
 ├── flydisk_survey.json
 ├── docs/
 │   ├── README.md                        # 文档索引（当前有效 / 已归档）
+│   ├── Gate1_高优先修复执行记录_20261220.md   # Gate 1 高优先 15 项：逐项提交、测试与待验（当前）
 │   ├── 双模式设计_安全与极速.md
-│   ├── 数据安全收口_施工清单_20261214.md     # W8.2：审查复核 + 施工清单（当前入口）
+│   ├── 数据安全收口_施工清单_20261214.md     # W8.2 历史：审查复核 + 施工清单
 │   ├── 分支审查_flydisk-next_问题清单_20261213.md  # 审查原始证据（21 条）
 │   ├── 多会话iSCSI_POC_施工计划.md
 │   ├── W8.0_停止安全门_真机验收记录.md
@@ -332,8 +347,9 @@ D:\机械增压\FlyDisk\
   `dotnet build "D:\机械增压\FlyDisk\FlyDisk.EngineHost\FlyDisk.EngineHost.csproj" -c Debug -o "D:\机械增压\_build\UI" --nologo`（W14 宿主，须与主程序同目录）
 - 测试：
   `dotnet build "D:\机械增压\_测试\UI\UI.Tests.csproj" -c Debug -o "D:\机械增压\_build\UITests" --nologo`
-  然后运行 `D:\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **752/752**（2026-12-17 W8.4 CHAP 29 项 + W14 EngineHost 16 项加入后；含 W8.3 36 项、W9、L1、W8.2 安全测试），以最新 RESULT 为准；
-  唯一失败项「缓冲排空后快路恢复」在系统内存 > 95% 时必现（L1 被水位保护关闭），空闲时复跑即过。
+  然后运行 `E:\桌面\机械增压\_build\UITests\FlyDisk.UI.Tests.exe`；当前为 **998/998**（2026-12-20 Gate 1 高优先新增 246 项；基线 752 含 W8.4 CHAP 29 项 + W14 EngineHost 16 项、W8.3 36 项、W9、L1、W8.2 安全测试），以最新 RESULT 为准；日志 `_build\Gate1\fd004_full.log`；
+  已知环境敏感用例「缓冲排空后快路恢复」在系统内存 > 95% 时必现（L1 被水位保护关闭），空闲时复跑即过；Gate1 期间另一次 FD-002 畸形登录瞬态 `SocketException 10054`，随后两次全量重跑通过，见执行记录。
+  Gate 1 高优先专项入口：FD-042 用 `--gate1-wb`，FD-043 用 `--gate1-drain`，FD-044 用 `--gate1-044`；FD-045～047 各用 `--gate1-045/046/047`，FD-048～052 各用 `--gate1-048/049/050/051/052`，FD-001～004 各用 `--gate1-001/002/003/004`（逐项见记录）。
   界面截图：`FlyDisk.UI.Tests.exe --shots` 会把主窗口各页与三个工具窗截图写到 `_build\UITests\shots\`。
 - 基准：`w81_bench.ps1 -Drive <盘符> -SizeMB 64 -Tag hit-on`（diskspd QD 扫描，结果落 `docs/测试报告/W8.1`）。
 - 启动冒烟（管理员 PowerShell；只启动程序并等待窗口，不会点“启动加速”或动任何盘）：
