@@ -176,6 +176,19 @@ namespace FlyDisk.Engine
         /// <summary>测试注入：命令执行前调用，可抛异常模拟 worker 异常（默认 null）</summary>
         internal static Action<byte[]>? CommandFaultHook;
 
+        /// <summary>FD-057：构造固定格式 SCSI sense，供并行 target 自己的错误完成路径使用。</summary>
+        private static byte[] CreateErrorSense(byte senseKey, byte additionalSenseCode, byte additionalSenseCodeQualifier = 0)
+        {
+            return VirtualSCSITarget.FormatSenseData(new SenseDataParameter
+            {
+                Valid = true,
+                ResponseCode = 0x70,
+                SenseKey = senseKey,
+                AdditionalSenseCode = additionalSenseCode,
+                AdditionalSenseCodeQualifier = additionalSenseCodeQualifier
+            });
+        }
+
         /// <summary>是否已有 worker 异常导致故障态（W8.2-7）</summary>
         public bool WorkersFaulted => Volatile.Read(ref _workersFaulted) != 0;
 
@@ -567,7 +580,7 @@ namespace FlyDisk.Engine
             for (int i = 0; i < count; i++)
             {
                 statuses[i] = SCSIStatusCodeName.CheckCondition;
-                responses[i] = Array.Empty<byte>();
+                responses[i] = CreateErrorSense(0x0B, 0x00); // FD-057：组开始失败，ABORTED COMMAND / NO ADDITIONAL SENSE
             }
 
             bool groupActive = false;
@@ -617,7 +630,7 @@ namespace FlyDisk.Engine
                         if (statuses[i] == SCSIStatusCodeName.Good)
                         {
                             statuses[i] = SCSIStatusCodeName.CheckCondition;
-                            responses[i] = Array.Empty<byte>();
+                            responses[i] = CreateErrorSense(0x03, 0x03); // FD-057：MEDIUM ERROR / WRITE ERROR
                         }
                     }
                 }
@@ -672,7 +685,7 @@ namespace FlyDisk.Engine
             foreach (WorkItem item in group)
             {
                 Interlocked.Increment(ref _commands);
-                InvokeCallbackSafely(item, SCSIStatusCodeName.CheckCondition, Array.Empty<byte>());
+                InvokeCallbackSafely(item, SCSIStatusCodeName.CheckCondition, CreateErrorSense(0x04, 0x44)); // FD-057：HARDWARE ERROR / INTERNAL TARGET FAILURE
             }
             StopAndFailPending();
         }
@@ -738,7 +751,7 @@ namespace FlyDisk.Engine
             if (_stopped || WorkersFaulted)
             {
                 Interlocked.Increment(ref _commands);
-                InvokeCallbackSafely(item, SCSIStatusCodeName.CheckCondition, Array.Empty<byte>());
+                InvokeCallbackSafely(item, SCSIStatusCodeName.CheckCondition, CreateErrorSense(0x0B, 0x00)); // FD-057：终止态，ABORTED COMMAND
                 return false;
             }
 
@@ -785,7 +798,7 @@ namespace FlyDisk.Engine
             }
 
             Interlocked.Increment(ref _commands);
-            InvokeCallbackSafely(failedItem, SCSIStatusCodeName.CheckCondition, Array.Empty<byte>());
+            InvokeCallbackSafely(failedItem, SCSIStatusCodeName.CheckCondition, CreateErrorSense(0x04, 0x44)); // FD-057：HARDWARE ERROR / INTERNAL TARGET FAILURE
             StopAndFailPending();
         }
 
@@ -793,7 +806,7 @@ namespace FlyDisk.Engine
         {
             Interlocked.Decrement(ref _queueDepth);
             Interlocked.Increment(ref _commands);
-            InvokeCallbackSafely(item, SCSIStatusCodeName.CheckCondition, Array.Empty<byte>());
+            InvokeCallbackSafely(item, SCSIStatusCodeName.CheckCondition, CreateErrorSense(0x0B, 0x00)); // FD-057：ABORTED COMMAND / NO ADDITIONAL SENSE
         }
 
         /// <summary>
