@@ -112,7 +112,7 @@ namespace SCSI
             senseData.Valid = true;
             senseData.ResponseCode = 0x70; // current errors
             senseData.SenseKey = 0x03;     // MEDIUM ERROR
-            senseData.AdditionalSenseCode = 0x11; // Peripheral Device Write Fault
+            senseData.AdditionalSenseCode = 0x11; // Unrecovered Read Error
             senseData.AdditionalSenseCodeQualifier = 0x00;
             return senseData;
         }

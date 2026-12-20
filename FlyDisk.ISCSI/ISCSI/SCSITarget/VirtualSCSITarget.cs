@@ -390,7 +390,9 @@ namespace SCSI
             catch (CyclicRedundancyCheckException)
             {
                 Log(Severity.Error, "Read error: CRC error");
-                response = FormatSenseData(SenseDataParameter.GetWriteFaultSenseData());
+                // FD-078: CRC is a data-integrity failure detected by a READ. Do not
+                // report WRITE FAULT (03/03/00); use UNRECOVERED READ ERROR (03/11/00).
+                response = FormatSenseData(SenseDataParameter.GetMediumErrorUnrecoverableReadErrorSenseData());
                 return SCSIStatusCodeName.CheckCondition;
             }
             catch (IOException ex)
