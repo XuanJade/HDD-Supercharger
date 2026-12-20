@@ -94,9 +94,9 @@ namespace FlyDisk.EngineIpc
             }
         }
 
-        private NamedPipeServerStream CreatePipeServer()
+        internal static PipeSecurity CreatePipeSecurity(SecurityIdentifier? currentUser, bool isElevatedAdministrator)
         {
-            // 仅允许 SYSTEM、Administrators 与当前宿主用户连接：非管理员本地进程不能通过引擎管道控制磁盘。
+            // SYSTEM / Administrators 始终可用。
             var security = new PipeSecurity();
             security.AddAccessRule(new PipeAccessRule(
                 new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
@@ -104,20 +104,47 @@ namespace FlyDisk.EngineIpc
             security.AddAccessRule(new PipeAccessRule(
                 new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
                 PipeAccessRights.FullControl, AccessControlType.Allow));
-            try
+
+            // 提权管理员宿主不能再显式允许“当前用户 SID”：同一账户的 UAC 过滤令牌仍带
+            // 用户 SID（只是 Administrators 组为 deny-only），会不经过管理员组检查就连上管道。
+            // 只保留 SYSTEM / Administrators 时，过滤令牌没有已启用的管理员组，访问被拒绝；
+            // 提权 UI 仍以已启用的 Administrators 组通过。非管理员宿主（如测试进程）才补当前用户。
+            if (!isElevatedAdministrator && currentUser != null)
             {
-                SecurityIdentifier? currentUser = WindowsIdentity.GetCurrent().User;
-                if (currentUser != null)
+                try
                 {
                     security.AddAccessRule(new PipeAccessRule(currentUser,
                         PipeAccessRights.FullControl, AccessControlType.Allow));
                 }
+                catch
+                {
+                    // 当前用户 SID 无效时仍保留 SYSTEM + Administrators
+                }
+            }
+            return security;
+        }
+
+        private static bool IsCurrentProcessElevatedAdministrator()
+        {
+            try
+            {
+                using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+                return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
             }
             catch
             {
-                // 取当前用户 SID 失败时仍保留 SYSTEM + Administrators
+                // 无法判断时按提升处理：不再追加当前用户 ACE，保持 fail-closed。
+                return true;
             }
+        }
 
+        private NamedPipeServerStream CreatePipeServer()
+        {
+            SecurityIdentifier? currentUser = null;
+            try { currentUser = WindowsIdentity.GetCurrent().User; }
+            catch { /* 仍保留 SYSTEM + Administrators；是否追加当前用户由下面的提升态决定 */ }
+
+            PipeSecurity security = CreatePipeSecurity(currentUser, IsCurrentProcessElevatedAdministrator());
             return NamedPipeServerStreamAcl.Create(_pipeName, PipeDirection.InOut,
                 NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte,
                 PipeOptions.Asynchronous, 0, 0, security);
