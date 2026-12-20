@@ -636,6 +636,8 @@ namespace FlyDisk.Engine
 
                 // 读写交错保护：写之前等与这段重叠的在途读离开（它们不持 _ioLock，等在锁外是安全的）
                 WaitForOverlappingReads(runStart, runStart + runBlocks - 1);
+                // FD-053：建批时通过守卫不等于取批后仍安全（等待期间/上一段写入期间可能冻结）。逐段、紧挨源写前复查。
+                if (WritesBlocked) return false;
                 SourceWrite(runOffset, run, 0, runBytes);
                 _hazards.RecordWrite(runStart, runStart + runBlocks - 1);
                 Interlocked.Increment(ref _writeBackFlushes);
@@ -2029,6 +2031,10 @@ namespace FlyDisk.Engine
                 // ① 先落盘（写透传，不经缓存）
                 //    W8.1：动源盘之前先等同一片 LBA 上的在途读离开（读的相 2 在锁外，可能正读到一半）
                 WaitForOverlappingReads(firstBlock, lastBlock);
+                // FD-053：写穿请求入口检查后还要等重叠读（最长 30 秒）；真正写源盘前再复查双写守卫。
+                // 此异常在源写 try 之外：尚未写源盘，不应作废缓存或覆盖守卫原因。
+                if (WritesBlocked)
+                    throw new IOException(WriteBlockMessage ?? Locale.T("engine.guard.writeBlocked"));
                 try
                 {
                     SourceWrite(offset, data, 0, data.Length);
