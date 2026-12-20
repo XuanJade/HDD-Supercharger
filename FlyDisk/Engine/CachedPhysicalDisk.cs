@@ -1505,21 +1505,22 @@ namespace FlyDisk.Engine
                     // 只有"与本次读区间重叠"的写才让回填作废。
                     // 用全局代次会把其他 LBA 的写（例如写回线程正在落盘）也算进来，
                     // 结果是一有写在落盘，缓存就再也热不起来（真机实测顺序读掉到 53 MB/s）。
-                    if (!_hazards.HasOverlappingWriteSince(generation, firstBlock, lastBlock))
+                    // FD-054：逐 run 看自己覆盖的区间；read-around 的预读块不在请求范围内，
+                    // 不能再只看 firstBlock..lastBlock，否则预读的旧值会覆盖刚提交的新写。
+                    foreach (FilledRun run in filled)
                     {
-                        foreach (FilledRun run in filled)
+                        long runLastBlock = run.Start + run.Blocks - 1;
+                        if (_hazards.HasOverlappingWriteSince(generation, run.Start, runLastBlock))
                         {
-                            for (int i = 0; i < run.Blocks; i++)
-                            {
-                                if (run.L1Only) _cache.SetBlockL1Only(run.Start + i, run.Data, i * BlockSize);
-                                else _cache.SetBlock(run.Start + i, run.Data, i * BlockSize);
-                            }
-                            Interlocked.Add(ref _fillBlocks, run.Blocks);
+                            Interlocked.Increment(ref _staleFillSkips);
+                            continue;
                         }
-                    }
-                    else
-                    {
-                        Interlocked.Increment(ref _staleFillSkips);
+                        for (int i = 0; i < run.Blocks; i++)
+                        {
+                            if (run.L1Only) _cache.SetBlockL1Only(run.Start + i, run.Data, i * BlockSize);
+                            else _cache.SetBlock(run.Start + i, run.Data, i * BlockSize);
+                        }
+                        Interlocked.Add(ref _fillBlocks, run.Blocks);
                     }
                 }
 
@@ -1582,7 +1583,17 @@ namespace FlyDisk.Engine
                 if (blocks <= 0) return;
 
                 var buffer = new byte[blocks * BlockSize];
-                SourceRead(startBlock * BlockSize, buffer, 0, blocks * BlockSize);
+                // FD-054：预读源读也是真正的在途读，必须登记 hazard，否则并发写会先落盘、
+                // 把刚写的新块与这份快读到的旧值交错；相 3 再按本段范围判定是否可回填。
+                object readToken = _hazards.BeginRead(startBlock, startBlock + blocks - 1);
+                try
+                {
+                    SourceRead(startBlock * BlockSize, buffer, 0, blocks * BlockSize);
+                }
+                finally
+                {
+                    _hazards.EndRead(readToken);
+                }
                 filled.Add(new FilledRun { Start = startBlock, Blocks = blocks, Data = buffer, L1Only = true });
             }
             catch (Exception ex)
