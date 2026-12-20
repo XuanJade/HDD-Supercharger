@@ -1094,14 +1094,19 @@ namespace FlyDisk.Engine
             // 即便某一瞬间"看着空闲"，也不能把 L2 标成可信——下次启动多校验一次，好过带着不确定性往上叠。
             DrainResult? drain = StopCore(restoreDeviceState: false, forceDirtyLedger: true);
 
-            // ⑥ 登出 / 撤门户：尽力而为，放到后台，失败只落诊断日志（不阻塞停止返回）
-            _ = System.Threading.Tasks.Task.Run(() =>
-            {
-                try { _initiator.Disconnect(); }
-                catch (Exception ex) { LogService.DebugFile($"强制停止：后台摘除 iSCSI 会话失败：{ex.Message}"); }
-            });
+            // ⑥ FD-080: 登出/撤门户在返回前同步尝试一次，失败只落诊断日志。
+            // 调用方已在线程池线程执行 ForceStop；不能留 fire-and-forget 任务，
+            // 否则旧会话的门户清理可能晚到并删掉下一次启动新建的门户。
+            FinishForceStopCleanup(_initiator);
 
             return EngineResult.SuccessWithDrain(drain);
+        }
+
+        /// <summary>FD-080：强制停止返回前完成（并等待）iSCSI 清理尝试，令其与下一次启动有序。</summary>
+        internal static void FinishForceStopCleanup(IscsiInitiator initiator)
+        {
+            try { initiator.Disconnect(); }
+            catch (Exception ex) { LogService.DebugFile($"强制停止：摘除 iSCSI 会话失败：{ex.Message}"); }
         }
 
         /// <summary>
