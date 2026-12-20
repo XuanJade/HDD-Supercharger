@@ -832,6 +832,34 @@ namespace FlyDisk.Engine
             _stream.Dispose();
         }
 
+        /// <summary>
+        /// FD-070：双写守卫丢写后的日志不能再代表源盘现状。Reset 失败时把原文件改名到同目录
+        /// 的 .guard-dropped-* 审计名；启动链只认 wb.journal 原名，因此旧记录不会再被重放。
+        /// 成功返回 true；失败时 error 非空（原文件可能仍在，调用方必须记录）。
+        /// </summary>
+        public bool TryQuarantineAfterGuardDrop(out string quarantinePath, out string error)
+        {
+            quarantinePath = string.Empty;
+            error = string.Empty;
+            string source;
+            try { source = _stream.Name; }
+            catch (Exception ex) { error = ex.Message; return false; }
+            try { _disposed = true; _stream.Dispose(); } catch { /* Reset 失败时通常已释放；重复 Dispose 无害 */ }
+            string destination = source + ".guard-dropped-" + DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfffffff'Z'") + "-" +
+                Guid.NewGuid().ToString("N").Substring(0, 8);
+            try
+            {
+                File.Move(source, destination);
+                quarantinePath = destination;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
         /// <summary>小型 CRC-32（IEEE 802.3），避免为了日志再引第三方实现。</summary>
         private static class Crc32
         {

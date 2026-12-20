@@ -712,8 +712,19 @@ namespace FlyDisk.Engine
             lock (_journalLock)
             {
                 if (_journalDisposed) return;
-                if (!_journal.Reset(out string err) && err.Length > 0)
-                    LogService.DebugFile($"写回冻结丢弃后重置日志失败（保留文件）：{err}");
+                if (_journal.Reset(out string err))
+                {
+                    // 正常截断为干净空头，无需隔离。
+                }
+                else
+                {
+                    if (err.Length > 0)
+                        LogService.DebugFile($"写回冻结丢弃后重置日志失败：{err}");
+                    if (_journal.TryQuarantineAfterGuardDrop(out string quarantinePath, out string quarantineError))
+                        LogService.DebugFile($"写回冻结丢弃后旧日志已改名隔离审计：{quarantinePath}（启动链不再重放）");
+                    else
+                        LogService.DebugFile($"写回冻结丢弃后日志隔离失败（原日志仍可能被重放）：{quarantineError}");
+                }
             }
             PulseSpace();
         }
