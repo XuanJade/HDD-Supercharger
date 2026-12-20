@@ -262,6 +262,7 @@
   "main.status.linkConnected": "{0} active connection(s) (disconnect to stop)",
   "main.status.linkConnectPrompt": "connect from the iSCSI initiator",
   "main.status.linkUnknown": "connection count unknown",
+  "main.status.scsiWorkerFault": "Parallel SCSI engine failed: I/O now fails immediately; stop acceleration and start again.",
 
 
   "dialog.startFailed": "Start Failed",

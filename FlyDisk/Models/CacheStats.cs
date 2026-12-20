@@ -114,6 +114,9 @@ namespace FlyDisk.Models
         /// <summary>并行外壳生效的读 worker 数（库默认路径为 1）。</summary>
         public int ParallelWorkersEffective { get; set; } = 1;
 
+        /// <summary>FD-044：并行 SCSI worker 已故障，新命令会立即以 CheckCondition 失败；需停止会话。</summary>
+        public bool ParallelWorkersFaulted { get; set; }
+
         // ===== 块 IO 计数（SCSI 命令级，来自 CachedPhysicalDisk）=====
 
         public long ReadCommandsTotal { get; set; }

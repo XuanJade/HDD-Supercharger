@@ -1490,6 +1490,7 @@ namespace FlyDisk.Engine
                 ParallelWorkersEffective = _targetShim != null
                     ? Math.Clamp(_config.ParallelWorkers, 1, 16)
                     : 1,
+                ParallelWorkersFaulted = _targetShim?.WorkersFaulted ?? false,
                 ReadCommandsTotal = _disk?.ReadCommandsTotal ?? 0,
                 ReadSectorsTotal = _disk?.ReadSectorsTotal ?? 0,
                 ReadFullHitCommandsTotal = _disk?.ReadFullHitCommandsTotal ?? 0,

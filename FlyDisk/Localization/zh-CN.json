@@ -262,6 +262,7 @@
   "main.status.linkConnected": "当前有 {0} 条连接（断开后才能停止）",
   "main.status.linkConnectPrompt": "请在发起程序中连接",
   "main.status.linkUnknown": "连接数未知",
+  "main.status.scsiWorkerFault": "并行 SCSI 引擎故障：读写会立即失败，请停止加速后重新开始。",
 
 
   "dialog.startFailed": "启动失败",

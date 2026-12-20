@@ -1064,14 +1064,17 @@ namespace FlyDisk
             SetTextIfChanged(card.Mode, Locale.T("home.card.mode") + " " + BuildModeText(stats));
 
             bool guard = stats?.SourceGuardFaulted == true;
+            bool workerFault = stats?.ParallelWorkersFaulted == true;
             string statusText = guard
                 ? stats!.SourceGuardMessage
+                : workerFault
+                    ? Locale.T("main.status.scsiWorkerFault")
                 : stats?.IsRunning == true
                     ? Locale.T("home.card.status.running")
                     : Locale.T("home.card.status.stopped");
             if (smart.HasBadSectors) statusText += "  " + Locale.T("home.card.badSectors");
             SetTextIfChanged(card.Status, Locale.T("home.card.status") + " " + statusText);
-            SetForeColorIfChanged(card.Status, guard || smart.HasBadSectors
+            SetForeColorIfChanged(card.Status, guard || workerFault || smart.HasBadSectors
                 ? ThemeManager.Palette.DangerText
                 : ThemeManager.Palette.TextPrimary);
 
@@ -3211,7 +3214,8 @@ namespace FlyDisk
             bool anyRunning = IsAnyTargetRunning;
             bool multiSession = _sessions.Count > 1;
             bool sourceGuardFault = stats?.SourceGuardFaulted == true;
-            lblTargetStatus.ForeColor = sourceGuardFault
+            bool workerFault = stats?.ParallelWorkersFaulted == true;
+            lblTargetStatus.ForeColor = sourceGuardFault || workerFault
                 ? ThemeManager.Palette.DangerText
                 : ThemeManager.Palette.TextPrimary;
 
@@ -3253,6 +3257,8 @@ namespace FlyDisk
                 // **多盘同时加速**：状态栏说清"几块在跑 / 一共几块"，主按钮一律是"全部停止"
                 lblTargetStatus.Text = sourceGuardFault
                     ? stats!.SourceGuardMessage
+                    : workerFault
+                        ? Locale.T("main.status.scsiWorkerFault")
                     : Locale.T("main.status.multiRunning", RunningCount, SessionCount);
                 btnStartStop.Text = Locale.T("main.button.stopAll", SessionCount);
                 return;
@@ -3278,6 +3284,8 @@ namespace FlyDisk
                 };
                 lblTargetStatus.Text = sourceGuardFault
                     ? stats.SourceGuardMessage
+                    : workerFault
+                        ? Locale.T("main.status.scsiWorkerFault")
                     : Locale.T("main.status.iscsiListening", stats.ListenEndpoint, linkState);
                 btnStartStop.Text = Locale.T("main.button.stop");
                 btnStartStop.Type = AntdUI.TTypeMini.Error;

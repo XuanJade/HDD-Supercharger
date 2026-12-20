@@ -78,13 +78,23 @@ namespace FlyDisk.Engine
             // 语义与"每条命令 pulse 一次"完全一致（不会惊群、也不会丢唤醒）。
             private readonly ConcurrentQueue<WorkItem> _queue = new ConcurrentQueue<WorkItem>();
             private readonly SemaphoreSlim _available = new SemaphoreSlim(0);
+            private readonly object _gate = new object();
             private volatile bool _stopped;
 
-            public void Enqueue(WorkItem item)
+            /// <summary>
+            /// FD-044：只把入队与「拒绝新命令」的切换串行化，worker 出队仍走无锁队列。
+            /// 接收线程是单线程，正常路径上这把锁无竞争；故障/停止后这里必须可靠地返回 false，
+            /// 不能已判未停就排进随后无人消费的队列。
+            /// </summary>
+            public bool TryEnqueue(WorkItem item)
             {
-                if (_stopped) return;
-                _queue.Enqueue(item);
-                _available.Release();
+                lock (_gate)
+                {
+                    if (_stopped) return false;
+                    _queue.Enqueue(item);
+                    _available.Release();
+                    return true;
+                }
             }
 
             public bool TryDequeue(out WorkItem? item)
@@ -106,7 +116,7 @@ namespace FlyDisk.Engine
 
             public void Stop()
             {
-                _stopped = true;
+                lock (_gate) _stopped = true;
                 // 叫醒所有 worker（数量有限，多放几个名额没有副作用：醒来发现队列空且已停就退出）
                 _available.Release(64);
             }
@@ -306,6 +316,13 @@ namespace FlyDisk.Engine
             long depth = Interlocked.Increment(ref _queueDepth);
             NotePeakDepth(depth);
 
+            // FD-044：worker 故障/停止是终止态；新命令当场以 CheckCondition 完成，不再进入无人消费的队列。
+            if (_stopped || WorkersFaulted)
+            {
+                CompleteQueuedWithError(item);
+                return;
+            }
+
             if (IsReadCommand(commandBytes))
             {
                 long dependency = 0;
@@ -322,7 +339,11 @@ namespace FlyDisk.Engine
                     }
                 }
                 item.WaitForWriteSeq = dependency;
-                _readQueue.Enqueue(item);
+                if (!_readQueue.TryEnqueue(item))
+                {
+                    CompleteQueuedWithError(item);
+                    return;
+                }
             }
             else if (IsWriteCommand(commandBytes))
             {
@@ -334,7 +355,13 @@ namespace FlyDisk.Engine
                         _inFlightWriteRanges[seq] = (wFirst, wFirst + wBlocks - 1);
                 }
                 item.WriteSeq = seq;
-                _writeQueue.Enqueue(item);
+                if (!_writeQueue.TryEnqueue(item))
+                {
+                    // 命令没进队列，必须撤掉本次写入的栅栏序号（终止态下不会再有读写越过它）。
+                    MarkWriteCompleted(item);
+                    CompleteQueuedWithError(item);
+                    return;
+                }
             }
             else if (IsFlushCommand(commandBytes))
             {
@@ -347,7 +374,8 @@ namespace FlyDisk.Engine
             }
             else
             {
-                _otherQueue.Enqueue(item);
+                if (!_otherQueue.TryEnqueue(item))
+                    CompleteQueuedWithError(item);
             }
         }
 
@@ -378,7 +406,11 @@ namespace FlyDisk.Engine
                         CompleteQueuedWithError(item);
                         return;
                     }
-                    _readQueue.Enqueue(item);
+                    if (!_readQueue.TryEnqueue(item))
+                    {
+                        CompleteQueuedWithError(item);
+                        return;
+                    }
                     continue;
                 }
                 if (!ExecuteOne(item)) return;
@@ -604,8 +636,7 @@ namespace FlyDisk.Engine
                 Interlocked.Increment(ref _commands);
                 InvokeCallbackSafely(item, SCSIStatusCodeName.CheckCondition, Array.Empty<byte>());
             }
-            FailAllPendingCommands();
-            ReleaseWaitingReads();
+            StopAndFailPending();
         }
 
         /// <summary>其余命令 worker（全部不耗时；FLUSH 不走这里）</summary>
@@ -711,8 +742,7 @@ namespace FlyDisk.Engine
 
             Interlocked.Increment(ref _commands);
             InvokeCallbackSafely(failedItem, SCSIStatusCodeName.CheckCondition, Array.Empty<byte>());
-            FailAllPendingCommands();
-            ReleaseWaitingReads();
+            StopAndFailPending();
         }
 
         private void CompleteQueuedWithError(WorkItem item)
@@ -720,6 +750,20 @@ namespace FlyDisk.Engine
             Interlocked.Decrement(ref _queueDepth);
             Interlocked.Increment(ref _commands);
             InvokeCallbackSafely(item, SCSIStatusCodeName.CheckCondition, Array.Empty<byte>());
+        }
+
+        /// <summary>
+        /// FD-044：worker 故障或停止后进入终止态。停止位 + 关闭三个队列的接收并唤醒阻塞 worker，
+        /// 再错误完成排队命令、唤醒依赖栅栏的读写。可重复调用，队列中每条只会被取出一次。
+        /// </summary>
+        private void StopAndFailPending()
+        {
+            _stopped = true;
+            _readQueue.Stop();
+            _writeQueue.Stop();
+            _otherQueue.Stop();
+            FailAllPendingCommands();
+            ReleaseWaitingReads();
         }
 
         private void FailAllPendingCommands()
@@ -773,12 +817,7 @@ namespace FlyDisk.Engine
         /// </summary>
         public void Stop()
         {
-            _stopped = true;
-            _readQueue.Stop();
-            _writeQueue.Stop();
-            _otherQueue.Stop();
-            ReleaseWaitingReads();
-            FailAllPendingCommands();
+            StopAndFailPending();
 
             // 等 FLUSH 的线程池任务退出（最多 2 秒）
             var sw = Stopwatch.StartNew();
