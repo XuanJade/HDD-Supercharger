@@ -294,6 +294,27 @@ namespace FlyDisk.Engine
             => commandBytes != null && commandBytes.Length > 0 &&
                (commandBytes[0] == 0x35 || commandBytes[0] == 0x91);
 
+        // FD-061：只有确认不读取/不改写介质、也不改变设备状态的命令才可绕过写栅栏。
+        // 其它/未知 opcode 一律 fail-closed，当作全 LBA 范围的顺序屏障（下方走 write worker）。
+        internal static bool IsSideEffectFreeOther(byte[] commandBytes)
+        {
+            if (commandBytes == null || commandBytes.Length == 0) return false;
+            switch (commandBytes[0])
+            {
+                case 0x00: // TEST UNIT READY
+                case 0x03: // REQUEST SENSE
+                case 0x12: // INQUIRY
+                case 0x1A: // MODE SENSE(6)
+                case 0x25: // READ CAPACITY(10)
+                case 0xA0: // REPORT LUNS
+                    return true;
+                case 0x9E: // SERVICE ACTION IN(16)：仅 READ CAPACITY(16) 为只读无副作用
+                    return commandBytes.Length >= 2 && (commandBytes[1] & 0x1F) == 0x10;
+                default:
+                    return false;
+            }
+        }
+
         private static long ReadBe32(byte[] b, int offset)
             => ((long)b[offset] << 24) | ((long)b[offset + 1] << 16) |
                ((long)b[offset + 2] << 8) | b[offset + 3];
@@ -423,10 +444,29 @@ namespace FlyDisk.Engine
                     return;
                 }
             }
-            else
+            else if (IsSideEffectFreeOther(commandBytes))
             {
                 if (!_otherQueue.TryEnqueue(item))
                     CompleteQueuedWithError(item);
+            }
+            else
+            {
+                // FD-061：WRITE SAME/UNMAP/未知命令可能与 READ/WRITE 并发改介质（目前内层多不支持也须防御）。
+                // 与 WRITE 共用 FIFO 写 worker，并以全 LBA 范围登记序号：后续 READ/FLUSH 等它完成，
+                // 后续 WRITE 也因同一队列排在它之后；纯只读控制命令仍走 other 队列不被无谓阻塞。
+                long seq;
+                lock (_writeGate)
+                {
+                    seq = ++_writeSeq;
+                    _inFlightWriteRanges[seq] = (long.MinValue, long.MaxValue);
+                }
+                item.WriteSeq = seq;
+                if (!_writeQueue.TryEnqueue(item))
+                {
+                    MarkWriteCompleted(item);
+                    CompleteQueuedWithError(item);
+                    return;
+                }
             }
         }
 
