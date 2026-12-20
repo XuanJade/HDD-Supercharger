@@ -14,7 +14,7 @@
 
 **当前状态（2026-12-20 更新）**
 
-- **Gate 1 高优先 15 项完成（2026-12-20，静态测试 998/0，验证代码 HEAD `f17b367`）**：03 册的 FD-001～FD-004、FD-042～FD-052 全部完成并逐项提交（基线 `5bcd4f4` 起 14 个提交，新增 246 项测试）。仅高优先完成；**Gate 1 中低 32 项（FD-053～084，04 册）未开始，完整 Gate 1 验收未通过，不进入 Gate 2**。管理员真机待授权（源盘只用 `L:`、缓存盘只用 `M:` 整盘）。逐项证据与未授权真机待验见 `docs/Gate1_高优先修复执行记录_20261220.md`。
+- **Gate 1 高优先 15 项完成（2026-12-20，静态测试 998/0，验证代码 HEAD `f17b367`）**：03 册的 FD-001～FD-004、FD-042～FD-052 全部完成并逐项提交（基线 `5bcd4f4` 起 14 个提交，新增 246 项测试）。仅高优先完成；**Gate 1 中低 32 项（FD-053～084，04 册）未开始，完整 Gate 1 验收未通过，不进入 Gate 2**。**管理员真机已获授权并完成部分验收（只操作源盘 L:、缓存 M: 整盘）**：T-M01 杀 UI→重开重新附着、正常停止→手动重联、L2 校验/修复→启动、32MiB 真实写读→停止→重联后源盘哈希一致，详见 `docs/Gate1_真机验收记录_20261220.md`；其余真机项待验。逐项证据与真机边界见 `docs/Gate1_高优先修复执行记录_20261220.md`。
 - 分支 `feature/dual-mode`（**领先 `origin`，未推送**，见 `git log --oneline origin/feature/dual-mode..HEAD`）；**0.9.0-beta 已发布到 `hdd`（HDD-Supercharger）**：`main` 与 `feature/dual-mode` 已同步，tag `v0.9.0-beta`，发布包两套：`FlyDisk-v0.9.0-beta-win-x64.zip`（自包含）与 `FlyDisk-v0.9.0-beta-win-x64-lite.zip`（框架依赖，需 .NET 10 Desktop Runtime x64）。`origin` 未同步：`origin/feature/dual-mode` 仍在 `2451ca1`，`origin/main` 仍为 `0590664`；旧发布 tag `v0.2.0-beta` = `0247aab`。
 - **0.9.0-beta 文档面（2026-12-16）**：README / README_en 重写并换新跑分截图，新增 `docs/教程_5分钟上手.md` 与 `docs/发布说明_v0.9.0-beta.md`，`TODO.md` 按剩余事项重写，读缓存 `原理演示.html` 补 L1/L2 标签与入口，新增 `原理演示_写入.html`；`UpdateService` 的版本与仓库地址改为 `XuanJade/HDD-Supercharger`；`FlyDisk.csproj` 版本升至 `0.9.0-beta`；帮助文档修正“只支持读缓存”等旧文案。测试 593/593。
 - **历史基线（2026-12-17）静态测试 752/752 通过**（原 707 项 + W8.4 CHAP/凭据 29 项 + W14 EngineHost 进程/IPC 16 项；含 W8.3 36 项、W9 紧凑分帧日志/重放与写放大方案 A、L1 方案 A、既有环境用例「缓冲排空后快路恢复」在系统内存越过 95% 水位时仍可能失败，以最新 RESULT 为准）。
@@ -272,7 +272,7 @@
 - **启动清理/仅回环/登录硬化**：启动 `CleanupStale` 必须先用 `EngineHostClient.ProbeExistingSessions()` 三态探测（只有确定无宿主/无活会话才全清；活 EngineHost 会话按精确 IQN/端口保护；Unknown/timeout fail-safe 不清理）。iSCSI 只能绑定 `127.0.0.1`（`ListenAddressPolicy`，拒 `0.0.0.0`/LAN/`::1`）；登录参数全部先验证，非法只拒该登录；限制未认证/discovery 会话数与登录文本；接收/发送异常只终止单连接。强制 CHAP 不削弱。
 - **L2 删除条目**：含 `wb.journal` 且 `WriteBackJournal.Inspect().RequiresAttention`（包括坏头/坏尾且 BlockCount=0）时拒绝清除/删除条目并提示先处理写回日志；空头/无日志才可清。运行时卷快照与 `OwnerHash` 在设置变更后仍须能定位待处理日志，旧快照确认无未处理日志后才回收；`TryClear` 仍永不改/删 `wb.journal`。
 
-逐项来源、提交、测试与未授权真机待验见 `docs/Gate1_高优先修复执行记录_20261220.md`。
+逐项来源、提交、测试与真机边界见 `docs/Gate1_高优先修复执行记录_20261220.md`；已获授权后的部分真机验收（含未验清单/清理恢复）见 `docs/Gate1_真机验收记录_20261220.md`。
 
 ---
 
