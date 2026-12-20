@@ -189,6 +189,9 @@ namespace FlyDisk.Engine
         private ISCSI_TARGET_PORTALW _portal;
         private bool _hasPortal;
 
+        /// <summary>FD-083：仅测试注入口；null 时调用真实 RemoveIScsiSendTargetPortalW。</summary>
+        internal static Func<uint>? RemovePortalHook;
+
         /// <summary>当前是否有一条由本对象建立的会话（供界面/日志判断）</summary>
         public bool IsMounted => _hasSession;
 
@@ -383,18 +386,26 @@ namespace FlyDisk.Engine
             if (_hasPortal)
             {
                 ISCSI_TARGET_PORTALW portal = _portal;
+                bool portalGone = false;
                 try
                 {
-                    uint rc = RemoveIScsiSendTargetPortalW(null, ISCSI_ALL_INITIATOR_PORTS, ref portal);
+                    uint rc = RemovePortalHook?.Invoke()
+                        ?? RemoveIScsiSendTargetPortalW(null, ISCSI_ALL_INITIATOR_PORTS, ref portal);
                     LogService.DebugFile(
                         $"iSCSI initiator: RemovePortal rc=0x{rc:X8}, {portal.Address}:{portal.Socket}");
+                    portalGone = rc == ERROR_SUCCESS;
                 }
                 catch (Exception ex)
                 {
                     LogService.DebugFile($"iSCSI initiator: RemovePortal threw: {ex.Message}");
                 }
-                _hasPortal = false;
-                _portal = default;
+                // FD-083: 只有确认成功才忘记门户；非 0/异常时保留 _hasPortal 与原门户，
+                // 下次 Disconnect 或下一轮启动清理会再试。Disconnect 的返回值仍只表示会话已摘除。
+                if (portalGone)
+                {
+                    _hasPortal = false;
+                    _portal = default;
+                }
             }
 
             return sessionGone;
