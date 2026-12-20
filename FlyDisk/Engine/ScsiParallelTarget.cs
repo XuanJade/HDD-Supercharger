@@ -685,9 +685,9 @@ namespace FlyDisk.Engine
                     CompleteQueuedWithError(item);
                     return;
                 }
-                if (item.WaitForWriteSeq > 0 && !WaitForWritesBefore(item.WaitForWriteSeq, 30000))
+                if (item.WaitForWriteSeq > 0 && !WaitForWritesBefore(item.WaitForWriteSeq))
                 {
-                    LogService.DebugFile("[W8.2-7] FLUSH 等待先前写完成失败（超时/故障/停止），错误完成");
+                    LogService.DebugFile("[W8.2-7] FLUSH 等待先前写完成失败（故障/停止），错误完成");
                     CompleteQueuedWithError(item);
                     return;
                 }
@@ -804,18 +804,16 @@ namespace FlyDisk.Engine
                 CompleteQueuedWithError(pending);
         }
 
-        /// <summary>等到指定写序号完成（FLUSH 栅栏用）；超时/停止/故障返回 false 可退出</summary>
-        private bool WaitForWritesBefore(long writeSeq, int timeoutMs = 30000)
+        /// <summary>FD-056：等到指定写序号完成（FLUSH 栅栏用）。只有停止或 worker 故障返回 false；慢写不是失败，不能因超时提前向发起端报错。</summary>
+        private bool WaitForWritesBefore(long writeSeq)
         {
             if (writeSeq <= 0) return true;
-            var sw = Stopwatch.StartNew();
             lock (_writeGate)
             {
                 while (Volatile.Read(ref _writesCompleted) < writeSeq)
                 {
                     if (_stopped || WorkersFaulted) return false;
-                    if (sw.ElapsedMilliseconds >= timeoutMs) return false;
-                    Monitor.Wait(_writeGate, 50);
+                    Monitor.Wait(_writeGate);
                 }
                 return true;
             }
