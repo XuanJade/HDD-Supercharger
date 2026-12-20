@@ -901,23 +901,25 @@ namespace FlyDisk.Engine
                         return EngineResult.RejectStop(StopFailureKind.VolumeBusy,
                             Locale.T("stop.fail.skipRequested"), 0, 0);
                 }
+                // FD-074: 登出失败本身就是停止门，不能再用 0/-1 连接数把它当作已摘除。
+                // 登出成功后才等待连接消失并区分外部会话；以上两类拒绝都不关闭 target/源盘。
+                int connections = GetActiveConnectionCount();
+                if (StopLogoutPolicy.Decide(logoutOk, connections) == StopLogoutAction.RejectLogout)
+                {
+                    return EngineResult.RejectStop(StopFailureKind.InitiatorLogoutFailed,
+                        Locale.T("stop.fail.logout"), connections, _initiator.LastLogoutRc);
+                }
                 WaitForAutoConnectionGone();
 
             // 拒绝的理由：停止会把盘从**正在使用它的文件系统**脚下抽走（target 下线 + 关句柄 + 盘保持脱机），
             // 挂在 iSCSI 上的 NTFS 会当场收到介质错误——这跟运行中拔盘是同一件事。
             // （走到这里时上面那条自动连接已摘除，剩下的都是用户手动挂的"额外"连接。）
-            int connections = GetActiveConnectionCount();
-            if (connections > 0)
-            {
-                // 两种截然不同的原因，界面要分开说：
-                // ① 本程序自己的会话登不出去（设备还被占用）——带登出返回码；
-                // ② 另有发起程序挂着这块盘（用户手动挂的）——带连接数。
-                return logoutOk
-                    ? EngineResult.RejectStop(StopFailureKind.ExternalConnections,
-                        Locale.T("stop.fail.connections"), connections, 0)
-                    : EngineResult.RejectStop(StopFailureKind.InitiatorLogoutFailed,
-                        Locale.T("stop.fail.logout"), connections, _initiator.LastLogoutRc);
-            }
+                connections = GetActiveConnectionCount();
+                if (StopLogoutPolicy.Decide(logoutOk, connections) == StopLogoutAction.RejectConnections)
+                {
+                    return EngineResult.RejectStop(StopFailureKind.ExternalConnections,
+                        Locale.T("stop.fail.connections"), connections, 0);
+                }
 
             // **关闭入口之前**先确认没有在途命令：不空闲就直接判失败。
             // 此刻 Close() 还没调用，盘与缓存都保持原样——"停止失败 = 什么都没动"才成立。
