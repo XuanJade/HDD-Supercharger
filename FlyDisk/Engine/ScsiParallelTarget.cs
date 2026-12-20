@@ -158,6 +158,7 @@ namespace FlyDisk.Engine
 
         // W8.2-6 read-after-write 范围栅栏（在途写序号 → [firstLba,lastLba]）
         private readonly object _writeGate = new object();
+        private readonly CommandQueue _flushQueue = new CommandQueue();
         private readonly Dictionary<long, (long First, long Last)> _inFlightWriteRanges = new();
         private long _writeSeq;
         private long _writesCompleted;
@@ -229,6 +230,16 @@ namespace FlyDisk.Engine
             };
             _workers.Add(other);
             other.Start();
+
+            // FD-058：FLUSH 专用单线程队列，替代每个 FLUSH 一个 Task.Run 的无界并发。
+            // 内层 VirtualSCSITarget 明确非线程安全；此 worker 也计入 _workers，Stop 会 Join 它。
+            Thread flush = new Thread(ProcessFlushQueue)
+            {
+                IsBackground = true,
+                Name = "FlyDisk.ScsiFlush",
+            };
+            _workers.Add(flush);
+            flush.Start();
         }
 
         #region 队列与执行
@@ -385,12 +396,18 @@ namespace FlyDisk.Engine
             }
             else if (IsFlushCommand(commandBytes))
             {
-                // FLUSH 不进队列：记录写序号栅栏，等待此前写命令完成后直接执行
+                // FD-058：FLUSH 走专用单线程队列（不进 read/write/other 队列）。
+                // 记录写序号栅栏；先计 pending 再入队，入队被终止态拒绝时必须回滚并恰好错误完成一次。
                 long fence;
                 lock (_writeGate) fence = _writeSeq;
                 item.WaitForWriteSeq = fence;
                 Interlocked.Increment(ref _pendingFlushes);
-                _ = Task.Run(() => ExecuteFlushAfterFence(item));
+                if (!_flushQueue.TryEnqueue(item))
+                {
+                    Interlocked.Decrement(ref _pendingFlushes);
+                    CompleteQueuedWithError(item);
+                    return;
+                }
             }
             else
             {
@@ -676,31 +693,37 @@ namespace FlyDisk.Engine
             }
         }
 
-        private void ExecuteFlushAfterFence(WorkItem item)
+        /// <summary>FD-058：唯一的 FLUSH worker。按 FIFO 逐条等待其 fence 后执行；pending 在整条完全结束后恰好减一次。</summary>
+        private void ProcessFlushQueue()
         {
-            try
+            while (true)
             {
-                if (_stopped || WorkersFaulted)
+                WorkItem? item;
+                if (!_flushQueue.TryDequeue(out item) || item == null) return;
+                try
                 {
-                    CompleteQueuedWithError(item);
-                    return;
+                    if (_stopped || WorkersFaulted)
+                    {
+                        CompleteQueuedWithError(item);
+                        continue;
+                    }
+                    if (item.WaitForWriteSeq > 0 && !WaitForWritesBefore(item.WaitForWriteSeq))
+                    {
+                        LogService.DebugFile("[W8.2-7] FLUSH 等待先前写完成失败（故障/停止），错误完成");
+                        CompleteQueuedWithError(item);
+                        continue;
+                    }
+                    ExecuteOne(item); // 失败已由 HandleWorkerFault/停止终止态处理；继续排空本队列
                 }
-                if (item.WaitForWriteSeq > 0 && !WaitForWritesBefore(item.WaitForWriteSeq))
+                catch (Exception ex)
                 {
-                    LogService.DebugFile("[W8.2-7] FLUSH 等待先前写完成失败（故障/停止），错误完成");
+                    LogService.DebugFile($"[W8.2-7] FLUSH 执行异常（已隔离）：{ex.Message}");
                     CompleteQueuedWithError(item);
-                    return;
                 }
-                if (!ExecuteOne(item)) return;
-            }
-            catch (Exception ex)
-            {
-                LogService.DebugFile($"[W8.2-7] FLUSH 执行异常（已隔离）：{ex.Message}");
-                CompleteQueuedWithError(item);
-            }
-            finally
-            {
-                Interlocked.Decrement(ref _pendingFlushes);
+                finally
+                {
+                    Interlocked.Decrement(ref _pendingFlushes);
+                }
             }
         }
 
@@ -782,6 +805,7 @@ namespace FlyDisk.Engine
             _readQueue.Stop();
             _writeQueue.Stop();
             _otherQueue.Stop();
+            _flushQueue.Stop();
             FailAllPendingCommands();
             ReleaseWaitingReads();
         }
