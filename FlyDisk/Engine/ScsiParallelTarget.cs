@@ -159,6 +159,7 @@ namespace FlyDisk.Engine
         // W8.2-6 read-after-write 范围栅栏（在途写序号 → [firstLba,lastLba]）
         private readonly object _writeGate = new object();
         private readonly CommandQueue _flushQueue = new CommandQueue();
+        private readonly Thread _flushWorker;
         private readonly Dictionary<long, (long First, long Last)> _inFlightWriteRanges = new();
         private long _writeSeq;
         private long _writesCompleted;
@@ -233,13 +234,13 @@ namespace FlyDisk.Engine
 
             // FD-058：FLUSH 专用单线程队列，替代每个 FLUSH 一个 Task.Run 的无界并发。
             // 内层 VirtualSCSITarget 明确非线程安全；此 worker 也计入 _workers，Stop 会 Join 它。
-            Thread flush = new Thread(ProcessFlushQueue)
+            _flushWorker = new Thread(ProcessFlushQueue)
             {
                 IsBackground = true,
                 Name = "FlyDisk.ScsiFlush",
             };
-            _workers.Add(flush);
-            flush.Start();
+            _workers.Add(_flushWorker);
+            _flushWorker.Start();
         }
 
         #region 队列与执行
@@ -861,13 +862,21 @@ namespace FlyDisk.Engine
         {
             StopAndFailPending();
 
-            // 等 FLUSH 的线程池任务退出（最多 2 秒）
-            var sw = Stopwatch.StartNew();
-            while (Volatile.Read(ref _pendingFlushes) > 0 && sw.ElapsedMilliseconds < 2000)
-                Thread.Sleep(5);
+            // FD-059：Stop 返回前必须等专用 FLUSH worker 完全退出（含已进入内层的 FLUSH 与排队的 FLUSH）。
+            // 不再用 2 秒 pending 轮询后放弃：那会让 TargetService 关闭仍被 FLUSH 使用的磁盘/缓存。
+            // StopAndFailPending 已置 _stopped 并关闭队列；fence 等待者会被 Pulse 唤醒，已入队项仍会被此 worker 排空。
+            try
+            {
+                _flushWorker.Join();
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"[W8.2-7] Join SCSI flush worker 失败：{ex.Message}");
+            }
 
             foreach (Thread worker in _workers)
             {
+                if (ReferenceEquals(worker, _flushWorker)) continue;
                 try
                 {
                     if (!worker.Join(2000))
