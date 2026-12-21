@@ -14,6 +14,7 @@
 
 **当前状态（2026-12-21 更新）**
 
+> **Gate 3 自动阶段交付（2026-12-21，验证 HEAD `d8f5bbb`，全量 1509 passed / 0 failed；起点 1388/0，新增 121）**：16 项自动范围已交付：FD-009~018/023/024/106~109；12 个逻辑提交（FD-013 同源 Gate1 FD-051；FD-106~109 合一个提交），UI/Host/Tests/Rescue 四构建 0 error。**未做管理员真机、未 push**；FD-023 的 ModeSense10(0x5A)/真机 CDB 与真实 HDD RPM 未完成（VPD 0xB0/0xB1、NAA6 自动已修），FD-017 核心同源 FD-091+观测已补但 >4M 槽同步回退/真实64MiB SLA 未做；详见 `FlyDisk/docs/Gate3_停止启动与读路径修复执行记录_20261221.md`。**结论=自动测试通过、真机待验，不能称完整 Gate3 通过。**
 > **Gate 2 完成（2026-12-21，验证 HEAD `c2ec22d`，全量 1388 passed / 0 failed）**：W9 账本状态机 **25/25 项关闭**，8 个高优先全过。**FD-091 已按建议方案 B 实现**：短暂停快照 → 后台写 `index.async.tmp` → 尾日志续接（FD-091 16/0）；方案 A 独立空闲定时器未落地，正式延迟 SLA 基准未做。按 G2-05 可通过 Gate2、可进入下一 Gate（本轮止步 Gate2，未开始 Gate3）。逐项见 `docs/Gate2_W9账本修复执行记录_20261221.md`；未 push、未真机。
 
 > **§31 最新（2026-12-20，T-M09-S2 修复通过，代码 `155c608`；全量 1248 passed / 0 failed）：** `CloneVolumeLock.AcquireBounded` 把 `FSCTL_LOCK_VOLUME` 放在独立线程，25s 有界等待、50ms 轮询用户「跳过本轮」、超时/取消只拒绝本轮停止；迟到取得的锁由 continuation 自动 UnlockAndClose，单飞闸防叠线程，`LockTimeout/LockBusy/LockCanceled` + 中英提示。真机 tm09g：23:09:50 点停→23:10:15.427 记 `等待 25000 毫秒仍未返回，按超时拒绝停止`→预置点击器立即点「强制停止」→`TargetReset`、drain 3 连败后 **撤销 62383 块/255520768 B、写回日志保留、W9 脏提交、state LastJournalRecoveryBlocks=62383**；旧心跳（含Get-Disk）在23:10:15.409→23:11:23.967无采样，但日志一直到23:10:22.393仍有记录，不能据此断言全系统停顿；23:11:23审计落盘，UI 23:11:50 显示 **已强制停止（账本：脏）**，不再永久挂死。**T-M09 源盘持续写失败边界关闭；按现有 G1-05 清单可进入 Gate2（开始前待用户确认）。** 基线已恢复、`--check L:` exit0；详见 §31。
