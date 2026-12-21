@@ -14,6 +14,7 @@
 
 **当前状态（2026-12-21 更新）**
 
+> **Gate 4 自动阶段交付（2026-12-21，验证 HEAD `119a313`，全量 1623 passed / 0 failed；起点 1509/0，新增 114）**：21 项均已处理；7 个修复提交（同族合并）+ Rescue/守卫等专项 114 条；四构建 0 error、Rescue selftest 54 checks。**未做管理员真机、未 push**；**FD-020 仍部分未闭环**（宿主失联 UI 对账、按 SessionId 串行化、服务停止总时限），FD-019/022 真机与畸形包 fuzz 待验。**结论=自动范围测试通过、真机待验且 FD-020 未闭环，不能宣称完整 Gate4 通过/未进入 Gate5。** 详见 `docs/Gate4_宿主安全与并发修复执行记录_20261221.md`。
 > **Gate 3 自动阶段交付（2026-12-21，验证 HEAD `d8f5bbb`，全量 1509 passed / 0 failed；起点 1388/0，新增 121）**：16 项自动范围已交付：FD-009~018/023/024/106~109；12 个逻辑提交（FD-013 同源 Gate1 FD-051；FD-106~109 合一个提交），UI/Host/Tests/Rescue 四构建 0 error。**未做管理员真机、未 push**；FD-023 的 ModeSense10(0x5A)/真机 CDB 与真实 HDD RPM 未完成（VPD 0xB0/0xB1、NAA6 自动已修），FD-017 核心同源 FD-091+观测已补但 >4M 槽同步回退/真实64MiB SLA 未做；详见 `FlyDisk/docs/Gate3_停止启动与读路径修复执行记录_20261221.md`。**结论=自动测试通过、真机待验，不能称完整 Gate3 通过。**
 > **Gate 2 完成（2026-12-21，验证 HEAD `c2ec22d`，全量 1388 passed / 0 failed）**：W9 账本状态机 **25/25 项关闭**，8 个高优先全过。**FD-091 已按建议方案 B 实现**：短暂停快照 → 后台写 `index.async.tmp` → 尾日志续接（FD-091 16/0）；方案 A 独立空闲定时器未落地，正式延迟 SLA 基准未做。按 G2-05 可通过 Gate2、可进入下一 Gate（本轮止步 Gate2，未开始 Gate3）。逐项见 `docs/Gate2_W9账本修复执行记录_20261221.md`；未 push、未真机。
 
@@ -45,7 +46,7 @@
 - **启动兜底修复 + 启动冒烟（2026-12-17）**：`Program.Main` 改为顶层 try/catch + `Run()`；`SetUnhandledExceptionMode` / `ThreadException` / `AppDomain.UnhandledException` 提前到 `ApplicationConfiguration.Initialize()` 之后、`UIThemeHelper.Initialize()` 之前（后者在部分机器上会提前建出窗口句柄，原先必抛 `InvalidOperationException` 导致启动即崩）；`ReportCrash` 同时写 `debug-security.log`。新增仓库内 `smoke_startup.ps1`（管理员：启动真实 exe，断言窗口出现且不新增 `crash.log`，自动关闭；`-DryRun` 可非管理员验证路径）。构建 0 错误，593/593。
 - **独立救援工具 FlyDisk.Rescue（2026-12-17）**：新增独立控制台项目 `FlyDisk.Rescue/`（不引用主程序 `FlyDisk.dll` / WinForms / AntdUI，仅依赖 `DiskAccessLibrary.Win32` 与 `ServiceController`）。提供 `--status`（只读状态）、`--restore` / `--cleanup` / `--online`（FlyDisk 运行中拒绝；只清理配置 IQN 会话与门户；联机 `persist=true`）、`--show-commands` / `--check` / `--repair`（默认 `chkdsk /scan`，`/f` 与 `/r` 强确认、拒绝系统盘）、`--self-test`。不改 `wb.journal` / `cache.dat` / `index.bin` / `config.json` / `state.json`；构建 0 错误、自检 26 项通过；**2026-12-20 重建包已并入 zip 并解压复验通过**（§26：完整版/轻量版主程序、EngineHost、Rescue、帮助/许可证/版本均验；旧 §25 的旧包缺 EngineHost/Rescue 且启动崩为历史 FAIL）。
 - 已完成：W2–W7、W8.0（真机 6 条用例 2026-12-09 全过）、W8.1 的 P0/P1a/P1b-1/无锁队列/发送攒批；远程功能已下线；
-  **AntdUI 界面已并回主线（2026-12-14，构建 0 错误、298/298；正式身份 FlyDisk.exe / %ProgramData%\FlyDisk / FlyDisk.SingleInstance）**。
+  **AntdUI 界面已并回主线（2026-12-14，构建 0 错误、298/298；正式身份 FlyDisk.exe / %ProgramData%\FlyDisk / Global\FlyDisk.SingleInstance（FD-021 起））**。
 - **界面重构（2026-12-09，7 项需求）已落地**：左导航 + 右内容区、主页双信息区 + 硬盘温度/状态卡片、机械硬盘小知识、
   快捷工具（快速测速 / 详细报告 / SMART）、重联硬盘页（多选 / 全部 / 停止后自动联机）、三档模式、任务计划开机自启。
   施工计划与逐批记录见 `docs/UI导航重构与主页改版_施工计划_20261209.md`。
@@ -283,7 +284,7 @@
 
 - **边界**：界面层只依赖 `Engine/IEngineSession.cs`（`Form1.Session.Engine`、Inspector、SmartInfoForm、ReonlinePage、Report 快照）；UI 不直接持有活动 `TargetService`。`TargetService` 实现 `IEngineSession`，`RemoteEngineSession` 通过 EngineHost 代理实现同一接口；新增 UI 需要的引擎成员必须同步接口、`TargetService`、远程代理、`EngineHostServer` 方法与 wire DTO。
 - **宿主**：独立项目 `FlyDisk/FlyDisk.EngineHost`（输出 `FlyDisk.EngineHost.exe`，需与 `FlyDisk.exe` 同目录）：`--pipe <name>` 控制台/受监护模式、`--service` Windows 服务 `FlyDiskEngineHost`（ServiceBase；OnStop/OnShutdown 调 `ShutdownAllAndStop`，服务模式下 `shutdownIfIdle` 返回 false 不关闭管道）。宿主进程持有真实 `TargetService` 会话，UI 崩溃/退出不会中断已挂载卷；无会话且无客户端持续 120 秒控制台宿主自动退出。
-- **IPC**：`EngineHost/EngineHostProtocol.cs` 行分隔 JSON（`IpcEnvelope` + DTO）；命名管道默认 `FlyDisk.EngineHost`（`FLYDISK_ENGINE_PIPE` 覆盖），ACL 仅 SYSTEM/Administrators/当前宿主用户；支持请求/响应/事件/停止进度/drain 提示（30 秒或客户端断开按强制放弃）、Start/Stop/ForceStop/RequestSkipStop/TryStopForShutdown/SMART/快照/连接数/CancelPreheat/shutdownAll/shutdownIfIdle/setLanguage。`DiskConfigWire` 必须保留全部字段（含 `[JsonIgnore]` 运行期字段：RuntimeGeometry/RuntimePolicy/JournalDirective/RuntimeJournalVolumes/RuntimeJournalCacheDirectories/L2Disks.OwnerHash/BytesPerSector）；新增 `DiskConfig` 字段时同步 wire 并更新 test。
+- **IPC**：`EngineHost/EngineHostProtocol.cs` 行分隔 JSON（`IpcEnvelope` + DTO）；命名管道默认 `FlyDisk.EngineHost`（仅未提权测试进程可用环境覆盖；提权进程忽略），提权宿主 ACL 仅 SYSTEM/Administrators；支持请求/响应/事件/停止进度/drain 提示（30 秒或客户端断开默认继续等待；仅显式强制才放弃）、Start/Stop/ForceStop/RequestSkipStop/TryStopForShutdown/SMART/快照/连接数/CancelPreheat/shutdownAll/shutdownIfIdle/setLanguage。`DiskConfigWire` 必须保留全部字段（含 `[JsonIgnore]` 运行期字段：RuntimeGeometry/RuntimePolicy/JournalDirective/RuntimeJournalVolumes/RuntimeJournalCacheDirectories/L2Disks.OwnerHash/BytesPerSector）；新增 `DiskConfig` 字段时同步 wire 并更新 test。
 - **客户端/回退**：`EngineHostClient` 优先连接已有管道（服务/既有宿主），否则启动 `FlyDisk.EngineHost.exe --pipe`；宿主 exe 缺失时回退同进程 `TargetService`；`FLYDISK_LOCAL_ENGINE=1` 强制本地。UI 启动 `Form1.TryAttachExistingHostSessions` 通过 `listSessions` 重新附着宿主会话（State/SourceInfo/Config 完整回传）；UI 语言切换后台 `setLanguage`。`RemoteEngineSession.TryReonlineDisk` 在停止后本地执行，`CreateSnapshot` 500ms 超时返回缓存快照，`Stop` 成功/ForceStop 成功才清空 sessionId 并解除代理。
 - **日志**：UI 与宿主共用 `debug-security.log`；`LogService.DebugFile` 必须用共享打开（`FileMode.Append` + `FileShare.ReadWrite|Delete`）+ 重试，不能改回 `File.AppendAllText`（并发会静默丢日志）。
 - **验证/发布**：`_测试/UI/EngineHostTests.cs` 16 项（Wire 往返、宿主启动 ping/list、Start 拒绝 RPC、连接断开重连、shutdownIfIdle 退出）；Windows 服务注册与真实盘端到端需管理员真机。构建/发布必须把 `FlyDisk.EngineHost.exe` 与主程序放同一目录（2026-12-20 §26 已重建两套 zip，包内同目录含 EngineHost/Rescue 并经解压复验通过；旧 zip 未并入为历史）。回退开关：`FLYDISK_LOCAL_ENGINE=1` 或移除宿主 exe。
@@ -313,6 +314,14 @@
 04 册逐项回源、提交、专项/全量数字、真机边界见 `docs/Gate1_中低优先修复执行记录_20261220.md`；高优先与真机见 `docs/Gate1_高优先修复执行记录_20261220.md`、`docs/Gate1_真机验收记录_20261220.md`。
 
 ---
+
+### 2.14 Gate 4 不变量（2026-12-21；旧 §2.9/2.11 对应句以本节为准）
+
+- **宿主/凭据（FD-019）**：提权宿主/服务管道 ACL 仅 Administrators+SYSTEM；首个管道 `PipeOptions.FirstPipeInstance` 防第二宿主；hello 协议版本严格相等才复用连接；提权进程忽略 `FLYDISK_ENGINE_PIPE`/`FLYDISK_ENGINE_HOST_EXE`，未提权也只接受应用目录内宿主路径。凭据文件 ACL 失败 fail-closed（先收紧空临时文件 ACL 再写密文并复核），`IscsiCredential.ToString` 脱敏，无公开 `ChapSecret`，target 停止清 CHAP。CHAP/授权成功后才释放旧会话/旧连接（含同 CID 连接恢复）；`ConnectionManager.RemoveConnection` 按对象引用；登录参数只在重组完整文本后脱敏。
+- **宿主状态（FD-020，部分）**：除 startSession 外所有 RemoteEngineSession RPC `allowStartHost:false`；stop/forceStop 未知会话返回 UnknownSession 错误，tryStopForShutdown 未知返回 false，重复 SessionId 拒绝/冲突回滚；drain 提示 30s/断连/非法 choice 一律默认 0=继续等待（仅显式 1 强制）；Form1 每秒快照改后台单飞 Task+BeginInvoke。**残余：断开 UI 失联对账、按 SessionId 串行化、OnStop 总时限未做。**
+- **单实例（FD-021）**：`Global\FlyDisk.SingleInstance`，整机只允许一个 FlyDisk；第二实例仅唤窗退出，不跑清理/不碰配置。
+- **Rescue（FD-022/110/118/124/125/126）**：`RescueGuard` 同时看进程/FlyDisk.EngineHost/Global 互斥体/FlyDiskEngineHost 服务/EngineHost 管道，查不到或拒绝访问也算阻塞，改盘前多次复查；MSiSCSI 三态，Unknown/枚举失败 fail-closed exit3；日志待处理计数复用 JournalTrustProbe；manifest asInvoker（真实磁盘操作仍 IsAdmin 硬门）；清理后等 10 秒并按原盘号+身份唯一选盘，OnlineKnown=false 不联机。
+- **iSCSI 输入（FD-112~117/119/120/122/123）**：SCSI 数据总长上限 256MiB，DataSegmentLength/FirstBurst 校验；Data-Out 顺序 BufferOffset/段长/范围校验；接收缓冲拒绝超缓冲声明长度；Write 的 data.Length 必须等于 CDB 块数×扇区；SynchronizeCache 用 ulong/范围校验；CountdownLatch 是锁状态机（Add(0) no-op、超时 false、可复用）；端口 1..65535，多盘基准+序号前置校验，合法监听只允许 127.0.0.1。FD-115/116 及 FD-111 为 Gate1 FD-002/9b03570 同源。
 
 ## 三、目录结构（实际）
 
