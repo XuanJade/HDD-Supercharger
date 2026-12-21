@@ -34,10 +34,11 @@ namespace FlyDisk
         /// 分别双击"也会被认成同一个程序。这正是要的：两份各跑一份会撞 iSCSI 的 3260 端口、
         /// L2 的 cache.lock 与目标盘独占，只会留下更难懂的报错。
         ///
-        /// 不带 <c>Global\</c> 前缀 ⇒ 作用域是**当前登录会话**：同一台机器上另一个用户各跑一份是允许的
-        /// （两人各用各的盘，本就不该互相打断）。
+        /// FD-021：带 <c>Global\</c> 前缀 ⇒ 作用域是**整台机器**。配置/状态/CHAP 凭据在 %ProgramData%、
+        /// 默认端口和 EngineHost 管道名也都是机器级资源，因此不再允许另一登录会话各跑一份；
+        /// 第二个实例只负责唤起已有窗口后退出，不执行启动清理、不碰配置/会话/端口。
         /// </summary>
-        private const string SingleInstanceMutexName = "FlyDisk.SingleInstance";
+        internal const string SingleInstanceMutexName = "Global\\FlyDisk.SingleInstance";
 
         /// <summary>
         /// 自定义窗口消息：第二个实例用它请已有实例把主窗口叫到前台（见 <c>Form1.WndProc</c>）。
