@@ -1257,6 +1257,12 @@ namespace FlyDisk.Engine
                 {
                     LogService.DebugFile(
                         $"CacheService 淘汰自检：块 {blockIndex} 的索引指向节点 {slotRef.NodeIndex}，链上却是 {index}（节点已被顶替）");
+                    // FD-094：_blocks 的条目已经 TryRemove 成功 ⇒ 这个槽只由本次淘汰负责。节点号不匹配不是
+                    // “不归还”的理由（旧代码只摘链不还槽：_usedSlots/_cachedBlocks 永久泄漏）。按实际槽回收，
+                    // 同时摘链、还节点，让三个计数一起回落到一致状态。
+                    ReturnFreeSlot(slotRef);
+                    Interlocked.Decrement(ref _cachedBlocks);
+                    freed = true;
                 }
             }
 
