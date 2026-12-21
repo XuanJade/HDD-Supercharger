@@ -802,7 +802,9 @@ namespace FlyDisk.Engine
                                     else
                                     {
                                         status = L2LedgerStatus.Recovered;
-                                        source = header.Source;
+                                        // W9：Recovered 的基线来自日志里最后一条 CleanCommit；检查点头可能是
+                                        // 更早的检查点（干净停止未达检查点阈值时只追加 CleanCommit）。
+                                        source = LastCleanCommitSource(header.Source, frames);
                                     }
                                 }
                             }
@@ -837,6 +839,20 @@ namespace FlyDisk.Engine
                 LogRecords = logRecords,
             };
             return true;
+        }
+
+        /// <summary>
+        /// W9：日志中最后一条 CleanCommit 的源盘写入基线；没有则退回检查点头的基线。
+        /// 探测（Recovered 状态）与引擎装载（_loadedSourceState）必须用同一口径，否则
+        /// 预检看到 Unknown 会让一次本可信任的恢复再弹 T6，或热会话丢失 Live。
+        /// </summary>
+        private static L2SourceState LastCleanCommitSource(L2SourceState fallback, List<L2LogFrame> frames)
+        {
+            for (int i = frames.Count - 1; i >= 0; i--)
+            {
+                if (frames[i].Kind == L2LogFrameKind.CleanCommit) return frames[i].Source;
+            }
+            return fallback;
         }
 
         /// <summary>只读取出账本里的源盘写入基线；账本不是 Clean 时返回 false。</summary>
@@ -2336,6 +2352,9 @@ namespace FlyDisk.Engine
                     {
                         L2LogFrame lastFrame = frames[frames.Count - 1];
                         if (lastFrame.Kind == L2LogFrameKind.DirtyCommit) return false;
+                        // FD-005/FD-102：只取检查点头会漏掉日志尾部的 CleanCommit 基线，
+                        // 导致干净停止后的全命中热会话丢失 Live，下次启动无谓地再弹 T6。
+                        _loadedSourceState = LastCleanCommitSource(h.Source, frames);
                         ReplayedLogRecords = L2LedgerLog.CountOps(frames);
                         if (!ApplyLogRecords(frames, effectiveSlotCount)) return false;
                     }

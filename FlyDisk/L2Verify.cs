@@ -330,15 +330,49 @@ namespace FlyDisk.Engine
         {
             if (_container == null || !_stampRotated) return;
 
+            // FD-005：独立校验确认的是一份刚刚逐块与源盘比对过的账本；此时应写当前 SMART 计数作为
+            // 新基线，而不是把 Source 清成 Unknown（那会让下一次启动因 Unknown 基线重复要求校验）。
+            // 校验期间源盘已脱机且只用只读句柄访问，读到的计数可作为“校验完成时”的基线。
+            L2SourceState baseline = ReadVerifiedBaseline();
             WriteContainerHeader(_indexContainerId);
-            WriteIndexClean();
-            MarkLogCleanForV5();
+            WriteIndexClean(baseline);
+            MarkLogCleanForV5(baseline);
             _stampRotated = false;
-            LogService.DebugFile($"L2 校验：账本已确认与源盘一致，容器身份戳已写回 0x{_indexContainerId:X16}");
+            LogService.DebugFile($"L2 校验：账本已确认与源盘一致，容器身份戳已写回 0x{_indexContainerId:X16}" +
+                                 (baseline.HasBaseline
+                                     ? $"，新写入基线 {baseline.LbaWritten}（Valid={baseline.Valid} Live={baseline.Live}）"
+                                     : "，读不到 SMART 写入计数：基线保持 Unknown（下次启动仍会要求校验/风险确认）"));
         }
 
-        /// <summary>校验干净：把索引头状态写回 Clean，并清掉旧的源盘写入基线（下一次干净停止再写）。</summary>
-        private void WriteIndexClean()
+        /// <summary>FD-005：校验完成时的源盘 SMART 基线；计数器不可读返回 Unknown（fail-closed）。</summary>
+        private L2SourceState ReadVerifiedBaseline()
+        {
+            try
+            {
+                if (_device != null && _device.TryReadSmartCounters(out SmartCounterSnapshot snapshot) && snapshot.Valid)
+                {
+                    return new L2SourceState
+                    {
+                        LbaWritten = unchecked((long)snapshot.Written),
+                        LbaRead = unchecked((long)snapshot.Read),
+                        PowerCycles = snapshot.PowerCycles,
+                        // 全量逐块比对已证明这份缓存与源盘一致；该基线是校验完成时重新取得的，
+                        // 记为 Live 才能让紧接着的下一次启动按 Matching 直接信任，不再重复要求校验。
+                        Flags = L2SourceFlags.Valid | L2SourceFlags.Live | L2SourceFlags.HasBaseline,
+                        StopUtcTicks = DateTime.UtcNow.Ticks,
+                    };
+                }
+                LogService.DebugFile("L2 校验：确认时读不到源盘 SMART 写入计数，基线保持 Unknown（下次启动仍会要求校验）");
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"L2 校验：确认时读取源盘 SMART 写入计数失败：{ex.Message}（基线保持 Unknown）");
+            }
+            return L2SourceState.Unknown;
+        }
+
+        /// <summary>校验干净：把索引头状态写回 Clean，并写入本次校验完成时的源盘写入基线。</summary>
+        private void WriteIndexClean(L2SourceState baseline)
         {
             if (_indexHeaderBytes == null) return;
             try
@@ -346,7 +380,7 @@ namespace FlyDisk.Engine
                 if (!L2IndexHeader.TryRead(_indexHeaderBytes, out L2IndexHeader header)) return;
                 header.State = L2LedgerState.Clean;
                 header.ContainerId = _indexContainerId;
-                header.Source = L2SourceState.Unknown;
+                header.Source = baseline;
 
                 byte[] updated = header.ToBytes();
                 string indexPath = Path.Combine(_dir, IndexFileName);
@@ -364,7 +398,7 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>W9：校验确认后，让 v5 日志以 Clean 状态收口（否则旧日志尾部的 Recovered/Dirty 记录仍会盖过检查点头）。</summary>
-        private void MarkLogCleanForV5()
+        private void MarkLogCleanForV5(L2SourceState baseline)
         {
             if (_indexHeaderBytes == null) return;
             if (!L2IndexHeader.TryRead(_indexHeaderBytes, out L2IndexHeader header)) return;
@@ -385,7 +419,7 @@ namespace FlyDisk.Engine
                     using (log)
                     {
                         appended = log.AppendControl(L2LogFrameKind.DataBarrier) &&
-                                   log.AppendControl(L2LogFrameKind.CleanCommit) && log.Flush(true);
+                                   log.AppendControl(L2LogFrameKind.CleanCommit, baseline) && log.Flush(true);
                     }
                 }
                 if (!appended)
