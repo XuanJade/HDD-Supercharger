@@ -298,6 +298,70 @@ namespace FlyDisk.Engine
             }
         }
 
+        /// <summary>
+        /// FD-091：在调用方已经持有一致快照/已复制字节的前提下，直接以可信的 lastLsn 打开日志追加。
+        /// 只校验头（不再全文件重读解析），供异步检查点交接后的新日志句柄使用。
+        /// </summary>
+        public static bool TryOpenTrustedAppend(string path, L2LogHeader expected, long lastLsn,
+            out L2LedgerLog? log, out string error)
+        {
+            log = null;
+            error = string.Empty;
+            FileStream? fs = null;
+            try
+            {
+                fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None);
+                if (fs.Length < L2LedgerFormat.LogHeaderSize) { error = "log too short"; return false; }
+                byte[] hb = new byte[L2LedgerFormat.LogHeaderSize];
+                fs.Position = 0;
+                fs.ReadExactly(hb, 0, hb.Length);
+                if (!TryParseHeader(hb, out L2LogHeader actual) || !HeaderMatches(actual, expected))
+                {
+                    error = "log header mismatch";
+                    return false;
+                }
+                fs.Position = fs.Length;
+                log = new L2LedgerLog(path, fs, actual, lastLsn);
+                fs = null;   // ownership transferred to log
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                try { fs?.Dispose(); } catch { }
+            }
+        }
+
+        /// <summary>FD-091：把当前日志的有效字节区间 [from,to) 原样复制到目标流（不重编码 CRC/LSN）。</summary>
+        public bool TryCopyRangeTo(Stream destination, long from, long to, out string error)
+        {
+            error = string.Empty;
+            if (_faulted || _stream == null) { error = "log faulted"; return false; }
+            try
+            {
+                if (from < L2LedgerFormat.LogHeaderSize || to < from || to > _stream.Length)
+                { error = "range invalid"; return false; }
+                long saved = _stream.Position;
+                _stream.Position = from;
+                byte[] buf = new byte[1 << 20];
+                long remaining = to - from;
+                while (remaining > 0)
+                {
+                    int n = _stream.Read(buf, 0, (int)Math.Min(buf.Length, remaining));
+                    if (n <= 0) { _stream.Position = saved; error = "short read"; return false; }
+                    destination.Write(buf, 0, n);
+                    remaining -= n;
+                }
+                _stream.Position = saved;
+                return true;
+            }
+            catch (Exception ex) { error = ex.Message; return false; }
+        }
+
         private bool AppendFrame(L2LogFrameKind kind, byte[] payload, L2SourceState source = default)
         {
             if (_faulted || _stream == null) return false;

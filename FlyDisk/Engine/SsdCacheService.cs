@@ -269,6 +269,29 @@ namespace FlyDisk.Engine
         internal static Action<string>? MetadataLogFaultHook;
         /// <summary>FD-089 测试钩子：限制容器最大可增长到的字节数（模拟卷满/扩容失败）；null=不限制。</summary>
         internal static long? GrowthLimitOverride;
+        // ===== FD-091：运行期检查点后台化（短暂停快照 → 后台写 index.tmp → 尾日志续接）=====
+        private readonly object _checkpointScheduleLock = new object();
+        private Thread? _checkpointWorker;
+        private volatile bool _asyncCheckpointCancelled;
+        private bool _checkpointPause;   // 受 _freezeSync 保护：短暂停读/变更入口，等 active 清空后复制快照
+        private int _activeReads;        // FD-091：正在读容器的 TryRead 数（capture 的 _container.Flush/数组复制不能与读并发）
+        private const int MaxAsyncSnapshotSlots = 4_000_000;   // 超过此槽数退回既有同步检查点（避免巨型数组副本）
+        private const string AsyncIndexTempFileName = "index.async.tmp";
+        private const string AsyncLogTempFileName = "index.log.async.tmp";
+        internal static long? AsyncSnapshotMaxSlotsOverride;   // 测试钩子
+        private sealed class L2CheckpointSnapshot
+        {
+            public long BaseGeneration;
+            public long Lsn;
+            public long LogOffset;            // 捕获时日志的流长度（L0 之后尾帧从该偏移开始）
+            public int SlotCount, BlockSize;
+            public long ContainerId, DeviceIdentity;
+            public int MHead, MCount, GhostHead, GhostCount, UsedSlots;
+            public long[] SlotBlockIndex = Array.Empty<long>();
+            public byte[] SlotFlags = Array.Empty<byte>();
+            public int[] Ring = Array.Empty<int>();
+            public long[] GhostRing = Array.Empty<long>();
+        }
         /// <summary>W9 统计：本次载入重放的日志记录数、丢弃的损坏/尾部记录数。</summary>
         public int ReplayedLogRecords { get; private set; }
         public int DroppedLogTailRecords { get; private set; }
@@ -1320,6 +1343,25 @@ namespace FlyDisk.Engine
         /// </summary>
         public bool TryRead(long blockIndex, byte[] buffer, int offset, bool touch = true)
         {
+            // FD-091：后台 capture 的 _container.Flush(true) 和表复制必须独占容器；读也走同一短暂停闸。
+            // Freeze 后仍允许读（与 FD-096 语义一致）；这里只等 _checkpointPause 清除。
+            lock (_freezeSync)
+            {
+                while (_checkpointPause) Monitor.Wait(_freezeSync);
+                _activeReads++;
+            }
+            try { return TryReadCore(blockIndex, buffer, offset, touch); }
+            finally
+            {
+                lock (_freezeSync)
+                {
+                    if (--_activeReads <= 0) Monitor.PulseAll(_freezeSync);
+                }
+            }
+        }
+
+        private bool TryReadCore(long blockIndex, byte[] buffer, int offset, bool touch)
+        {
             if (!TryFindInL2(blockIndex, out int slot))
             {
                 Interlocked.Increment(ref _missBlocks);
@@ -1617,6 +1659,9 @@ namespace FlyDisk.Engine
             if (t_mutationDepth > 0) { t_mutationDepth++; return true; }
             lock (_freezeSync)
             {
+                // FD-091：后台检查点复制/交接的短暂停。这里必须等待，不能像 Freeze 那样直接 return：
+                // 丢了 InvalidateRange 会返回陈旧缓存（数据正确性事故）。
+                while (_checkpointPause && !_frozen && !_freezing) Monitor.Wait(_freezeSync);
                 if (_frozen || _freezing) return false;
                 _activeMutations++;
             }
@@ -2078,6 +2123,8 @@ namespace FlyDisk.Engine
         public void CommitLedger(LedgerCommit kind, L2SourceState? sourceState = null)
         {
             if (kind == LedgerCommit.None) return;
+            // FD-091：停止/提交前先让后台检查点退出（CancelAsyncCheckpointAndWait 会唤醒暂停等待并 Join）。
+            CancelAsyncCheckpointAndWait();
             if (_container == null || !_persistLedger) return;
             if (_freezeTimedOut)
             {
@@ -2221,7 +2268,28 @@ namespace FlyDisk.Engine
 
         private void MaybeCheckpointPending()
         {
-            if (!_checkpointPending || _frozen || _log == null || _log.Faulted || _container == null || !_persistLedger) return;
+            if (!_checkpointPending || _frozen || _freezing || _log == null || _log.Faulted || _container == null || !_persistLedger) return;
+            // FD-091：默认不在 SCSI 命令路径内联写整份索引。阈值只负责置 pending；后台协调线程做
+            // 「短暂停快照 → 后台写 index.async.tmp → 尾日志续接 → 原子交接」。超过槽数上限时保留旧同步路径。
+            long maxAsync = AsyncSnapshotMaxSlotsOverride ?? MaxAsyncSnapshotSlots;
+            if (_slotCount > maxAsync) { RunSynchronousCheckpointPending(); return; }
+            lock (_checkpointScheduleLock)
+            {
+                if (_checkpointWorker != null || _asyncCheckpointCancelled) return;
+                var worker = new Thread(AsyncCheckpointWorkerLoop)
+                {
+                    IsBackground = true,
+                    Name = "FlyDisk.L2Checkpoint",
+                };
+                _checkpointWorker = worker;
+                worker.Start();
+            }
+        }
+
+        /// <summary>槽数超过 MaxAsyncSnapshotSlots 或显式关闭异步时，保留原同步检查点（行为同 FD-091 前）。</summary>
+        private void RunSynchronousCheckpointPending()
+        {
+            if (!_checkpointPending || _frozen || _freezing || _log == null || _log.Faulted || _container == null || !_persistLedger) return;
             _checkpointPending = false;
             try
             {
@@ -2233,6 +2301,235 @@ namespace FlyDisk.Engine
             catch (Exception ex)
             {
                 MarkLogFault(ex);
+            }
+        }
+
+        /// <summary>FD-091：取消并等待后台检查点线程退出（CommitLedger/Release 前调用，防止交接与 dispose 并发）。</summary>
+        private void CancelAsyncCheckpointAndWait()
+        {
+            Thread? t;
+            lock (_checkpointScheduleLock)
+            {
+                _asyncCheckpointCancelled = true;
+                t = _checkpointWorker;
+            }
+            lock (_freezeSync) { Monitor.PulseAll(_freezeSync); }
+            if (t != null && !ReferenceEquals(t, Thread.CurrentThread))
+            {
+                try { t.Join(); } catch (Exception ex) { LogService.DebugFile($"FD-091 等待检查点线程退出失败：{ex.Message}"); }
+            }
+        }
+
+        private void AsyncCheckpointWorkerLoop()
+        {
+            string tempIndexPath = Path.Combine(_dir, AsyncIndexTempFileName);
+            try
+            {
+                while (true)
+                {
+                    if (_asyncCheckpointCancelled || _frozen || _freezing || !_checkpointPending) return;
+                    if (_log == null || _log.Faulted || _container == null || !_persistLedger) return;
+                    L2CheckpointSnapshot? snap = CaptureAsyncCheckpointSnapshot();
+                    if (snap == null) return;
+                    if (_asyncCheckpointCancelled) return;
+                    WriteAsyncCheckpointIndexFile(snap, tempIndexPath);
+                    if (_asyncCheckpointCancelled || _frozen || _freezing) return;
+                    MetadataLogFaultHook?.Invoke("checkpoint-async-written");
+                    if (_asyncCheckpointCancelled || _frozen || _freezing) return;
+                    bool ok = HandoffAsyncCheckpoint(snap, tempIndexPath, out bool cancelled, out string error);
+                    if (!ok)
+                    {
+                        if (cancelled || _asyncCheckpointCancelled) return;
+                        throw new IOException("FD-091 async checkpoint handoff failed: " + error);
+                    }
+                    if (!_checkpointPending) return;
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                if (!_asyncCheckpointCancelled) MarkLogFault(ex);
+            }
+            finally
+            {
+                try { if (File.Exists(tempIndexPath)) File.Delete(tempIndexPath); } catch { }
+                try { if (File.Exists(Path.Combine(_dir, AsyncLogTempFileName))) File.Delete(Path.Combine(_dir, AsyncLogTempFileName)); } catch { }
+                lock (_checkpointScheduleLock)
+                {
+                    if (ReferenceEquals(_checkpointWorker, Thread.CurrentThread)) _checkpointWorker = null;
+                }
+                if (!_asyncCheckpointCancelled && _checkpointPending && !_frozen && !_freezing && _persistLedger)
+                    MaybeCheckpointPending();
+            }
+        }
+
+        /// <summary>
+        /// FD-091 捕获：在 _freezeSync 下置 _checkpointPause 等 active==0，持锁做 O(slotCount) 的状态复制。
+        /// 这里包含容器 Flush(true)：否则快照可能引用只在页缓存中的新数据；刷盘后数据在快照 LSN 处持久。
+        /// 返回 null 表示被 Freeze/取消/状态变化中止，不是故障。
+        /// </summary>
+        private L2CheckpointSnapshot? CaptureAsyncCheckpointSnapshot()
+        {
+            lock (_freezeSync)
+            {
+                if (_asyncCheckpointCancelled || _frozen || _freezing || _freezeTimedOut || !_persistLedger ||
+                    _log == null || _log.Faulted || _container == null || !_checkpointPending) return null;
+                _checkpointPause = true;
+                try
+                {
+                    while ((_activeMutations > 0 || _activeReads > 0) && !_frozen && !_freezing && !_freezeTimedOut && !_asyncCheckpointCancelled)
+                        Monitor.Wait(_freezeSync, 50);
+                    if (_activeMutations > 0 || _activeReads > 0 || _frozen || _freezing || _freezeTimedOut || _asyncCheckpointCancelled ||
+                        !_persistLedger || _log == null || _log.Faulted || _container == null) return null;
+                    MetadataLogFaultHook?.Invoke("checkpoint-async-capture");
+                    _container.Flush(true);   // 快照前数据持久化（短暂停内的唯一 IO）
+                    CompactHolesForCheckpoint();
+                    if (!_log.Flush(false)) throw new IOException("FD-091 snapshot log flush (non-durable) failed");
+                    long l0 = _log.LastLsn;
+                    var snap = new L2CheckpointSnapshot
+                    {
+                        BaseGeneration = _generation, Lsn = l0, LogOffset = _log.Length,
+                        SlotCount = _slotCount, BlockSize = _blockSize,
+                        ContainerId = _containerId, DeviceIdentity = _deviceIdentity,
+                        MHead = _mHead, MCount = _mCount, GhostHead = _ghostHead, GhostCount = _ghostCount,
+                        UsedSlots = (int)Interlocked.Read(ref _usedSlots),
+                        SlotBlockIndex = (long[])_slotBlockIndex.Clone(),
+                        SlotFlags = (byte[])_slotFlags.Clone(),
+                        Ring = (int[])_mRing.Clone(), GhostRing = (long[])_ghostRing.Clone(),
+                    };
+                    LogService.DebugFile($"FD-091 异步检查点快照捕获：LSN {l0}、M {snap.MCount}、G {snap.GhostCount}、" +
+                        $"槽 {snap.SlotCount}、日志偏移 {snap.LogOffset}");
+                    return snap;
+                }
+                finally
+                {
+                    _checkpointPause = false;
+                    Monitor.PulseAll(_freezeSync);
+                }
+            }
+        }
+
+        private void WriteAsyncCheckpointIndexFile(L2CheckpointSnapshot snap, string tempPath)
+        {
+            MetadataLogFaultHook?.Invoke("checkpoint-async-write");
+            int mCount = 0;
+            for (int i = 0; i < snap.MCount; i++)
+            {
+                int slot = snap.Ring[(snap.MHead + i) % snap.Ring.Length];
+                if (snap.SlotBlockIndex[slot] >= 0) mCount++;
+            }
+            if (mCount != snap.MCount)
+                throw new InvalidOperationException("FD-091 snapshot ring has holes");
+            using var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16);
+            var header = new L2IndexHeader
+            {
+                Version = L2LedgerFormat.IndexVersion, State = L2LedgerState.Dirty, BlockSize = snap.BlockSize,
+                SlotCount = snap.SlotCount, MCount = mCount, GhostCount = snap.GhostCount,
+                Generation = snap.BaseGeneration + 1, ContainerId = snap.ContainerId,
+                DeviceIdentity = snap.DeviceIdentity, Source = L2SourceState.Unknown,
+                CheckpointLsn = snap.Lsn, LogVersion = L2LedgerFormat.LogVersion,
+            };
+            fs.Write(header.ToBytes(), 0, INDEX_HEADER_SIZE);
+            ulong bodyHash;
+            using (var body = new HashingStream(fs))
+            {
+                using (var bw = new BinaryWriter(body, Encoding.UTF8, leaveOpen: true))
+                {
+                    for (int i = 0; i < mCount; i++)
+                    {
+                        if ((i & 4095) == 0 && _asyncCheckpointCancelled) throw new OperationCanceledException();
+                        int slot = snap.Ring[(snap.MHead + i) % snap.Ring.Length];
+                        bw.Write(slot); bw.Write(snap.SlotBlockIndex[slot]); bw.Write(snap.SlotFlags[slot]);
+                    }
+                    for (int i = 0; i < snap.GhostCount; i++)
+                    {
+                        if ((i & 4095) == 0 && _asyncCheckpointCancelled) throw new OperationCanceledException();
+                        bw.Write(snap.GhostRing[(snap.GhostHead + i) % snap.GhostRing.Length]);
+                    }
+                }
+                bodyHash = body.Hash;
+            }
+            byte[] trailer = new byte[8];
+            BitConverter.TryWriteBytes(trailer, bodyHash);
+            fs.Write(trailer, 0, trailer.Length);
+            fs.Flush(true);
+        }
+
+        /// <summary>
+        /// FD-091 交接：第二个短暂停。把 L0 之后的原始日志帧搬到新 generation 的新日志，再原子替换日志/索引，
+        /// 并换用新日志句柄。成功返回 true；cancelled 表示被 Freeze/取消中止（无磁盘替换）；失败 error 非空。
+        /// </summary>
+        private bool HandoffAsyncCheckpoint(L2CheckpointSnapshot snap, string tempIndexPath, out bool cancelled, out string error)
+        {
+            cancelled = false; error = string.Empty;
+            long t0 = Environment.TickCount64;
+            lock (_freezeSync)
+            {
+                if (_asyncCheckpointCancelled || _frozen || _freezing || _freezeTimedOut || !_persistLedger ||
+                    _log == null || _log.Faulted || _container == null) { cancelled = true; return false; }
+                _checkpointPause = true;
+                try
+                {
+                    while ((_activeMutations > 0 || _activeReads > 0) && !_frozen && !_freezing && !_freezeTimedOut && !_asyncCheckpointCancelled)
+                        Monitor.Wait(_freezeSync, 50);
+                    if (_activeMutations > 0 || _activeReads > 0 || _frozen || _freezing || _freezeTimedOut || _asyncCheckpointCancelled ||
+                        !_persistLedger || _log == null || _log.Faulted || _container == null) { cancelled = true; return false; }
+                    if (_generation != snap.BaseGeneration) { error = "generation changed during async checkpoint"; return false; }
+                    MetadataLogFaultHook?.Invoke("checkpoint-async-handoff");
+                    if (!_log.Flush(false)) { error = "log flush before handoff failed"; return false; }
+                    long l1 = _log.LastLsn;
+                    long oldLength = _log.Length;
+                    if (l1 < snap.Lsn || oldLength < snap.LogOffset) { error = "log moved backwards"; return false; }
+                    string logPath = Path.Combine(_dir, L2LedgerFormat.LogFileName);
+                    string logTmpPath = Path.Combine(_dir, AsyncLogTempFileName);
+                    var newHeader = new L2LogHeader
+                    {
+                        Generation = snap.BaseGeneration + 1, BaseLsn = snap.Lsn, ContainerId = snap.ContainerId,
+                        DeviceIdentity = snap.DeviceIdentity, BlockSize = snap.BlockSize, SlotCount = snap.SlotCount,
+                    };
+                    using (var outp = new FileStream(logTmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16))
+                    {
+                        byte[] hb = L2LedgerLog.BuildHeader(newHeader);
+                        outp.Write(hb, 0, hb.Length);
+                        if (!_log.TryCopyRangeTo(outp, snap.LogOffset, oldLength, out string copyErr))
+                        { error = "tail copy failed: " + copyErr; return false; }
+                        outp.Flush(true);
+                    }
+                    if (!L2LedgerLog.TryOpenTrustedAppend(logTmpPath, newHeader, l1, out L2LedgerLog? tempLog, out string trErr) || tempLog == null)
+                    { error = "tail log reopen failed: " + trErr; return false; }
+                    using (tempLog)
+                    {
+                        if (!tempLog.AppendControl(L2LogFrameKind.SessionStart) || !tempLog.Flush(true))
+                        { error = "tail log SessionStart append failed"; return false; }
+                    }
+                    long liveLastLsn = l1 + 1;
+                    // 从这里开始是磁盘替换：不再因取消中止（之前已全部准备好）。失败由调用方 MarkLogFault。
+                    _log.Dispose();
+                    _log = null;
+                    File.Move(logTmpPath, logPath, overwrite: true);
+                    string indexPath = Path.Combine(_dir, IndexFileName);
+                    if (File.Exists(indexPath)) File.Replace(tempIndexPath, indexPath, null);
+                    else File.Move(tempIndexPath, indexPath);
+                    if (!L2LedgerLog.TryOpenTrustedAppend(logPath, newHeader, liveLastLsn,
+                            out L2LedgerLog? liveLog, out string openErr) || liveLog == null)
+                    { error = "new log reopen failed: " + openErr; return false; }
+                    _log = liveLog;
+                    _log.OpsSinceBarrier = 0;
+                    _dataBytesSinceBarrier = 0;
+                    _generation = snap.BaseGeneration + 1;
+                    _checkpointLsn = snap.Lsn;
+                    _checkpointPending = _log.Length >= CheckpointThresholdBytes;
+                    _lastFlushMs = Environment.TickCount64 - t0;
+                    LogService.DebugFile($"FD-091 异步检查点交接完成：代 {_generation}、检查点 LSN {snap.Lsn}、" +
+                        $"尾帧 {liveLastLsn - snap.Lsn - 1}、新日志 {_log.Length} B、交接 {_lastFlushMs} ms");
+                    return true;
+                }
+                catch (Exception ex) { error = ex.Message; return false; }
+                finally
+                {
+                    _checkpointPause = false;
+                    Monitor.PulseAll(_freezeSync);
+                }
             }
         }
 
@@ -2997,6 +3294,8 @@ namespace FlyDisk.Engine
         /// </summary>
         public void Release()
         {
+            // FD-091：还在写 index.async.tmp 的后台检查点线程必须先退出，再释放容器/日志句柄。
+            CancelAsyncCheckpointAndWait();
             try { _log?.Dispose(); } catch { }
             _log = null;
             try { _container?.Dispose(); }
