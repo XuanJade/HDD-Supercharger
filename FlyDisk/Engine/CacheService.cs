@@ -169,6 +169,8 @@ namespace FlyDisk.Engine
 
         private readonly byte[] _readOutcomeRing;
         private long _readOutcomeWritten;
+        // FD-104：整圈“最近 1GB”窗口的累计三分类，写入时 O(1) 维护，快照不再每秒扫 26 万格。
+        private long _readOutcome1G_L1, _readOutcome1G_L2, _readOutcome1G_Source;
 
         // ===== 二级缓存（L2：SSD，M 环 + ghost，跨重启存活）=====
         private readonly SsdCacheService? _ssd;
@@ -200,6 +202,13 @@ namespace FlyDisk.Engine
             _blockSize = geometry.BlockSize;
             _slabBytes = geometry.SlabBytes;
             _slotsPerSlab = geometry.SlotsPerSlab;
+            // FD-104：正的 L1MaxBytes 若小于一个 Slab，旧 CanCache/AllocateSlabLocked 会永久“静默失效”
+            // （CanCache 先在 UsedSlots==0 分支 return false）。规范化到至少一个 Slab 并明确记日志。
+            if (_l1MaxBytes > 0 && _l1MaxBytes < _slabBytes)
+            {
+                LogService.DebugFile($"CacheService：L1MaxBytes {_l1MaxBytes} 小于一个 Slab {_slabBytes}，已提升为 1 个 Slab（不再静默禁用）");
+                _l1MaxBytes = _slabBytes;
+            }
             _readOutcome1M = Math.Max(1, (int)(1024L * 1024 / _blockSize));
             _readOutcomeRing = new byte[Math.Max(1, (int)(1024L * 1024 * 1024 / _blockSize))];
 
@@ -355,7 +364,9 @@ namespace FlyDisk.Engine
             stats.L1MissBlocksTotal = Interlocked.Read(ref _missBlocks);
             stats.L1WriteUpdateBlocksTotal = Interlocked.Read(ref _writeUpdateBlocks);
             stats.Recent1MB = ScanReadOutcome(_readOutcome1M);
-            stats.Recent1GB = ScanReadOutcome(_readOutcomeRing.Length);
+            stats.Recent1GB = new ReadOutcomeWindow(
+                Interlocked.Read(ref _readOutcome1G_L1), Interlocked.Read(ref _readOutcome1G_L2),
+                Interlocked.Read(ref _readOutcome1G_Source));
             stats.SystemMemoryLoad = GetSystemMemoryLoad();
             stats.EvictionThreshold = _evictionThreshold;
             stats.StopCachingThreshold = _stopCachingThreshold;
@@ -793,8 +804,27 @@ namespace FlyDisk.Engine
         /// </summary>
         private void RecordReadOutcome(byte outcome)
         {
+            int length = _readOutcomeRing.Length;
             long n = Interlocked.Increment(ref _readOutcomeWritten);
-            _readOutcomeRing[(int)((n - 1) % _readOutcomeRing.Length)] = outcome;
+            int idx = (int)((n - 1) % length);
+            byte old = _readOutcomeRing[idx];
+            _readOutcomeRing[idx] = outcome;
+            // 环写过一圈后才开始弹出旧格：把它从 1GB 窗口累计里减掉（O(1)，并发下只是近似统计）。
+            if (n > length)
+            {
+                switch (old)
+                {
+                    case OutcomeL1: Interlocked.Decrement(ref _readOutcome1G_L1); break;
+                    case OutcomeL2: Interlocked.Decrement(ref _readOutcome1G_L2); break;
+                    default: Interlocked.Decrement(ref _readOutcome1G_Source); break;
+                }
+            }
+            switch (outcome)
+            {
+                case OutcomeL1: Interlocked.Increment(ref _readOutcome1G_L1); break;
+                case OutcomeL2: Interlocked.Increment(ref _readOutcome1G_L2); break;
+                default: Interlocked.Increment(ref _readOutcome1G_Source); break;
+            }
         }
 
         /// <summary>
