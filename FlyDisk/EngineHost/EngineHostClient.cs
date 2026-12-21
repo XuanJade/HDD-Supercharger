@@ -67,10 +67,40 @@ namespace FlyDisk.EngineIpc
 
         public static string ResolveHostExecutablePath()
         {
-            if (!string.IsNullOrWhiteSpace(HostExecutablePathOverride)) return HostExecutablePathOverride!;
-            string? env = Environment.GetEnvironmentVariable(EngineHostProtocol.HostExeEnvVar);
-            if (!string.IsNullOrWhiteSpace(env)) return env!;
-            return Path.Combine(AppContext.BaseDirectory, "FlyDisk.EngineHost.exe");
+            string? env = null;
+            try { env = Environment.GetEnvironmentVariable(EngineHostProtocol.HostExeEnvVar); }
+            catch { /* 读不到环境变量时退回应用目录内宿主 */ }
+            return ResolveHostExecutablePathCore(HostExecutablePathOverride, env, AppContext.BaseDirectory,
+                !EngineHostProtocol.IsEnvironmentOverrideAllowed());
+        }
+
+        /// <summary>
+        /// FD-019：宿主可执行文件必须是应用目录内的同一个 FlyDisk.EngineHost.exe。
+        /// 提权进程完全忽略 FLYDISK_ENGINE_HOST_EXE；未提权的测试进程才接受目录内的环境覆盖。
+        /// HostExecutablePathOverride 是进程内测试钩子（外部无法设置），保持原有优先级。
+        /// </summary>
+        internal static string ResolveHostExecutablePathCore(string? overridePath, string? envPath,
+            string baseDirectory, bool isElevated)
+        {
+            if (!string.IsNullOrWhiteSpace(overridePath)) return overridePath!;
+            if (!isElevated && !string.IsNullOrWhiteSpace(envPath) && IsPathWithinDirectory(envPath!, baseDirectory))
+                return Path.GetFullPath(envPath!);
+            return Path.Combine(baseDirectory, "FlyDisk.EngineHost.exe");
+        }
+
+        internal static bool IsPathWithinDirectory(string path, string baseDirectory)
+        {
+            try
+            {
+                string full = Path.GetFullPath(path);
+                string root = Path.GetFullPath(baseDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                              + Path.DirectorySeparatorChar;
+                return full.StartsWith(root, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static bool IsLocalEngineForced
@@ -202,17 +232,31 @@ namespace FlyDisk.EngineIpc
         private static async Task<EngineHostConnection?> TryConnectAsync(string pipeName, int timeoutMs)
         {
             var stream = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            EngineHostConnection? conn = null;
             try
             {
                 await stream.ConnectAsync(timeoutMs).ConfigureAwait(false);
-                return new EngineHostConnection(stream);
+                conn = new EngineHostConnection(stream);
+                // FD-019：只接受同一协议版本的宿主；旧宿主没有 hello 应答或版本不符时断开，不当成可用宿主。
+                IpcEnvelope helloEnv = await conn.RequestAsync("hello", null, 1500).ConfigureAwait(false);
+                HostHelloWire? hello = helloEnv.Ok ? EngineHostProtocol.FromElement<HostHelloWire>(helloEnv.Result) : null;
+                if (!IsCompatibleHostHello(hello))
+                {
+                    conn.Dispose();
+                    return null;
+                }
+                return conn;
             }
             catch
             {
+                try { conn?.Dispose(); } catch { }
                 stream.Dispose();
                 return null;
             }
         }
+
+        internal static bool IsCompatibleHostHello(HostHelloWire? hello)
+            => hello != null && hello.ProtocolVersion == EngineHostProtocol.ProtocolVersion;
 
         /// <summary>
         /// FD-001：不启动宿主，连接已运行的 EngineHost 并请求 listSessions。

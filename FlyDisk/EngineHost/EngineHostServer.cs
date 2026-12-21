@@ -36,6 +36,8 @@ namespace FlyDisk.EngineIpc
         private readonly TaskCompletionSource<bool> _shutdown = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Task? _acceptTask;
         private bool _disposed;
+        // FD-019：只有首个监听实例可使用 PipeOptions.FirstPipeInstance；后续实例（服务多个客户端）不能再带该标志。
+        private bool _pipeInstanceClaimed;
 
         public EngineHostServer(string? pipeName = null, bool allowIdleShutdown = true)
         {
@@ -67,13 +69,22 @@ namespace FlyDisk.EngineIpc
             while (!_cts.IsCancellationRequested && !_disposed)
             {
                 NamedPipeServerStream stream;
+                bool isFirstInstance = !_pipeInstanceClaimed;
                 try
                 {
-                    stream = CreatePipeServer();
+                    stream = CreatePipeServer(isFirstInstance);
+                    _pipeInstanceClaimed = true;
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
-                    // 管道名冲突/无法创建时短暂等待后重试
+                    if (isFirstInstance)
+                    {
+                        // FirstPipeInstance 已被另一个宿主占用：本进程不能成为第二个宿主，直接退出而不是等待重试。
+                        LogService.DebugFile($"EngineHost：管道 {_pipeName} 已被另一实例占用，拒绝启动第二宿主：{ex.Message}");
+                        RequestShutdown();
+                        break;
+                    }
+                    // 后续实例无法创建时短暂等待后重试
                     try { await Task.Delay(500, _cts.Token).ConfigureAwait(false); } catch { break; }
                     continue;
                 }
@@ -138,16 +149,18 @@ namespace FlyDisk.EngineIpc
             }
         }
 
-        private NamedPipeServerStream CreatePipeServer()
+        private NamedPipeServerStream CreatePipeServer(bool firstInstance)
         {
             SecurityIdentifier? currentUser = null;
             try { currentUser = WindowsIdentity.GetCurrent().User; }
             catch { /* 仍保留 SYSTEM + Administrators；是否追加当前用户由下面的提升态决定 */ }
 
             PipeSecurity security = CreatePipeSecurity(currentUser, IsCurrentProcessElevatedAdministrator());
+            PipeOptions options = PipeOptions.Asynchronous;
+            if (firstInstance) options |= PipeOptions.FirstPipeInstance;
             return NamedPipeServerStreamAcl.Create(_pipeName, PipeDirection.InOut,
                 NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte,
-                PipeOptions.Asynchronous, 0, 0, security);
+                options, 0, 0, security);
         }
 
         private void RemoveClient(ClientConnection conn)
@@ -245,6 +258,19 @@ namespace FlyDisk.EngineIpc
                     case "ping":
                         await conn.SendResponseAsync(env.Id, EngineHostProtocol.ToElement("pong")).ConfigureAwait(false);
                         return;
+
+                    case "hello":
+                    {
+                        // FD-019：协议版本握手。旧宿主无此方法 → 客户端拒绝复用连接。
+                        var hello = new HostHelloWire
+                        {
+                            ProtocolVersion = EngineHostProtocol.ProtocolVersion,
+                            ProcessId = Environment.ProcessId,
+                            ExecutablePath = Environment.ProcessPath ?? string.Empty,
+                        };
+                        await conn.SendResponseAsync(env.Id, EngineHostProtocol.ToElement(hello)).ConfigureAwait(false);
+                        return;
+                    }
 
                     case "setLanguage":
                     {

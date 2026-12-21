@@ -26,11 +26,15 @@ namespace ISCSI.Server
         {
             lock (m_activeConnections)
             {
-                int connectionIndex = GetConnectionStateIndex(connection.Session, connection.ConnectionParameters.CID);
-                if (connectionIndex >= 0)
+                // FD-019：只移除调用者持有的那个连接对象。失败的新登录连接从未登记进本表，
+                // 若仍按 (session, CID) 查找会误删同 CID 的活跃旧连接（旧 socket 还活着却脱离登记）。
+                for (int connectionIndex = 0; connectionIndex < m_activeConnections.Count; connectionIndex++)
                 {
-                    m_activeConnections.RemoveAt(connectionIndex);
-                    return true;
+                    if (ReferenceEquals(m_activeConnections[connectionIndex], connection))
+                    {
+                        m_activeConnections.RemoveAt(connectionIndex);
+                        return true;
+                    }
                 }
                 return false;
             }

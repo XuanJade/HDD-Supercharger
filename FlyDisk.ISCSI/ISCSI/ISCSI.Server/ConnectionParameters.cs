@@ -62,6 +62,9 @@ namespace ISCSI.Server
         public byte[] ChapChallenge;            // 当前挑战的 CHAP_C 原始字节
         public byte[] ChapExpectedResponse;     // 期望的 CHAP_R（MD5 原始字节，仅内存保存）
         public byte[] ChapExpectedUsername;     // 期望的 CHAP_N（UTF-8 字节，仅内存保存）
+        // FD-019：旧会话/旧连接延迟到 CHAP（或非 CHAP 目标的授权）成功后再替换；未认证请求不得拆掉活跃连接。
+        public ISCSISession PendingReinstatedSession;
+        public ConnectionState PendingReinstatedConnection;
         private Dictionary<uint, string> m_textSequences = new Dictionary<uint, string>();
         private Dictionary<uint, uint> m_taskTagToTransferTag = new Dictionary<uint, uint>();
         // Dictionary of current transfers: <transfer-tag, TransferEntry>

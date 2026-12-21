@@ -90,13 +90,6 @@ namespace ISCSI.Client
             set { m_chapUsername = value; }
         }
 
-        /// <summary>FlyDisk 增量（W8.4）：CHAP 密钥（未配置时为 null；不要在日志中输出）。</summary>
-        public string ChapSecret
-        {
-            get { return m_chapSecret; }
-            set { m_chapSecret = value; }
-        }
-
         /// <summary>FlyDisk 增量（W8.4）：是否已配置完整的 CHAP 凭据。</summary>
         public bool IsChapEnabled
         {

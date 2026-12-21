@@ -122,18 +122,6 @@ namespace ISCSI.Server
             }
         }
 
-        /// <summary>FlyDisk 增量（W8.4）：CHAP 密钥（未启用时为空字符串；不要在日志中输出）。</summary>
-        public string ChapSecret
-        {
-            get
-            {
-                lock (m_chapLock)
-                {
-                    return m_chapSecret;
-                }
-            }
-        }
-
         /// <summary>FlyDisk 增量（W8.4）：供 ISCSIServer 一次读取一致的 CHAP 配置快照。</summary>
         internal bool TryGetChapCredentials(out string username, out string secret)
         {

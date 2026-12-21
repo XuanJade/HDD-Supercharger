@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using FlyDisk.Engine;
@@ -19,13 +20,39 @@ namespace FlyDisk.EngineIpc
         public const string PipeNameEnvVar = "FLYDISK_ENGINE_PIPE";
         public const string HostExeEnvVar = "FLYDISK_ENGINE_HOST_EXE";
         public const string LocalEngineEnvVar = "FLYDISK_LOCAL_ENGINE";
+        /// <summary>FD-019：宿主与客户端必须一致的协议版本（hello 握手校验）。</summary>
+        public const int ProtocolVersion = 1;
+
+        /// <summary>
+        /// FD-019：是否允许环境变量覆盖管道名 / 宿主路径。
+        /// 提权进程绝不接受调用者环境提供的覆盖（普通用户可用环境诱导提权 UI 启动任意 exe / 连接伪造管道）；
+        /// 测试进程（未提权）仍可用环境变量隔离测试管道。
+        /// </summary>
+        public static bool IsEnvironmentOverrideAllowed()
+        {
+            try
+            {
+                using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+                return !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static string ResolvePipeName(string? envValue, bool allowEnvOverride)
+        {
+            if (!allowEnvOverride || string.IsNullOrWhiteSpace(envValue)) return DefaultPipeName;
+            return envValue!;
+        }
 
         public static string PipeName
         {
             get
             {
                 string? value = Environment.GetEnvironmentVariable(PipeNameEnvVar);
-                return string.IsNullOrWhiteSpace(value) ? DefaultPipeName : value;
+                return ResolvePipeName(value, IsEnvironmentOverrideAllowed());
             }
         }
 
@@ -61,6 +88,14 @@ namespace FlyDisk.EngineIpc
         public string? Error { get; set; }
         public string? ErrorKind { get; set; }
         public JsonElement? ErrorData { get; set; }
+    }
+
+    /// <summary>FD-019：客户端连接后首先调用的 hello 应答；协议版本不符或旧宿主无 hello 时拒绝复用该连接。</summary>
+    public sealed class HostHelloWire
+    {
+        public int ProtocolVersion { get; set; }
+        public int ProcessId { get; set; }
+        public string ExecutablePath { get; set; } = string.Empty;
     }
 
     // ===== 基本对象 wire DTO =====

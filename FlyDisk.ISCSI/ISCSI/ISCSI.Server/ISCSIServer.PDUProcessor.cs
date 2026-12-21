@@ -62,7 +62,9 @@ namespace ISCSI.Server
                 {
                     LoginRequestPDU request = (LoginRequestPDU)pdu;
                     string loginIdentifier = String.Format("ISID={0},TSIH={1},CID={2}", request.ISID.ToString("x"), request.TSIH.ToString("x"), request.CID.ToString("x"));
-                    Log(Severity.Verbose, "[{0}] Login Request, current stage: {1}, next stage: {2}, parameters: {3}", loginIdentifier, request.CurrentStage, request.NextStage, FormatNullDelimitedText(request.LoginParametersText));
+                    // FD-019：这里不再直接输出单个 PDU 的原始参数文本——Continue 可把 CHAP 键/值拆到多包。
+                    // 重组的完整参数文本在 GetLoginResponsePDU 里统一脱敏后记录。
+                    Log(Severity.Verbose, "[{0}] Login Request, current stage: {1}, next stage: {2}, continue: {3}", loginIdentifier, request.CurrentStage, request.NextStage, request.Continue);
                     // FlyDisk 增量（T-M04）：登录（含给已有会话加连接）串行化，保证上限检查与 AddConnection 之间无竞态。
                     LoginResponsePDU response;
                     lock (m_loginGate)
@@ -208,9 +210,25 @@ namespace ISCSI.Server
             LogTrace("Leaving ProcessPDU");
         }
 
+        private static readonly string[] ChapLoginParameterNames = { "CHAP_A", "CHAP_C", "CHAP_I", "CHAP_N", "CHAP_R" };
+
+        private static bool IsChapParameterKeyOrFragment(string key)
+        {
+            if (String.IsNullOrEmpty(key)) return false;
+            if (key.IndexOf("CHAP", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            foreach (string name in ChapLoginParameterNames)
+            {
+                if (String.Equals(name, key, StringComparison.OrdinalIgnoreCase)) return true;
+                // 跨 PDU 拆键后的半个键名（如 "CH" / "_R" / "CHAP_"）也按 CHAP 参数脱敏。
+                if (key.Length >= 2 && name.StartsWith(key, StringComparison.OrdinalIgnoreCase)) return true;
+                if (name.EndsWith(key, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
         private static string FormatNullDelimitedText(string text)
         {
-            // FlyDisk 增量（W8.4）：CHAP_C（挑战）与 CHAP_R（响应）不落日志；CHAP_I 为挑战标识符，一并脱敏
+            // FlyDisk 增量（W8.4/FD-019）：CHAP_A/C/I/N/R 及其拆分片段一律脱敏，不把值写进日志。
             string[] entries = text.Split('\0');
             List<string> parts = new List<string>(entries.Length);
             foreach (string entry in entries)
@@ -223,13 +241,16 @@ namespace ISCSI.Server
                 if (separatorIndex >= 0)
                 {
                     string key = entry.Substring(0, separatorIndex);
-                    if (String.Equals(key, "CHAP_C", StringComparison.OrdinalIgnoreCase) ||
-                        String.Equals(key, "CHAP_R", StringComparison.OrdinalIgnoreCase) ||
-                        String.Equals(key, "CHAP_I", StringComparison.OrdinalIgnoreCase))
+                    if (IsChapParameterKeyOrFragment(key))
                     {
                         parts.Add(key + "=<redacted>");
                         continue;
                     }
+                }
+                else if (IsChapParameterKeyOrFragment(entry))
+                {
+                    parts.Add("<redacted>");
+                    continue;
                 }
                 parts.Add(entry);
             }

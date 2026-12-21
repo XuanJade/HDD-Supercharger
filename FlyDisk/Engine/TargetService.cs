@@ -1352,6 +1352,9 @@ namespace FlyDisk.Engine
                 LogService.DebugFile($"停止 iSCSI 服务端时出错（继续收尾）：{ex.Message}");
             }
 
+            // FD-019：target 已停止，立即清空其 CHAP 凭据，避免旧密钥长期留在服务端对象上。
+            try { _target?.ClearChapAuthentication(); } catch { }
+
             // W8.1：把本次会话的时延分解写一行（开关关着时至少给出回源统计）。
             // 放在这里：target 已停、不会再有新命令，而 _disk 还没 Close、计数仍然有效。
             LogParallelSummary();

@@ -214,6 +214,8 @@ namespace ISCSI.Server
                 connection.PendingAuthorization = false;
             }
 
+            // FD-019：CHAP 成功后才替换旧会话/旧连接。
+            CompletePendingReinstatement(connection);
             connection.ClearChapSecrets();
             connection.ChapState = LoginChapState.Authorized;
             // 本轮请求携带的是 CHAP_N / CHAP_R，验证完成后按“已认证”处理同一请求的转段/收尾，

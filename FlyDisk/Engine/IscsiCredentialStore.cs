@@ -33,7 +33,11 @@ namespace FlyDisk.Engine
     ///
     /// **密钥只在内存与 DPAPI 密文里出现**：不写日志、不进诊断报告、不放到异常消息里。
     /// </summary>
-    internal sealed record IscsiCredential(string Username, string Secret);
+    internal sealed record IscsiCredential(string Username, string Secret)
+    {
+        /// <summary>FD-019：record 的默认 ToString 会把 Secret 输出到日志/异常；必须显式脱敏。</summary>
+        public override string ToString() => $"IscsiCredential {{ Username = {Username}, Secret = <redacted> }}";
+    }
 
     /// <summary>
     /// 本地 iSCSI 凭据读取 / 保存 / 启用 CHAP 失败。消息已本地化且不包含密钥原文；
@@ -104,6 +108,21 @@ namespace FlyDisk.Engine
 
         /// <summary>当前是否使用了测试覆盖（此时不触碰真实路径与真实 ACL）。</summary>
         internal static bool IsOverridden => PathOverride != null || MemoryFileOverride != null;
+
+        /// <summary>FD-019：仅测试用——替代真实文件 ACL 应用结果（不碰真实 ProgramData 路径）。</summary>
+        internal static Func<string, (bool Ok, string Error)>? FileAclTestHook { get; set; }
+
+        private static bool ApplyCredentialFileAcl(string path, out string error)
+        {
+            Func<string, (bool Ok, string Error)>? hook = FileAclTestHook;
+            if (hook != null)
+            {
+                var result = hook(path);
+                error = result.Error;
+                return result.Ok;
+            }
+            return TryApplyFileAcl(path, out error);
+        }
 
         /// <summary>默认凭据路径：<c>%ProgramData%\FlyDisk\iscsi-chap.dat</c>。</summary>
         internal static string DefaultCredentialPath
@@ -424,21 +443,38 @@ namespace FlyDisk.Engine
             }
 
             string tempPath = path + TempSuffix;
+            // FD-019：默认路径的 ACL 失败必须拒绝保存（fail-closed）。测试路径（PathOverride）默认不碰 ACL；
+            // FileAclTestHook 可在测试路径上模拟 ACL 结果。
+            bool enforceAcl = !IsOverridden || FileAclTestHook != null;
             try
             {
                 using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
+                    // 先收紧空临时文件的 ACL，再写密文：不能先把受 DPAPI 保护的密文写进继承 ACL 的文件。
+                    if (enforceAcl && !ApplyCredentialFileAcl(tempPath, out string tempAclError))
+                    {
+                        throw new IscsiCredentialException(Locale.T("engine.iscsiCredential.saveFailed",
+                            "ACL收紧失败，已拒绝保存: " + tempAclError));
+                    }
                     stream.Write(ciphertext, 0, ciphertext.Length);
                     stream.Flush(flushToDisk: true);
                 }
 
-                // 默认路径才收紧 ACL；PathOverride 是测试路径，绝不尝试改 ACL。
-                if (!IsOverridden) TryApplyFileAcl(tempPath, out _);
+                // 写完后再次收紧（防御释放句柄后被替换/重建），失败仍拒绝替换目标。
+                if (enforceAcl && !ApplyCredentialFileAcl(tempPath, out string tempAclError2))
+                {
+                    throw new IscsiCredentialException(Locale.T("engine.iscsiCredential.saveFailed",
+                        "ACL收紧失败，已拒绝保存: " + tempAclError2));
+                }
 
                 File.Move(tempPath, path, overwrite: true);
 
-                // 替换后再确认一次（某些文件系统在替换时会重建目标）；失败只记日志，不抛。
-                if (!IsOverridden) TryApplyFileAcl(path, out _);
+                // 替换后再确认一次（某些文件系统在替换时会重建目标）；失败不再静默继续。
+                if (enforceAcl && !ApplyCredentialFileAcl(path, out string destAclError))
+                {
+                    throw new IscsiCredentialException(Locale.T("engine.iscsiCredential.saveFailed",
+                        "目标 ACL收紧失败，保存不安全: " + destAclError));
+                }
             }
             catch (Exception ex)
             {
@@ -482,7 +518,7 @@ namespace FlyDisk.Engine
 
         /// <summary>
         /// 把文件 ACL 收紧为“仅 Administrators 与 SYSTEM 完全控制”，并禁用继承。
-        /// 失败（例如当前进程非提权、文件系统不支持）只落诊断日志并返回 false，**绝不让保存失败**。
+        /// 失败（例如当前进程非提权、文件系统不支持）返回 false，由 SaveCore fail-closed 拒绝保存。
         /// </summary>
         internal static bool TryApplyFileAcl(string path, out string error)
         {
@@ -505,7 +541,7 @@ namespace FlyDisk.Engine
             catch (Exception ex)
             {
                 error = $"{ex.GetType().Name}: {ex.Message}";
-                LogService.DebugFile($"iSCSI 凭据存储：设置文件 ACL 失败（文件已保存，不中断）：{error}");
+                LogService.DebugFile($"iSCSI 凭据存储：设置文件 ACL 失败（按 FD-019 fail-closed，拒绝保存）：{error}");
                 return false;
             }
         }

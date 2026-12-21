@@ -35,6 +35,7 @@ namespace ISCSI.Server
                     return RejectLoginTextSequence(request, connection);
                 string text = connection.GetTextSequence(request.InitiatorTaskTag);
                 connection.RemoveTextSequence(request.InitiatorTaskTag);
+                Log(Severity.Verbose, "[{0}] Login parameters (reassembled): {1}", connection.ConnectionIdentifier, FormatNullDelimitedText(text));
                 KeyValuePairList<string, string> loginParameters = KeyValuePairUtils.GetKeyValuePairList(text);
                 if (connection.Session == null)
                 {
@@ -158,9 +159,9 @@ namespace ISCSI.Server
                     ConnectionState existingConnection = m_connectionManager.FindConnection(existingSession, request.CID);
                     if (existingConnection != null)
                     {
-                        // do connection reinstatement
-                        Log(Severity.Verbose, "[{0}] Initiating implicit logout", existingConnection.ConnectionIdentifier);
-                        m_connectionManager.ReleaseConnection(existingConnection);
+                        // FD-019：连接恢复也必须在 CHAP 成功后再释放旧连接；此前绝不能因未认证请求拆掉活跃连接。
+                        Log(Severity.Verbose, "[{0}] Existing connection will be replaced after authentication: {1}", connection.ConnectionIdentifier, existingConnection.ConnectionIdentifier);
+                        connection.PendingReinstatedConnection = existingConnection;
                     }
                     else
                     {
@@ -200,13 +201,10 @@ namespace ISCSI.Server
             ISCSISession existingSession = m_sessionManager.FindSession(session.InitiatorName, request.ISID, targetName);
             if (existingSession != null)
             {
-                Log(Severity.Verbose, "[{0}] Terminating old session with target: {1}", connection.ConnectionIdentifier, targetName);
-                List<ConnectionState> existingConnections = m_connectionManager.GetSessionConnections(existingSession);
-                foreach (ConnectionState existingConnection in existingConnections)
-                {
-                    m_connectionManager.ReleaseConnection(existingConnection);
-                }
-                m_sessionManager.RemoveSession(existingSession, SessionTerminationReason.ImplicitLogout);
+                // FD-019：旧会话/旧连接延迟到 CHAP（或非 CHAP 目标的授权）成功后再替换。
+                // CHAP 失败或目标不存在/未授权时旧会话保持原样，未认证请求不能打断在用盘。
+                Log(Severity.Verbose, "[{0}] Old session will be replaced after authentication: {1}", connection.ConnectionIdentifier, targetName);
+                connection.PendingReinstatedSession = existingSession;
             }
             // We use m_targets.Lock to synchronize between the login logic and the target removal logic.
             lock (m_targets.Lock)
@@ -228,6 +226,7 @@ namespace ISCSI.Server
                         Log(Severity.Warning, "[{0}] Initiator was not authorized to access {1}", connection.ConnectionIdentifier, targetName);
                         return LoginResponseStatusName.AuthorizationFailure;
                     }
+                    CompletePendingReinstatement(connection);
                     session.Target = target;
                 }
                 else
@@ -238,6 +237,32 @@ namespace ISCSI.Server
             }
 
             return LoginResponseStatusName.Success;
+        }
+
+        /// <summary>
+        /// FD-019：只在认证/授权成功后完成会话替换或连接恢复。
+        /// 旧的同名同 ISID 会话、同 CID 旧连接在此之前一直保持可用；失败的登录不得动它们。
+        /// </summary>
+        private void CompletePendingReinstatement(ConnectionParameters connection)
+        {
+            ConnectionState pendingConnection = connection.PendingReinstatedConnection;
+            connection.PendingReinstatedConnection = null;
+            if (pendingConnection != null)
+            {
+                m_connectionManager.ReleaseConnection(pendingConnection);
+            }
+            ISCSISession pendingSession = connection.PendingReinstatedSession;
+            connection.PendingReinstatedSession = null;
+            if (pendingSession != null &&
+                ReferenceEquals(m_sessionManager.FindSession(pendingSession.InitiatorName, pendingSession.ISID, pendingSession.TSIH), pendingSession))
+            {
+                List<ConnectionState> existingConnections = m_connectionManager.GetSessionConnections(pendingSession);
+                foreach (ConnectionState existingConnection in existingConnections)
+                {
+                    m_connectionManager.ReleaseConnection(existingConnection);
+                }
+                m_sessionManager.RemoveSession(pendingSession, SessionTerminationReason.ImplicitLogout);
+            }
         }
 
         private LoginResponsePDU GetFinalLoginResponsePDU(LoginRequestPDU request, KeyValuePairList<string, string> requestParameters, ConnectionParameters connection)
