@@ -1,5 +1,5 @@
 # TODO —— 未完成事项
-> **Gate 2（2026-12-21，HEAD `f6304dc`，全量 1372/0）**：W9 状态机 25 项中 24 关闭（高优先 8/8）；**未关闭 FD-091：`MaybeCheckpointPending` 整份索引重写仍内联在 SCSI worker 路径**（空闲/后台检查点优化未做）→ Gate2 未完整通过、不进入 Gate3。详见 `docs/Gate2_W9账本修复执行记录_20261221.md`。
+> **Gate 2 完成（2026-12-21，验证 HEAD `c2ec22d`，全量 1388/0）**：W9 状态机 **25/25 关闭**（高优先 8/8）；**FD-091 已按方案 B 实现异步检查点**（短暂停快照/后台写 index.async.tmp/尾日志续接，16/0）。按 G2-05 可通过 Gate2；正式延迟 SLA 基准、双 File.Replace 崩溃注入为残余验证项。详见 `docs/Gate2_W9账本修复执行记录_20261221.md`。
 
 
 > **§31 最新（2026-12-20，T-M09-S2 修复通过，代码 `155c608`；全量 1248 passed / 0 failed）：** `CloneVolumeLock.AcquireBounded` 把 `FSCTL_LOCK_VOLUME` 放在独立线程，25s 有界等待、50ms 轮询用户「跳过本轮」、超时/取消只拒绝本轮停止；迟到取得的锁由 continuation 自动 UnlockAndClose，单飞闸防叠线程，`LockTimeout/LockBusy/LockCanceled` + 中英提示。真机 tm09g：23:09:50 点停→23:10:15.427 记 `等待 25000 毫秒仍未返回，按超时拒绝停止`→预置点击器立即点「强制停止」→`TargetReset`、drain 3 连败后 **撤销 62383 块/255520768 B、写回日志保留、W9 脏提交、state LastJournalRecoveryBlocks=62383**；旧心跳（含Get-Disk）在23:10:15.409→23:11:23.967无采样，但日志一直到23:10:22.393仍有记录，不能据此断言全系统停顿；23:11:23审计落盘，UI 23:11:50 显示 **已强制停止（账本：脏）**，不再永久挂死。**T-M09 源盘持续写失败边界关闭；按现有 G1-05 清单可进入 Gate2（开始前待用户确认）。** 基线已恢复、`--check L:` exit0；详见 §31。
