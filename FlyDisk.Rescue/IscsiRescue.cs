@@ -14,6 +14,14 @@ using System.ServiceProcess;
 
 namespace FlyDisk.Rescue
 {
+    /// <summary>FD-110：MSiSCSI 服务状态三态。查询异常/拒绝访问/超时都不能当成“已停止”。</summary>
+    internal enum RescueServiceState
+    {
+        Stopped,
+        RunningOrPending,
+        Unknown,
+    }
+
     internal struct RescueIscsiSessionId
     {
         public ulong AdapterUnique;
@@ -94,17 +102,48 @@ namespace FlyDisk.Rescue
         private static extern uint RemoveIScsiSendTargetPortalW(string? initiatorInstance, uint initiatorPortNumber,
             ref ISCSI_TARGET_PORTALW portal);
 
-        public static bool IsServiceRunning()
+        /// <summary>
+        /// FD-110：三态服务查询。只有明确 Stopped 才允许把“没有残留会话”作为放行依据；
+        /// 任何异常/拒绝访问/超时/转换中的状态都返回 Unknown 并给出原因。
+        /// 只有明确“服务不存在”（InvalidOperationException）才视为未安装=已停止（MSiSCSI 未运行就没有会话）。
+        /// </summary>
+        public static RescueServiceState QueryServiceState(out string error)
         {
+            error = string.Empty;
             try
             {
                 using var service = new ServiceController(ServiceName);
-                return service.Status == ServiceControllerStatus.Running;
+                ServiceControllerStatus status = service.Status;
+                RescueServiceState state = ClassifyServiceStatus(status);
+                if (state == RescueServiceState.Unknown)
+                    error = "MSiSCSI 服务处于过渡/未知状态：" + status;
+                return state;
             }
-            catch
+            catch (InvalidOperationException)
             {
-                return false;
+                // ServiceController 对“服务未安装”抛 InvalidOperationException：没有 MSiSCSI = 没有其会话。
+                return RescueServiceState.Stopped;
             }
+            catch (Exception ex)
+            {
+                error = $"查询 MSiSCSI 服务状态失败（{ex.GetType().Name}）：{ex.Message}";
+                return RescueServiceState.Unknown;
+            }
+        }
+
+        public static bool IsServiceRunning() => QueryServiceState(out _) == RescueServiceState.RunningOrPending;
+
+        /// <summary>FD-110：服务状态三态分类（纯函数，可自检）。停止中/暂停中都不能冒充已停止。</summary>
+        internal static RescueServiceState ClassifyServiceStatus(ServiceControllerStatus status)
+        {
+            if (status == ServiceControllerStatus.Stopped) return RescueServiceState.Stopped;
+            if (status == ServiceControllerStatus.Running ||
+                status == ServiceControllerStatus.StartPending ||
+                status == ServiceControllerStatus.ContinuePending ||
+                status == ServiceControllerStatus.Paused ||
+                status == ServiceControllerStatus.PausePending)
+                return RescueServiceState.RunningOrPending;
+            return RescueServiceState.Unknown;
         }
 
         /// <summary>
@@ -116,7 +155,13 @@ namespace FlyDisk.Rescue
             error = string.Empty;
             var result = new List<RescueIscsiSession>();
             if (string.IsNullOrWhiteSpace(iqn)) return result;
-            if (!IsServiceRunning()) return result;
+            RescueServiceState serviceState = QueryServiceState(out string serviceError);
+            if (serviceState == RescueServiceState.Stopped) return result;
+            if (serviceState != RescueServiceState.RunningOrPending)
+            {
+                error = serviceError.Length > 0 ? serviceError : "MSiSCSI 服务状态未知，拒绝当作无会话";
+                return result;
+            }
 
             var seen = new HashSet<string>(StringComparer.Ordinal);
             uint bufferSize = 0;
@@ -179,14 +224,25 @@ namespace FlyDisk.Rescue
                 return result;
             }
 
-            if (!IsServiceRunning())
+            RescueServiceState serviceState = QueryServiceState(out string serviceError);
+            if (serviceState == RescueServiceState.Stopped)
             {
                 result.Skipped = true;
                 return result;
             }
+            if (serviceState != RescueServiceState.RunningOrPending)
+            {
+                result.Error = serviceError.Length > 0 ? serviceError : "MSiSCSI 服务状态未知，已拒绝清理";
+                return result;
+            }
 
             List<RescueIscsiSession> sessions = EnumerateMatchingSessions(iqn, out string listError);
-            if (listError.Length > 0) result.Messages.Add(listError);
+            if (listError.Length > 0)
+            {
+                // FD-110：会话枚举失败/未知时不得继续登出或撤门户。
+                result.Error = listError;
+                return result;
+            }
 
             foreach (RescueIscsiSession session in sessions)
             {

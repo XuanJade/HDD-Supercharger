@@ -12,6 +12,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using FlyDisk.Engine;
 
 namespace FlyDisk.Rescue
 {
@@ -323,9 +324,20 @@ namespace FlyDisk.Rescue
                                 Length = length,
                                 LastWriteTime = info.LastWriteTime,
                             });
-                            // v1 文件头 32 B、v2 文件头 64 B；只有文件头视为空日志。
-                            if (length > 64) scan.NonEmptyJournalCount++;
-                            else scan.EmptyJournalCount++;
+                            // FD-124：不再用 length>64 二分；与主程序共用 JournalTrustProbe 同一判据。
+                            // 33–64 B 的异常短日志、坏头、半条记录、尾部损坏都归“待处理”，与引擎一致。
+                            try
+                            {
+                                JournalTrustInfo trust = FlyDisk.Engine.JournalTrustProbe.Inspect(journalPath);
+                                if (!trust.Exists || !trust.HeaderValid || trust.RequiresAttention)
+                                    scan.NonEmptyJournalCount++;
+                                else scan.EmptyJournalCount++;
+                            }
+                            catch (Exception probeEx)
+                            {
+                                scan.Warnings.Add($"检查写回日志 {journalPath} 失败（按待处理阻塞）：{probeEx.Message}");
+                                scan.NonEmptyJournalCount++;
+                            }
                         }
                         catch (Exception ex)
                         {

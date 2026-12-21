@@ -14,6 +14,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.ServiceProcess;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -182,6 +183,18 @@ namespace FlyDisk.Rescue
 
             string iqn = RescueSettings.DefaultTargetIqn;
             Check(BlockingProcessNames.Contains("FlyDisk") && BlockingProcessNames.Contains("FlyDisk.EngineHost"), "guard includes UI and EngineHost");
+            Check(IscsiRescue.ClassifyServiceStatus(ServiceControllerStatus.Stopped) == RescueServiceState.Stopped &&
+                  IscsiRescue.ClassifyServiceStatus(ServiceControllerStatus.Running) == RescueServiceState.RunningOrPending &&
+                  IscsiRescue.ClassifyServiceStatus(ServiceControllerStatus.StartPending) == RescueServiceState.RunningOrPending &&
+                  IscsiRescue.ClassifyServiceStatus(ServiceControllerStatus.StopPending) == RescueServiceState.Unknown,
+                  "FD-110 MSiSCSI 三态：Stopped/Running·Pending/Unknown 不得把停止中当停止");
+            Check(RescueGuard.SingleInstanceMutexName == "Global\\FlyDisk.SingleInstance" &&
+                  RescueGuard.EngineHostServiceName == "FlyDiskEngineHost" &&
+                  RescueGuard.EnginePipeName == "FlyDisk.EngineHost" &&
+                  RescueGuard.ProcessNames.Contains("FlyDisk.EngineHost"),
+                  "FD-022/FD-126 guard probes process, Global mutex, service and EngineHost pipe");
+            RescueGuardReport guardReport = RescueGuard.Inspect();
+            Check(!guardReport.Safe || !guardReport.Unknown, "FD-022/FD-126 guard inspect never treats unknown as safe");
             Check(IscsiRescue.IsKnownTargetName(iqn, iqn), "IQN base match");
             Check(IscsiRescue.IsKnownTargetName(iqn + "-2", iqn), "IQN -2 match");
             Check(IscsiRescue.IsKnownTargetName(iqn + "-3", iqn), "IQN -3 match");
@@ -446,13 +459,16 @@ namespace FlyDisk.Rescue
 
             Console.WriteLine();
             Console.WriteLine("== iSCSI ==");
-            if (!IscsiRescue.IsServiceRunning())
+            RescueServiceState serviceState = IscsiRescue.QueryServiceState(out string serviceStateError);
+            if (serviceState == RescueServiceState.Stopped)
             {
                 Console.WriteLine("  MSiSCSI 服务未运行（没有活动会话需要清理）");
             }
             else
             {
                 List<RescueIscsiSession> sessions = IscsiRescue.EnumerateMatchingSessions(settings.TargetIqn, out string error);
+                if (serviceState == RescueServiceState.Unknown)
+                    Console.WriteLine($"  ! 无法确定 MSiSCSI 服务状态：{serviceStateError}；按未知处理（不会当作没有残留会话）");
                 if (error.Length > 0) Console.WriteLine($"  枚举会话失败：{error}");
                 else if (sessions.Count == 0) Console.WriteLine($"  没有匹配 {settings.TargetIqn} 的活动会话");
                 else
@@ -600,10 +616,23 @@ namespace FlyDisk.Rescue
             }
 
             List<RescueDisk> offlineTargets = targets.Where(d => d.OnlineKnown && !d.IsOnline).ToList();
-            bool serviceRunning = IscsiRescue.IsServiceRunning();
-            List<RescueIscsiSession> sessions = serviceRunning
-                ? IscsiRescue.EnumerateMatchingSessions(settings.TargetIqn, out _)
-                : new List<RescueIscsiSession>();
+            RescueServiceState serviceState = IscsiRescue.QueryServiceState(out string serviceStateError);
+            if (serviceState == RescueServiceState.Unknown)
+            {
+                Console.Error.WriteLine($"! 无法确定 MSiSCSI 服务状态：{serviceStateError}；为防误联机，已中止且未改盘。");
+                return 3;
+            }
+            bool serviceRunning = serviceState == RescueServiceState.RunningOrPending;
+            var sessions = new List<RescueIscsiSession>();
+            if (serviceRunning)
+            {
+                sessions = IscsiRescue.EnumerateMatchingSessions(settings.TargetIqn, out string sessionError);
+                if (sessionError.Length > 0)
+                {
+                    Console.Error.WriteLine($"! 枚举 iSCSI 会话失败：{sessionError}；为防误联机，已中止且未改盘。");
+                    return 3;
+                }
+            }
             bool hasSessions = sessions.Count > 0;
 
             Console.WriteLine("检测到的 FlyDisk 目标盘：");
@@ -632,6 +661,8 @@ namespace FlyDisk.Rescue
                 return 1;
             }
 
+            if (!EnsureNoFlyDiskRunning()) return 3;
+
             if (serviceRunning)
             {
                 IscsiCleanupResult cleanup = IscsiRescue.Cleanup(settings.TargetIqn, settings.ListenAddress, settings.ListenPort);
@@ -642,7 +673,17 @@ namespace FlyDisk.Rescue
                     Console.WriteLine("有 iSCSI 会话登出失败；为安全起见不继续联机。");
                     return 1;
                 }
-                List<RescueIscsiSession> remaining = IscsiRescue.EnumerateMatchingSessions(settings.TargetIqn, out _);
+                if (cleanup.Error.Length > 0)
+                {
+                    Console.WriteLine("iSCSI 清理状态未知/失败；为安全起见不继续联机。");
+                    return 3;
+                }
+                List<RescueIscsiSession> remaining = IscsiRescue.EnumerateMatchingSessions(settings.TargetIqn, out string remainingError);
+                if (remainingError.Length > 0)
+                {
+                    Console.WriteLine($"! 清理后会话枚举失败：{remainingError}；为安全起见不继续联机。");
+                    return 3;
+                }
                 if (remaining.Count > 0)
                 {
                     Console.WriteLine("清理后仍有 FlyDisk iSCSI 会话存活；为安全起见不联机。请关闭占用该盘的句柄后重试。");
@@ -650,6 +691,7 @@ namespace FlyDisk.Rescue
                 }
             }
 
+            if (!EnsureNoFlyDiskRunning()) return 3;
             bool failed = false;
             if (offlineTargets.Count > 0)
             {
@@ -674,6 +716,7 @@ namespace FlyDisk.Rescue
                         failed = true;
                         continue;
                     }
+                    if (!EnsureNoFlyDiskRunning()) return 3;
                     if (RescueDiskAccess.TryOnline(current.Number, out string error))
                     {
                         Console.WriteLine($"磁盘 {current.Number} 联机命令已执行。");
@@ -706,14 +749,24 @@ namespace FlyDisk.Rescue
             if (!EnsureNoFlyDiskRunning()) return 3;
 
             RescueSettings settings = RescueSettings.Load();
-            if (!IscsiRescue.IsServiceRunning())
+            RescueServiceState serviceState = IscsiRescue.QueryServiceState(out string serviceError);
+            if (serviceState == RescueServiceState.Unknown)
+            {
+                Console.Error.WriteLine($"! 无法确定 MSiSCSI 服务状态：{serviceError}；为防误操作，已中止且未改盘。");
+                return 3;
+            }
+            if (serviceState == RescueServiceState.Stopped)
             {
                 Console.WriteLine("MSiSCSI 服务未运行，没有可清理的 FlyDisk iSCSI 残留。");
                 return 0;
             }
 
             List<RescueIscsiSession> sessions = IscsiRescue.EnumerateMatchingSessions(settings.TargetIqn, out string error);
-            if (error.Length > 0) Console.WriteLine($"! 枚举会话失败：{error}");
+            if (error.Length > 0)
+            {
+                Console.Error.WriteLine($"! 枚举会话失败：{error}；为防误操作，已中止且未改盘。");
+                return 3;
+            }
             Console.WriteLine($"将清理 FlyDisk 残留：IQN={settings.TargetIqn}，门户 {settings.ListenAddress}:{settings.ListenPort} 起 16 个端口。");
             if (sessions.Count > 0)
             {
@@ -731,14 +784,22 @@ namespace FlyDisk.Rescue
                 return 1;
             }
 
+            if (!EnsureNoFlyDiskRunning()) return 3;
+
             IscsiCleanupResult result = IscsiRescue.Cleanup(settings.TargetIqn, settings.ListenAddress, settings.ListenPort);
             PrintCleanupResult(result);
             RescueLog.Write($"cleanup: iSCSI loggedOut={result.LoggedOut} failed={result.FailedLogouts} portalsRemoved={result.PortalsRemoved}");
+            if (result.Error.Length > 0) return 3;
             return result.FailedLogouts > 0 ? 1 : 0;
         }
 
         private static void PrintCleanupResult(IscsiCleanupResult result)
         {
+            if (result.Error.Length > 0)
+            {
+                Console.Error.WriteLine("! " + result.Error);
+                return;
+            }
             if (result.Skipped)
             {
                 Console.WriteLine("MSiSCSI 服务未运行，已跳过清理。");
@@ -784,9 +845,20 @@ namespace FlyDisk.Rescue
 
             int? journalGate = EnforceJournalGate("online", settings, allowJournalRisk);
             if (journalGate.HasValue) return journalGate.Value;
-            if (IscsiRescue.IsServiceRunning())
+            RescueServiceState serviceState = IscsiRescue.QueryServiceState(out string serviceError);
+            if (serviceState == RescueServiceState.Unknown)
             {
-                List<RescueIscsiSession> sessions = IscsiRescue.EnumerateMatchingSessions(settings.TargetIqn, out _);
+                Console.Error.WriteLine($"! 无法确定 MSiSCSI 服务状态：{serviceError}；为防同签名盘双写，已中止且未改盘。");
+                return 3;
+            }
+            if (serviceState == RescueServiceState.RunningOrPending)
+            {
+                List<RescueIscsiSession> sessions = IscsiRescue.EnumerateMatchingSessions(settings.TargetIqn, out string sessionError);
+                if (sessionError.Length > 0)
+                {
+                    Console.Error.WriteLine($"! 枚举 iSCSI 会话失败：{sessionError}；为防同签名盘双写，已中止且未改盘。");
+                    return 3;
+                }
                 if (sessions.Count > 0)
                 {
                     Console.WriteLine("检测到 FlyDisk iSCSI 残留会话。为避免同签名克隆盘与源盘同时在线，请先运行 --cleanup 或 --restore。");
@@ -800,6 +872,7 @@ namespace FlyDisk.Rescue
                 return 1;
             }
 
+            if (!EnsureNoFlyDiskRunning()) return 3;
             if (!RescueDiskAccess.TryOnline(diskNumber, out string error))
             {
                 Console.Error.WriteLine($"联机失败：{error}");
@@ -862,6 +935,7 @@ namespace FlyDisk.Rescue
             }
 
             Console.WriteLine($"运行：chkdsk {drive} /scan");
+            if (!EnsureNoFlyDiskRunning()) return 3;
             int timeoutMs = timeoutSeconds > 0 ? checked(timeoutSeconds * 1000) : 0;
             ToolResult chk = RunTool("chkdsk.exe", $"{drive} /scan", timeoutMs, echoOutput: true, cancellationToken: ProcessCancel.Token);
             return FinishChkdsk("check", $"{drive} /scan", chk, timeoutSeconds);
@@ -928,6 +1002,7 @@ namespace FlyDisk.Rescue
                 return 1;
             }
 
+            if (!EnsureNoFlyDiskRunning()) return 3;
             int timeoutMs = timeoutSeconds > 0 ? checked(timeoutSeconds * 1000) : 0;
             ToolResult chk = RunTool("chkdsk.exe", args, timeoutMs, declinePrompts: true, echoOutput: true, cancellationToken: ProcessCancel.Token);
             return FinishChkdsk("repair", args, chk, timeoutSeconds);
@@ -1052,45 +1127,20 @@ namespace FlyDisk.Rescue
 
         private static string DescribeFlyDiskProcesses()
         {
-            try
-            {
-                var parts = new List<string>();
-                foreach (string name in BlockingProcessNames)
-                {
-                    Process[] processes = Process.GetProcessesByName(name);
-                    if (processes.Length == 0) continue;
-                    parts.Add(name + ".exe PID " + string.Join(",", processes.Select(p => p.Id)));
-                    foreach (Process process in processes) process.Dispose();
-                }
-                return parts.Count == 0 ? "未运行" : "正在运行（" + string.Join("；", parts) + "）";
-            }
-            catch (Exception ex)
-            {
-                return $"检查失败：{ex.Message}";
-            }
+            RescueGuardReport report = RescueGuard.Inspect();
+            return RescueGuard.Describe(report);
         }
 
         private static bool EnsureNoFlyDiskRunning()
         {
-            try
-            {
-                var running = new List<string>();
-                foreach (string name in BlockingProcessNames)
-                {
-                    Process[] processes = Process.GetProcessesByName(name);
-                    if (processes.Length == 0) continue;
-                    running.Add(name + ".exe PID " + string.Join(",", processes.Select(p => p.Id)));
-                    foreach (Process process in processes) process.Dispose();
-                }
-                if (running.Count == 0) return true;
-                Console.Error.WriteLine($"FlyDisk 引擎进程正在运行（{string.Join("；", running)}）。请先正常停止加速并退出主程序及 EngineHost；救援工具不会在它运行时改盘。");
-                return false;
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"无法确认 FlyDisk 进程是否在运行：{ex.Message}。为避免冲突，已中止。");
-                return false;
-            }
+            // FD-022/FD-126：名字、Global 单实例互斥体、服务、EngineHost 管道一起判；
+            // 查询失败/无法访问也按不安全处理，且每个改盘点之前会再次调用本方法。
+            RescueGuardReport report = RescueGuard.Inspect();
+            if (report.Safe) return true;
+            Console.Error.WriteLine("检测到或无法排除 FlyDisk 引擎/宿主仍在活动，已拒绝修改磁盘或日志：");
+            foreach (string blocker in report.Blockers) Console.Error.WriteLine("  - " + blocker);
+            Console.Error.WriteLine("请先正常停止加速并退出主程序 / EngineHost / FlyDiskEngineHost 服务；救援工具不会在它运行时改盘。");
+            return false;
         }
 
         private static bool IsProtectedSystemOrProgramDisk(int diskNumber)

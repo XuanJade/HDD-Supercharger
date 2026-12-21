@@ -2,11 +2,13 @@
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
   <assemblyIdentity version="1.0.0.0" name="FlyDisk.Rescue.app" />
 
-  <!-- 管理员权限：打开 \.\PhysicalDriveN、联机磁盘、读写卷状态与运行 chkdsk 都需要管理员。 -->
+  <!-- FD-125：以 asInvoker 启动，让 self-test / help / show-commands 在非管理员终端可运行；
+       打开物理盘、联机磁盘、写卷状态与运行 chkdsk 等操作由 Run() 的 IsAdmin() 硬门拒绝，
+       需从提升的终端启动（右键「以管理员身份运行」）。 -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
       <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>
