@@ -3371,6 +3371,9 @@ namespace FlyDisk.Engine
         /// 启用 SE_MANAGE_VOLUME_NAME（管理员默认持有但**被禁用**，需显式启用）。进程级、只需一次。
         /// 加锁是因为"首次触发"可能来自构造线程与 target 工作线程两处（改的是进程 token）。
         /// </summary>
+        /// <summary>FD-024：把 Win32 “TRUE + LastError” 两步判据抽成纯函数方便单测；任何非0 LastError 都是失败。</summary>
+        internal static bool IsTokenPrivilegeAdjustmentSuccess(bool apiResult, int lastError) => apiResult && lastError == 0;
+
         private static bool TryEnableVolumePrivilege()
         {
             if (_privilegeReady) return true;
@@ -3391,9 +3394,11 @@ namespace FlyDisk.Engine
                         PrivilegeCount = 1,
                         Privileges = new LUID_AND_ATTRIBUTES { Luid = luid, Attributes = SE_PRIVILEGE_ENABLED }
                     };
+                    // FD-024：AdjustTokenPrivileges 的“成功”也要读 LastError；调用前必须先清零，
+                    // 否则上一次无关 API 的残留错误会被误当成本次失败（反之 ERROR_NOT_ALL_ASSIGNED=1300 仍应拒绝）。
+                    Marshal.SetLastPInvokeError(0);
                     if (!AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero))
                         return false;
-                    // AdjustTokenPrivileges "成功"也可能什么都没改（ERROR_NOT_ALL_ASSIGNED）
                     if (Marshal.GetLastWin32Error() != 0) return false;
 
                     _privilegeReady = true;

@@ -403,7 +403,10 @@ namespace FlyDisk.Engine
 
         #region 属性解析
 
-        private static bool TryParse(byte[] data, out SmartCounterSnapshot snapshot)
+        // FD-024：ATA SMART READ DATA 固定30条属性到字节361（共362），页尾150字节是厂商/校验区不是属性表。
+        internal const int SmartAttributeAreaEnd = 362;
+
+        internal static bool TryParse(byte[] data, out SmartCounterSnapshot snapshot)
         {
             snapshot = default;
             bool hasWritten = false;
@@ -412,7 +415,8 @@ namespace FlyDisk.Engine
             ulong read = 0;
             int powerCycles = 0;
 
-            for (int offset = 2; offset + 12 <= data.Length; offset += 12)
+            // FD-024：只解析 [2,362) 的30条属性；不得把512字节页尾伪造/残留的 F1 当真实计数。
+            for (int offset = 2; offset + 12 <= SmartAttributeAreaEnd && offset + 12 <= data.Length; offset += 12)
             {
                 byte id = data[offset];
                 if (id == 0) break;

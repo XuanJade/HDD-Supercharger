@@ -266,11 +266,15 @@ namespace FlyDisk.Engine
             }
         }
 
+        /// <summary>FD-024：测试注入点；在 FileStream 打开后、SetLength/Flush/Position/构造日志前调用，用于验证异常路径会关闭流。</summary>
+        internal static Action<string>? TryOpenAppendTestHook;
+
         /// <summary>打开已有日志进行追加；若尾部有半帧/坏尾帧，截到最后有效帧边界。调用前应已校验头部。</summary>
         public static bool TryOpenAppend(string path, L2LogHeader expected, out L2LedgerLog? log, out string error)
         {
             log = null;
             error = string.Empty;
+            FileStream? fs = null;
             try
             {
                 if (!TryReadFile(path, out L2LogHeader header, out List<L2LogFrame> frames, out long validLength, out error))
@@ -280,7 +284,8 @@ namespace FlyDisk.Engine
                     error = "log header mismatch";
                     return false;
                 }
-                var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None);
+                fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None);
+                TryOpenAppendTestHook?.Invoke("opened");
                 if (fs.Length != validLength)
                 {
                     fs.SetLength(validLength);
@@ -289,12 +294,18 @@ namespace FlyDisk.Engine
                 fs.Position = validLength;
                 long lastLsn = frames.Count > 0 ? frames[frames.Count - 1].Lsn : header.BaseLsn;
                 log = new L2LedgerLog(path, fs, header, lastLsn);
+                fs = null;   // ownership transferred to log
                 return true;
             }
             catch (Exception ex)
             {
                 error = ex.Message;
                 return false;
+            }
+            finally
+            {
+                // FD-024：SetLength/Flush/Position/构造任一步抛异常都必须释放打开的流；成功则所有权已交给 log。
+                try { fs?.Dispose(); } catch { }
             }
         }
 
