@@ -261,6 +261,8 @@ namespace FlyDisk.Engine
         internal static long? CheckpointThresholdOverride;
         /// <summary>测试用故障注入钩子：参数为阶段名（append/barrier/checkpoint/log-reset）。</summary>
         internal static Action<string>? MetadataLogFaultHook;
+        /// <summary>FD-089 测试钩子：限制容器最大可增长到的字节数（模拟卷满/扩容失败）；null=不限制。</summary>
+        internal static long? GrowthLimitOverride;
         /// <summary>W9 统计：本次载入重放的日志记录数、丢弃的损坏/尾部记录数。</summary>
         public int ReplayedLogRecords { get; private set; }
         public int DroppedLogTailRecords { get; private set; }
@@ -1309,7 +1311,7 @@ namespace FlyDisk.Engine
             }
 
             // 分界用 _freeCount 而非 _usedSlots：作废产生的空洞在 _usedSlots 上已不计数，但那些槽拿不回来
-            if (!seen && _freeCount < _fillingReserve) return;
+            if (!seen && UsableFreeSlotsForAdmission() < _fillingReserve) return;
 
             AdmitToM(blockIndex, buffer, offset, resurrect: seen);
             MaybeCheckpointPending();
@@ -1504,18 +1506,31 @@ namespace FlyDisk.Engine
         private bool EnsureSpace()
         {
             int guard = _slotCount + 64;
-            while (_freeCount <= 0 && _mCount > 0 && guard-- > 0)
+            while (UsableFreeSlotsForAdmission() <= 0 && _mCount > 0 && guard-- > 0)
             {
                 EvictMain();
             }
 
-            bool ok = _freeCount > 0;
+            bool ok = UsableFreeSlotsForAdmission() > 0;
             if (!ok)
             {
                 LogService.DebugFile(
                     $"SSD 二级缓存：腾不出空闲槽位（M={_mCount} 空闲={_freeCount} 空洞={_holeSlots}），本轮放弃写入");
             }
             return ok;
+        }
+
+        /// <summary>
+        /// FD-089：可用于准入的“已覆盖”空闲槽。扩容被关掉后，_freeCount 里还包含容器长度没覆盖到的
+        /// 越界空槽；拿它当可用数量会让 EnsureSpace 永远拒绝淘汰，且每次 PopFree 都拿到同一个越界槽，
+        /// L2 在整个会话里再也收不进新块。此时改用“已覆盖槽数 - 环上条目数（占用+空洞）”。
+        /// </summary>
+        private int UsableFreeSlotsForAdmission()
+        {
+            if (!_growthBlocked) return _freeCount;
+            long coveredSlots = _container == null ? 0 : Math.Max(0, _containerBytes - _blockSize) / _slabBytes * _slotsPerSlab;
+            long usable = coveredSlots - _mCount;
+            return (int)Math.Clamp(usable, 0, _slotCount);
         }
 
         /// <summary>M 队列淘汰：FIFO-Reinsertion（第二次机会，计数 −1 后重排队尾）；计数为 0 才真淘汰</summary>
@@ -1716,6 +1731,12 @@ namespace FlyDisk.Engine
             long needed = _blockSize + ((long)slot / _slotsPerSlab + 1) * _slabBytes;
             if (needed <= _containerBytes) return true;
             if (_growthBlocked) return false;
+            if (GrowthLimitOverride is long growthLimit && needed > growthLimit)
+            {
+                _growthBlocked = true;
+                LogService.DebugFile($"SSD 二级缓存 FD-089 测试注入：容器长度上限 {growthLimit}，需 {needed} ⇒ 本会话不再扩容");
+                return false;
+            }
 
             // 扩容前守住缓存卷的预留空间：启动前的整批校验覆盖了"本程序本次选中的盘"，
             // 但外部写入 / 另一个实例仍可能在运行中把卷占满。剩余空间不足"本次增量 + 1 GiB"
