@@ -264,6 +264,10 @@ namespace FlyDisk.Engine
         /// <summary>W9 统计：本次载入重放的日志记录数、丢弃的损坏/尾部记录数。</summary>
         public int ReplayedLogRecords { get; private set; }
         public int DroppedLogTailRecords { get; private set; }
+        /// <summary>FD-085：旧 v5 检查点压缩掉空洞后，重放里找不到环上位置的 RingPop 被跳过的次数。</summary>
+        public int LegacyHolePopsIgnored { get; private set; }
+        /// <summary>FD-007：重放结束后“占用但不在环上”的槽被自动回收为 miss 的次数。</summary>
+        public int OrphanSlotRecoveries { get; private set; }
         public long CheckpointLsn => _checkpointLsn;
 
         #endregion
@@ -2031,6 +2035,9 @@ namespace FlyDisk.Engine
             MetadataLogFaultHook?.Invoke("checkpoint");
             long t0 = Environment.TickCount64;
             bool clean = state == L2LedgerState.Clean;
+            // FD-085：检查点必须保存与内存一致的环。先把环上的空洞从内存侧规范掉（归还空闲栈），
+            // 这样 WriteRingV5 不再跳过空洞，也就不会让“之后的 RingPop(空洞) 找不到队首”。
+            CompactHolesForCheckpoint();
             int mCountWrite = 0;
             for (int i = 0; i < _mCount; i++)
             {
@@ -2108,12 +2115,42 @@ namespace FlyDisk.Engine
                 $"G {_ghostCount}、占用 {usedSlotsWrite} 槽、代 {generation}、LSN {checkpointLsn}、用时 {_lastFlushMs} ms");
         }
 
+        /// <summary>
+        /// FD-085：把 M 环上的空洞真正回收（归还空闲栈并清空洞计数），使内存环与检查点表示一致。
+        /// 之后 WriteRingV5 写出的就是完整环；不能只在加载端猜空洞。
+        /// </summary>
+        private void CompactHolesForCheckpoint()
+        {
+            if (_mCount <= 0) return;
+            int w = 0;
+            int oldCount = _mCount;
+            for (int i = 0; i < oldCount; i++)
+            {
+                int slot = _mRing[(_mHead + i) % _mRing.Length];
+                if (SlotOccupied(slot))
+                {
+                    _mRing[w++] = slot;
+                }
+                else
+                {
+                    RecycleHole(slot);   // holes--、PushFree（占用的计数早已在 InvalidateRange 里扣过）
+                }
+            }
+            _mHead = 0;
+            _mCount = w;
+            if (w < oldCount)
+                LogService.DebugFile($"W9 FD-085：检查点前把环上 {oldCount - w} 个空洞回收为空闲槽（M {oldCount}→{w}，空洞剩余 {_holeSlots}）");
+        }
+
         private void WriteRingV5(BinaryWriter bw, int[] ring, int head, int count)
         {
             for (int i = 0; i < count; i++)
             {
                 int slot = ring[(head + i) % ring.Length];
-                if (!SlotOccupied(slot)) continue;
+                // FD-085：调用前 CompactHolesForCheckpoint 已清掉所有空洞；这里再遇到空洞说明内存不变量坏了，
+                // 不能像旧实现那样静默跳过（那会写出“压缩掉空洞”的检查点，使后续 RingPop 无法重放）。
+                if (!SlotOccupied(slot))
+                    throw new InvalidOperationException($"W9 检查点环上仍有空洞槽 {slot}（内存环未规范）");
                 bw.Write(slot);
                 bw.Write(_slotBlockIndex[slot]);
                 bw.Write(_slotFlags[slot]);
@@ -2522,7 +2559,18 @@ namespace FlyDisk.Engine
                             if (slot >= effectiveSlotCount) break;
                             if (_mCount <= 0) return false;
                             int expectedSlot = _mRing[_mHead];
-                            if (expectedSlot != slot) return false;
+                            if (expectedSlot != slot)
+                            {
+                                // FD-085 旧文件兼容：旧 v5 检查点写环时跳过空洞，加载后的环里没有旧空洞。
+                                // 崩溃前日志又可能在淘汰推进到该空洞时记过 RingPop(该槽)。此时该槽既不在环上、
+                                // 也未占用（=-1），按“旧检查点省略的空洞弹出”跳过即可；新检查点已不再出现这种形态。
+                                if (!inRing[slot] && _slotBlockIndex[slot] < 0)
+                                {
+                                    LegacyHolePopsIgnored++;
+                                    break;
+                                }
+                                return false;
+                            }
                             _mHead = (_mHead + 1) % _mRing.Length;
                             _mCount--;
                             inRing[slot] = false;
@@ -2561,6 +2609,25 @@ namespace FlyDisk.Engine
                             return false;
                     }
                 }
+            }
+            // FD-007：帧边界可能恰好落在 RingPop 与配对的 RingPush/Discard 之间：崩溃后该槽仍占用却已不在环上。
+            // 这种尾态不是损坏，按“回源 miss”自动回收（等价 Discard/RecycleHole），不把整份账本拒载。
+            int orphanRecovered = 0;
+            for (int slot = 0; slot < _slotCount; slot++)
+            {
+                if (inRing[slot] || _slotBlockIndex[slot] < 0) continue;
+                long orphanBlock = _slotBlockIndex[slot];
+                if (_blocksByIndex.TryGetValue(orphanBlock, out int mapped) && mapped == slot) _blocksByIndex.Remove(orphanBlock);
+                _slotBlockIndex[slot] = -1;
+                _slotFlags[slot] = 0;
+                used--;
+                tailHashes.Remove(slot);
+                orphanRecovered++;
+            }
+            if (orphanRecovered > 0)
+            {
+                OrphanSlotRecoveries += orphanRecovered;
+                LogService.DebugFile($"W9 FD-007：重放结束回收 {orphanRecovered} 个“占用但不在环上”的槽（按 miss 丢弃）");
             }
             // 仅校验最后一个 DataBarrier 之后涉及的数据块（尾部有界），失败按 miss 丢弃，不返回错误数据。
             if (tailHashes.Count > 0 && _container != null)
