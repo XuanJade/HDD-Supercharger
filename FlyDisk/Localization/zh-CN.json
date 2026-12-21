@@ -935,7 +935,6 @@
   "engine.start.l2SourceWritesChanged": "磁盘 {0} 的源盘写入计数变了：账本里记的是 {1}，现在是 {2}。\r\n这说明程序没运行时这块盘被写过（例如拿到别的电脑、双系统或手动联机改过），缓存内容很可能已经过期。\r\n要用这份缓存就得先校验一遍；不校验的话，只能清空重建。",
   "engine.start.l2SourceWritesUnknown": "磁盘 {0} 的 L2 缓存无法确认仍然有效：读不到源盘 SMART 写入计数，或还没有证明计数可靠，或账本没有可用基线（内建盘 / 桥接盘 / 可移动盘一律按不可信处理）。\r\n要用这份缓存就得先校验一遍；不校验的话，只能清空重建。",
   "main.log.l2WriteCountersUnchanged": "L2 预检：{0} 的源盘写入计数自上次正常停止后没有变化 ⇒ 直接采信账本。",
-  "main.log.l2CountersUnavailableInternal": "L2 预检：{0} 读不到写入计数（内建盘）⇒ 按原有判据（脱机 + 账本干净）放行。",
   "engine.start.badListenAddress": "监听地址“{0}”不是合法 IP（默认应为 127.0.0.1）。",
   "engine.start.listenAddressLoopbackOnly": "监听地址“{0}”不安全：iSCSI 目标只允许本机回环地址 127.0.0.1，不能监听局域网或通配地址。",
   "engine.start.emptyIqn": "目标 IQN 为空（config.json 的 TargetIqn）。",

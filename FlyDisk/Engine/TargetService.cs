@@ -1558,7 +1558,7 @@ namespace FlyDisk.Engine
 
         /// <summary>
         /// 干净停止时构造"源盘写入基线"：读一次 SMART，并用**本次会话的源盘 IO** 证明计数通道是活的。
-        /// 读不到 / 证明不了都返回 Unknown（下次启动回退原判据），**绝不影响停止流程**。
+        /// 读不到 / 证明不了都返回 Unknown（下次启动按不可信处理，进入校验/清空/中止的 fail-closed 门），**绝不影响停止流程**。
         /// </summary>
         private L2SourceState BuildSourceState(PhysicalDiskHandle device, CacheService? cache, CacheStats? stats)
         {

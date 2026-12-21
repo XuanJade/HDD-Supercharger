@@ -23,7 +23,7 @@ namespace FlyDisk.Engine
 {
     /// <summary>
     /// 一次 SMART 读取的结果。**只认 0xF1（累计写入 LBA）**：读不到就是 <see cref="Valid"/>=false，
-    /// 调用方按"无法判断"回退原判据。0xF2 / 0x0C 只用于活性证明与诊断。
+    /// 调用方按"无法判断"处理（L2 可信门 fail-closed，不再按内建盘放行）。0xF2 / 0x0C 只用于活性证明与诊断。
     /// </summary>
     public readonly struct SmartCounterSnapshot
     {
