@@ -303,8 +303,10 @@ namespace FlyDisk.Engine
             return Math.Max(Minimum, totalPhysicalBytes / 4);
         }
 
+        /// <summary>FD-088 测试钩子：覆盖“现在”的秒值；生产代码不设置（保持系统 TickCount 口径）。</summary>
+        internal static Func<int>? NowSecondsOverride;
         /// <summary>当前绝对秒（相对系统启动；int 值域足够运行期使用）</summary>
-        private static int NowSeconds() => (int)(Environment.TickCount64 / 1000);
+        private static int NowSeconds() => NowSecondsOverride?.Invoke() ?? (int)(Environment.TickCount64 / 1000);
 
         /// <summary>统计信息</summary>
         public long TotalCacheSize => Interlocked.Read(ref _totalSlots) * _blockSize;
@@ -881,9 +883,11 @@ namespace FlyDisk.Engine
                 if (!acquired.HasValue) return;
                 SlotRef slot = acquired.Value;
                 Marshal.Copy(buffer, offset, slot.Slot, _blockSize);
-                int now = NowSeconds();
                 lock (_wheelLock)
                 {
+                    // FD-088：时间必须在锁内采样。锁外采样后若等锁超过窗口，AdvanceTo 已推进 _currentEpoch，
+                    // 再拿旧 now 挂桶会把节点放到过期桶（后续 Unlink 按 Epoch<=_coldBaseEpoch 误判链表归属）。
+                    int now = NowSeconds();
                     AdvanceTo(now);
                     int nodeIndex = AllocNode(blockIndex, now);
                     try
