@@ -320,25 +320,50 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>
-        /// 本次校验认定账本已与源盘一致（不一致 = 0，或已全部修复干净）⇒ 把容器头的身份戳**写回索引里的
-        /// 那个值**，让引擎下次启动能正常载入这份账本（引擎的判据是"索引的戳 == 容器头的戳"）。
-        ///
-        /// 校验**没跑干净**（取消/中止/有没修完的不一致）时**不要调用**：容器头会停在轮换后的新戳上，
-        /// 与索引对不上 ⇒ 下次启动仍会要求校验（或按"上次未正常关服"处理）。
+        /// 本次校验认定账本已与源盘一致（不一致 = 0，或已全部修复干净）⇒ 重建一份干净的 v5 检查点、
+        /// 截断日志，并把容器头的身份戳写回索引里的那个值，让引擎下次启动能正常载入。
+        /// FD-008：不一致/读失败/重复块/越界块任一不为 0 时拒绝确认并抛异常（调用方必须显示失败）。
         /// </summary>
         public void ConfirmLedger()
         {
             if (_container == null || !_stampRotated) return;
+            if (!CanConfirm) throw new InvalidOperationException(Locale.T("l2v.err.confirmRefused"));
 
             // FD-005：独立校验确认的是一份刚刚逐块与源盘比对过的账本；此时应写当前 SMART 计数作为
             // 新基线，而不是把 Source 清成 Unknown（那会让下一次启动因 Unknown 基线重复要求校验）。
-            // 校验期间源盘已脱机且只用只读句柄访问，读到的计数可作为“校验完成时”的基线。
             L2SourceState baseline = ReadVerifiedBaseline();
+            ConfirmLedgerCore(baseline);
+        }
+
+        /// <summary>内部测试入口：等价于 ConfirmLedger 在 ReadVerifiedBaseline 返回 baseline 后的确认动作。</summary>
+        internal void ConfirmLedgerWithBaseline(L2SourceState baseline)
+        {
+            if (_container == null || !_stampRotated) return;
+            if (!CanConfirm) throw new InvalidOperationException(Locale.T("l2v.err.confirmRefused"));
+            ConfirmLedgerCore(baseline);
+        }
+
+        /// <summary>FD-008：全部计数都必须通过；不一致须已被 Repair 清空（_mismatch 清空表示修复干净）。</summary>
+        public bool CanConfirm
+        {
+            get
+            {
+                L2VerifyResult? v = _lastVerify;
+                if (v == null || v.Cancelled || v.Aborted) return false;
+                if (v.ReadFailedBlocks != 0 || v.DuplicateBlocks != 0 || v.OutOfRangeBlocks != 0) return false;
+                if (v.MismatchedBlocks != 0 && _mismatch.Count != 0) return false;
+                return _blocks.Length == _slots.Length && _blocks.Length == _occupied;
+            }
+        }
+
+        private void ConfirmLedgerCore(L2SourceState baseline)
+        {
+            // 先写新索引/清空日志，最后才把容器戳写回索引里的值：中途失败时容器戳仍是轮换后的新值，
+            // 下次启动必然要求重验（fail-closed）。
+            WriteRebuiltCheckpoint(baseline);
             WriteContainerHeader(_indexContainerId);
-            WriteIndexClean(baseline);
-            MarkLogCleanForV5(baseline);
             _stampRotated = false;
-            LogService.DebugFile($"L2 校验：账本已确认与源盘一致，容器身份戳已写回 0x{_indexContainerId:X16}" +
+            LogService.DebugFile($"L2 校验：账本已确认与源盘一致，已重建 v5 检查点并截断日志；容器身份戳已写回 0x{_indexContainerId:X16}" +
                                  (baseline.HasBaseline
                                      ? $"，新写入基线 {baseline.LbaWritten}（Valid={baseline.Valid} Live={baseline.Live}）"
                                      : "，读不到 SMART 写入计数：基线保持 Unknown（下次启动仍会要求校验/风险确认）"));
@@ -371,69 +396,71 @@ namespace FlyDisk.Engine
             return L2SourceState.Unknown;
         }
 
-        /// <summary>校验干净：把索引头状态写回 Clean，并写入本次校验完成时的源盘写入基线。</summary>
-        private void WriteIndexClean(L2SourceState baseline)
+        /// <summary>
+        /// FD-008：确认前从“已验证的最终映射”重建 v5 检查点、丢弃非法/越界/重复条目并截断日志。
+        /// 这里写出的环是全占用的紧凑环；旧日志里未经验证的尾部不再保留。
+        /// </summary>
+        private void WriteRebuiltCheckpoint(L2SourceState baseline)
         {
-            if (_indexHeaderBytes == null) return;
-            try
-            {
-                if (!L2IndexHeader.TryRead(_indexHeaderBytes, out L2IndexHeader header)) return;
-                header.State = L2LedgerState.Clean;
-                header.ContainerId = _indexContainerId;
-                header.Source = baseline;
+            if (_blocks.Length != _slots.Length || _blocks.Length != _occupied)
+                throw new InvalidOperationException(Locale.T("l2v.err.confirmRefused"));
 
-                byte[] updated = header.ToBytes();
-                string indexPath = Path.Combine(_dir, IndexFileName);
-                using var fs = new FileStream(indexPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None,
-                    bufferSize: 1, FileOptions.RandomAccess);
-                fs.Position = 0;
-                fs.Write(updated, 0, updated.Length);
+            long generation = _generation + 1;
+            string tempPath = Path.Combine(_dir, "index.tmp");
+            string indexPath = Path.Combine(_dir, IndexFileName);
+            var header = new L2IndexHeader
+            {
+                Version = L2LedgerFormat.IndexVersion,
+                State = L2LedgerState.Clean,
+                BlockSize = _blockSize,
+                SlotCount = _slotCount,
+                MCount = _blocks.Length,
+                GhostCount = 0,
+                Generation = generation,
+                ContainerId = _indexContainerId,
+                DeviceIdentity = _deviceIdentity,
+                Source = baseline,
+                CheckpointLsn = 0,
+                LogVersion = L2LedgerFormat.LogVersion,
+            };
+            using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16))
+            {
+                fs.Write(header.ToBytes(), 0, L2LedgerFormat.IndexHeaderSize);
+                ulong bodyHash;
+                using (var body = new HashingStream(fs))
+                {
+                    using (var bw = new BinaryWriter(body, Encoding.UTF8, leaveOpen: true))
+                    {
+                        for (int i = 0; i < _blocks.Length; i++)
+                        {
+                            bw.Write(_slots[i]);
+                            bw.Write(_blocks[i]);
+                            bw.Write((byte)0);
+                        }
+                    }
+                    bodyHash = body.Hash;
+                }
+                byte[] trailer = new byte[8];
+                BitConverter.TryWriteBytes(trailer, bodyHash);
+                fs.Write(trailer, 0, trailer.Length);
                 fs.Flush(true);
             }
-            catch (Exception ex)
-            {
-                // 校验本身已经成功；写不回 Clean 只会让下次启动再问一次，不影响数据
-                LogService.DebugFile($"L2 校验：写回账本状态失败（下次启动会再要求校验）：{ex.Message}");
-            }
-        }
+            if (File.Exists(indexPath)) File.Replace(tempPath, indexPath, null);
+            else File.Move(tempPath, indexPath);
 
-        /// <summary>W9：校验确认后，让 v5 日志以 Clean 状态收口（否则旧日志尾部的 Recovered/Dirty 记录仍会盖过检查点头）。</summary>
-        private void MarkLogCleanForV5(L2SourceState baseline)
-        {
-            if (_indexHeaderBytes == null) return;
-            if (!L2IndexHeader.TryRead(_indexHeaderBytes, out L2IndexHeader header)) return;
-            if (header.Version < 5) return;
-            try
+            string logPath = Path.Combine(_dir, L2LedgerFormat.LogFileName);
+            var logHeader = new L2LogHeader
             {
-                string logPath = Path.Combine(_dir, L2LedgerFormat.LogFileName);
-                var expected = new L2LogHeader
-                {
-                    Generation = header.Generation, BaseLsn = header.CheckpointLsn,
-                    ContainerId = header.ContainerId, DeviceIdentity = _deviceIdentity,
-                    BlockSize = _blockSize, SlotCount = header.SlotCount,
-                };
-                bool appended = false;
-                if (File.Exists(logPath) &&
-                    L2LedgerLog.TryOpenAppend(logPath, expected, out L2LedgerLog? log, out _) && log != null)
-                {
-                    using (log)
-                    {
-                        appended = log.AppendControl(L2LogFrameKind.DataBarrier) &&
-                                   log.AppendControl(L2LogFrameKind.CleanCommit, baseline) && log.Flush(true);
-                    }
-                }
-                if (!appended)
-                {
-                    if (!L2LedgerLog.ResetLogFile(logPath, expected, out string resetError))
-                        LogService.DebugFile($"L2 校验：重置 v5 日志为空失败：{resetError}");
-                }
-            }
-            catch (Exception ex)
-            {
-                LogService.DebugFile($"L2 校验：整理 v5 日志状态失败（下次可能仍要求校验）：{ex.Message}");
-            }
+                Generation = generation, BaseLsn = 0, ContainerId = _indexContainerId,
+                DeviceIdentity = _deviceIdentity, BlockSize = _blockSize, SlotCount = _slotCount,
+            };
+            if (!L2LedgerLog.ResetLogFile(logPath, logHeader, out string resetError))
+                throw new IOException("L2 checkpoint log reset failed: " + resetError);
+
+            _generation = generation;
+            _indexHeaderBytes = header.ToBytes();
+            LogService.DebugFile($"L2 校验：已重建 v5 检查点并截断日志（代 {generation}，{_blocks.Length} 槽，SlotCount {_slotCount}）");
         }
-        /// <summary>
         /// 目标盘的**硬拦**审查——全部在"打开任何文件、脱机任何盘"之前完成。三条都必须有：
         ///
         /// 1. **块大小**：块号是按 `BytesPerSector × SectorsPerBlock` 算出来的，尺寸不对，
@@ -1102,21 +1129,20 @@ namespace FlyDisk
         private bool _busy;
         private bool _closeWhenDone;
         private bool _repairedCleanly;
+        // FD-008：确认写入是否真正成功。只有 OnFormClosed 中 ConfirmLedger 无异常完成才置 true；
+        // Form1 在 ShowDialog 返回后读 LedgerIsConsistent 决定是否带信任启动，绝不能在确认失败时仍为 true。
+        private bool _confirmSucceeded;
+        private bool _confirmFailed;
 
         /// <summary>当前说明行对应的动作键（`l2v.action.verify` / `l2v.action.repair`），供切语言时重刷</summary>
         private string _actionKey = "l2v.action.verify";
 
         /// <summary>
-        /// 本次会话结束时，L2 容器与源盘是否**已经一致**（= 这份账本可以安全采信）。
-        /// 只有「不一致 = 0 且无读失败」或「不一致已全部修复成功」才算 true；
-        /// 取消、中止、修复有失败、或压根没跑完，一律 false。
-        /// 启动流程据此决定：干净 ⇒ 带着这份 L2 继续启动（并把容器头的身份戳写回索引里的值）；
-        /// 否则 ⇒ 中止启动、不做补救动作（容器头的戳停在进窗口时轮换的新值上，下次启动仍会要求校验）。
+        /// 本次会话结束时，L2 容器与源盘是否已经一致且账本已成功确认（= 这份账本可以安全采信）。
+        /// FD-008：只有 L2Verifier.CanConfirm（Mismatch/ReadFailed/Duplicate/OutOfRange 全清）并且
+        /// ConfirmLedger 重建检查点、截断日志全部成功后才为 true；确认失败/取消/中止一律 false。
         /// </summary>
-        public bool LedgerIsConsistent =>
-            _repairedCleanly ||
-            (_verify is { Cancelled: false, Aborted: false, MismatchedBlocks: 0, ReadFailedBlocks: 0 });
-
+        public bool LedgerIsConsistent => _confirmSucceeded && !_confirmFailed;
         /// <summary>本次要校验的目标盘号（由调用方在打开本窗口前选定）</summary>
         private readonly int _diskNumber;
 
@@ -1356,7 +1382,10 @@ namespace FlyDisk
         private void OnRepaired(Engine.L2RepairResult result)
         {
             _busy = false;
-            _repairedCleanly = !result.Cancelled && result.WriteFailedBlocks == 0 && result.ReadFailedBlocks == 0;
+            bool countsOk = _verify is { ReadFailedBlocks: 0, DuplicateBlocks: 0, OutOfRangeBlocks: 0 };
+            _repairedCleanly = countsOk && !result.Cancelled && result.WriteFailedBlocks == 0 &&
+                               result.ReadFailedBlocks == 0 && _verify != null &&
+                               result.RepairedBlocks == _verify.MismatchedBlocks;
 
             string text = _verify != null ? DescribeVerify(_verify) : Locale.T("l2v.repair");
             text += result.Cancelled
@@ -1403,7 +1432,8 @@ namespace FlyDisk
                 return;
             }
 
-            bool canRepair = _verify is { MismatchedBlocks: > 0, Cancelled: false, Aborted: false } && !_repairedCleanly;
+            bool canRepair = _verify is { MismatchedBlocks: > 0, Cancelled: false, Aborted: false,
+                ReadFailedBlocks: 0, DuplicateBlocks: 0, OutOfRangeBlocks: 0 } && !_repairedCleanly;
             _btnPrimary.Text = Locale.T("l2v.repair");
             _btnPrimary.Enabled = canRepair;
             _btnClose.Visible = true;
@@ -1530,19 +1560,29 @@ namespace FlyDisk
             try { _cts?.Dispose(); } catch { }
             _cts = null;
 
-            // 校验干净（不一致 = 0 或已全部修复成功）⇒ 把容器头的身份戳**写回索引里的那个值**，
-            // 让引擎下次启动能正常载入这份账本。没干净就**不写**：戳会停在进窗口时轮换的新值上，
-            // 与索引对不上 ⇒ 下次启动仍会要求校验（这正是"进过校验窗口但没验完"要留下的痕迹）。
-            if (LedgerIsConsistent)
+            // FD-008：确认前必须由 L2Verifier.CanConfirm 判定所有计数都干净；确认会重建 v5 检查点、截断日志。
+            // 任何一步失败都把 LedgerIsConsistent 保持为 false，Form1 随后会中止启动（不再带信任加载）。
+            if (_verifier?.CanConfirm == true)
             {
                 try
                 {
-                    _verifier?.ConfirmLedger();
+                    _verifier.ConfirmLedger();
+                    _confirmSucceeded = true;
+                    _confirmFailed = false;
                 }
                 catch (Exception ex)
                 {
-                    Engine.LogService.DebugFile($"L2 校验：写回账本身份戳失败（下次启动会再次要求校验）：{ex.Message}");
+                    _confirmSucceeded = false;
+                    _confirmFailed = true;
+                    Engine.LogService.DebugFile($"L2 校验：账本确认/重建检查点失败，拒绝带信任启动：{ex.Message}");
                 }
+            }
+            else
+            {
+                _confirmSucceeded = false;
+                _confirmFailed = true;
+                if (_verify != null)
+                    Engine.LogService.DebugFile("L2 校验：存在未验证/未修复条目（不一致、读失败、重复或越界），拒绝确认账本");
             }
 
             _verifier?.Dispose();   // 释放单实例锁与句柄（盘保持脱机）

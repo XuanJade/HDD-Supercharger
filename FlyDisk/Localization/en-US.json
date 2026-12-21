@@ -687,6 +687,7 @@
   "l2v.err.indexBodyHash": "Index body checksum failed: the content was altered or written badly.",
   "l2v.err.verifyFirst": "Run a verify first: repair writes back the mismatched blocks found by the last verify.",
   "l2v.err.sessionNotOpen": "Session is not open (call Open first).",
+  "l2v.err.confirmRefused": "The ledger still has unverified or unrepaired entries (mismatch, read failure, duplicate, or out-of-range counts are non-zero) or inconsistent mapping counts. Confirmation is refused and startup is aborted; verify again.",
 
   "insp.sep": ": ",
   "insp.tab.brief": "Brief",

@@ -687,6 +687,7 @@
   "l2v.err.indexBodyHash": "索引正文校验和失败：内容被改过或写坏了。",
   "l2v.err.verifyFirst": "请先执行一次校验：修复回写的是「刚才那次校验」认定的不一致块。",
   "l2v.err.sessionNotOpen": "会话尚未打开（请先调用 Open）。",
+  "l2v.err.confirmRefused": "账本仍存在未验证或未修复的条目（不一致、读失败、重复块、越界块任一不为 0），或映射计数不自洽：拒绝确认，本次中止启动，请重新校验。",
 
   "insp.sep": "：",
   "insp.tab.brief": "简要",
