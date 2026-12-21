@@ -1272,17 +1272,18 @@ namespace FlyDisk.Engine
         /// <summary>
         /// 计数守恒（O(1)）："已占用槽位数"与"时间轮链上的节点数"必须相等——
         /// 这是唯一能廉价发现"槽位泄漏 / 重复归还"的手段，每轮淘汰结束时校验一次。
-        /// 两个计数各自在被不同临界区保护的地方变化，所以要把"在途窗口"（<see cref="_inFlightSlotOps"/>）扣掉，
-        /// 否则水位节拍与 IO 线程并发时会误报。
+        /// FD-093：在途操作的不同阶段会让 used-chained 在 [0, inFlight] 之间变化，不能简单相减后要求 == chained。
+        /// 只接受 0 ≤ used-chained ≤ inFlight；负数/超出在途范围才报不一致。
         /// </summary>
         private void VerifyStructure(int justRemoved)
         {
-            long used = Interlocked.Read(ref _usedSlots) - Interlocked.Read(ref _inFlightSlotOps);
+            long usedSlots = Interlocked.Read(ref _usedSlots);
             long chained = Interlocked.Read(ref _chainedNodes);
-            if (used != chained)
+            long inFlight = Interlocked.Read(ref _inFlightSlotOps);
+            if (!SlotChainedDeltaLooksConsistent(usedSlots, chained, inFlight))
             {
                 LogService.DebugFile(
-                    $"CacheService 淘汰自检：结构计数不一致 — 已占用槽位 {used} ≠ 链上节点 {chained}（本轮淘汰 {justRemoved} 块）");
+                    $"CacheService 淘汰自检：结构计数不一致 — 已占用槽位 {usedSlots} − 链上节点 {chained} = {usedSlots - chained}，在途 {inFlight}（本轮淘汰 {justRemoved} 块）");
             }
             long blocks = Interlocked.Read(ref _cachedBlocks);
             if (blocks != chained)
@@ -1291,6 +1292,13 @@ namespace FlyDisk.Engine
                     $"CacheService 淘汰自检：结构计数不一致 — 块索引条目 {blocks} ≠ 链上节点 {chained}（本轮淘汰 {justRemoved} 块）");
             }
         }
+
+        /// <summary>
+        /// FD-093：合法在途状态只能是“未挂链的已认领槽”（used 比 chained 多），且差值不超过在途操作数；
+        /// 旧式 used−inFlight==chained 会把 AcquireSlot 前后/挂链后的合法窗口（差值 0）误报。
+        /// </summary>
+        internal static bool SlotChainedDeltaLooksConsistent(long usedSlots, long chained, long inFlight)
+            => inFlight >= 0 && usedSlots >= chained && usedSlots - chained <= inFlight;
 
         /// <summary>
         /// 全量校验（O(N)，仅在 TraceFileLogging 打开时执行）：逐桶走链，检查前驱指针互指、链尾正确、
