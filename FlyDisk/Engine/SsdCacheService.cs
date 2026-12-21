@@ -162,7 +162,7 @@ namespace FlyDisk.Engine
 
         private const string ContainerFileName = "cache.dat";
         private const string IndexFileName = "index.bin";
-        private const string IndexTempFileName = "index.tmp";
+        internal const string IndexTempFileName = "index.tmp";
         private const string LockFileName = "cache.lock";
 
         /// <summary>
@@ -307,9 +307,8 @@ namespace FlyDisk.Engine
 
             try
             {
-                _slotCount = ComputeSlotCount(_dir, config.SsdCacheMaxBytes, geometry);
-
                 double ghostFraction = Clamp(policy.SsdGhostFraction, 0.0, 4.0);
+                _slotCount = ComputeSlotCount(_dir, config.SsdCacheMaxBytes, geometry, ghostFraction);
                 if (Math.Abs(policy.SsdGhostFraction - ghostFraction) > 1e-9)
                 {
                     LogService.DebugFile(
@@ -522,7 +521,7 @@ namespace FlyDisk.Engine
         /// 容量（字节）→ 槽位数：下限 1 Slab，**不设容量字节上限**（只受卷可用空间与槽数存储上限约束），
         /// 为**缓存盘**留 1 GiB，**并规整为整 Slab**。槽数与字节的换算口径全部来自 <paramref name="geometry"/>。
         /// </summary>
-        public static int ComputeSlotCount(string dir, long maxBytes, BlockGeometry geometry)
+        public static int ComputeSlotCount(string dir, long maxBytes, BlockGeometry geometry, double ghostFraction = 4.0)
         {
             int minSlots = geometry.SlotsPerSlab;
             int maxSlots = MaxSlotsFor(geometry);
@@ -539,7 +538,11 @@ namespace FlyDisk.Engine
                     // 否则同一份空间被扣两次、容量会被白白夹小（例：现有 4 GiB 容器 + 另有 7.1 GiB 空闲，
                     // 明明够放 8 GiB，却会被夹到 5.1 GiB）。
                     long l2Used = ContainerFootprint(dir);
-                    long budget = free - MIN_KEEP_FREE_BYTES + l2Used;
+                    // FD-101：预算必须为“日志涨到检查点阈值 + 写 index.tmp 时临时再放一份整索引”留出余量，
+                    // 否则按最大值填满后会挤穿 1 GiB 预留；ghost 的盘上条目（8B/条）也一并计入 headroom。
+                    double ghost = double.IsNaN(ghostFraction) ? 4.0 : Math.Clamp(ghostFraction, 0.0, 4.0);
+                    long ledgerHeadroom = DefaultCheckpointThresholdBytes + IndexFileSizeUpperBound(slots, ghost);
+                    long budget = free - MIN_KEEP_FREE_BYTES + l2Used - ledgerHeadroom;
                     long wanted = (long)slots * blockSize;
                     if (wanted > budget)
                     {
@@ -547,7 +550,7 @@ namespace FlyDisk.Engine
                         int clamped = (int)Math.Clamp(allowed / blockSize, minSlots, maxSlots);
                         LogService.DebugFile(
                             $"SSD 二级缓存：容量超过该卷可用空间，已夹取 {wanted / 1024 / 1024} MiB → {clamped * (long)blockSize / 1024 / 1024} MiB" +
-                            $"（可用 {free / 1024 / 1024} MiB，L2 已占用 {l2Used / 1024 / 1024} MiB，为缓存盘保留 {MIN_KEEP_FREE_BYTES / 1024 / 1024} MiB）");
+                            $"（可用 {free / 1024 / 1024} MiB，L2 已占用 {l2Used / 1024 / 1024} MiB，日志/临时索引 headroom {ledgerHeadroom / 1024 / 1024} MiB，为缓存盘保留 {MIN_KEEP_FREE_BYTES / 1024 / 1024} MiB）");
                         slots = clamped;
                     }
                 }
@@ -561,7 +564,15 @@ namespace FlyDisk.Engine
             return RoundDownToSlab(slots, geometry);
         }
 
-        /// <summary>L2 该目录下已占用的空间（容器 + 索引）——用于把"已被 available-free 扣掉的部分"加回预算</summary>
+        /// <summary>FD-101/105：索引文件（含最坏 ghost 条目）大小上界；用于计算写 index.tmp 时需要的 headroom。</summary>
+        internal static long IndexFileSizeUpperBound(long slotCount, double ghostFraction)
+        {
+            if (slotCount <= 0) return 0;
+            long ghosts = (long)Math.Ceiling(Math.Max(0, ghostFraction) * slotCount);
+            return checked(INDEX_HEADER_SIZE + slotCount * 13 + ghosts * 8 + 8);
+        }
+
+        /// <summary>L2 该目录下已占用的空间（容器、索引、日志/临时文件与写回日志）——用于把"已被 available-free 扣掉的部分"加回预算</summary>
         private static long ContainerFootprint(string dir)
         {
             long used = 0;
@@ -571,6 +582,16 @@ namespace FlyDisk.Engine
                 if (container.Exists) used += container.Length;
                 var index = new FileInfo(Path.Combine(dir, IndexFileName));
                 if (index.Exists) used += index.Length;
+                // FD-101/105：这些文件都会占缓存卷空间；别让“可用空间”口径把它们漏掉。
+                foreach (string name in new[]
+                {
+                    L2LedgerFormat.LogFileName, L2LedgerFormat.LogTempFileName, IndexTempFileName,
+                    WriteBackJournal.FileName,
+                })
+                {
+                    var fi = new FileInfo(Path.Combine(dir, name));
+                    if (fi.Exists) used += fi.Length;
+                }
             }
             catch (Exception ex)
             {
@@ -589,8 +610,10 @@ namespace FlyDisk.Engine
             if (config.RuntimeGeometry is not { } geometry) return 0;
             try
             {
+                // 与构造器同一 ghost 倍率口径，避免 UI 显示/预检的槽数比引擎更宽。
+                double ghost = config.RuntimePolicy?.SsdGhostFraction ?? config.SsdCacheGhostFraction;
                 return ComputeSlotCount(Path.GetFullPath(config.SsdCachePath).TrimEnd('\\'),
-                    config.SsdCacheMaxBytes, geometry);
+                    config.SsdCacheMaxBytes, geometry, ghost);
             }
             catch
             {
@@ -733,12 +756,23 @@ namespace FlyDisk.Engine
                     return true;
                 }
                 indexVersion = BitConverter.ToInt32(magicVersion, 4);
-                if ((indexVersion != INDEX_VERSION && indexVersion != L2LedgerFormat.IndexVersionV4) ||
-                    fs.Length < INDEX_HEADER_SIZE + 8)
+                if (indexVersion != INDEX_VERSION && indexVersion != L2LedgerFormat.IndexVersionV4)
                 {
                     probe = new L2LedgerProbe
                     {
                         Status = L2LedgerStatus.Incompatible,
+                        ContainerVersion = containerVersion,
+                        IndexVersion = indexVersion
+                    };
+                    return true;
+                }
+                // FD-105①：版本是本程序认识的，但文件被截短 ⇒ 是损坏而不是“旧版本不兼容”；
+                // 预检必须提示“校验/清空”而不是让用户误以为要换版本。
+                if (fs.Length < INDEX_HEADER_SIZE + 8)
+                {
+                    probe = new L2LedgerProbe
+                    {
+                        Status = L2LedgerStatus.Corrupt,
                         ContainerVersion = containerVersion,
                         IndexVersion = indexVersion
                     };

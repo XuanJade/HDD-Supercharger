@@ -1996,8 +1996,8 @@ namespace FlyDisk
                     if (!ResolveL2(disk, out string cacheDir, out long maxBytes, out int l2Sectors)) continue;
 
                     BlockGeometry geometry = BlockGeometry.Clamped(disk.BytesPerSector, l2Sectors, disk.SizeBytes);
-                    int slots = SsdCacheService.ComputeSlotCount(cacheDir, maxBytes, geometry);
                     double ghost = GhostFractionFor(disk);
+                    int slots = SsdCacheService.ComputeSlotCount(cacheDir, maxBytes, geometry, ghost);
                     long estimate = SsdCacheService.EstimateMemoryBytesFor(slots, ghost);
                     if (estimate <= budget) continue;
 

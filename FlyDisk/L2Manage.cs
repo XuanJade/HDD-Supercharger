@@ -152,7 +152,8 @@ namespace FlyDisk
                     if (File.Exists(cache.ContainerPath)) File.Delete(cache.ContainerPath);
                     if (File.Exists(cache.IndexPath)) File.Delete(cache.IndexPath);
                     // W9：日志文件同属缓存账本，清空时一起删除；wb.journal 仍绝不触碰。
-                    foreach (string extra in new[] { L2LedgerFormat.LogFileName, L2LedgerFormat.LogTempFileName })
+                    // FD-105②：index.tmp 是检查点写 index.bin 的临时文件；中断残留也一并清除。
+                    foreach (string extra in new[] { L2LedgerFormat.LogFileName, L2LedgerFormat.LogTempFileName, SsdCacheService.IndexTempFileName })
                     {
                         string p = Path.Combine(cache.Directory, extra);
                         if (File.Exists(p)) File.Delete(p);
