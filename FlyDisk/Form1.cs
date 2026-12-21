@@ -2464,9 +2464,11 @@ namespace FlyDisk
                 if (!config.EnableSsdCache || string.IsNullOrWhiteSpace(config.SsdCachePath)) return true;
 
                 // ① 账本状态（不读内容、只读头部）：没有账本 ⇒ 引擎会新建一份空的
-                if (!SsdCacheService.TryReadLedgerStatus(config, out L2LedgerProbe probe)) return true;
+                // FD-097：但“没有账本/读不到状态”不等于可以跳过容量超限检查；先走同一套容量门。
+                if (!SsdCacheService.TryReadLedgerStatus(config, out L2LedgerProbe probe))
+                    return ConfirmCapacityChange(config, diskText);
 
-                if (probe.Status == L2LedgerStatus.NoLedger) return true;
+                if (probe.Status == L2LedgerStatus.NoLedger) return ConfirmCapacityChange(config, diskText);
 
                 if (probe.Status == L2LedgerStatus.Incompatible)
                 {
@@ -2564,7 +2566,7 @@ namespace FlyDisk
                         if (choice == 2)
                         {
                             Log(Locale.T("main.log.l2Cleared", Locale.T("main.reason.userDeclinedVerify", untrusted)));
-                            return ClearLedgerForStart(config);
+                            return ClearLedgerForStart(config, diskText);
                         }
                         // choice == 1 ⇒ 落到下面的校验
                     }
@@ -2590,7 +2592,7 @@ namespace FlyDisk
                         if (choice == 1)
                         {
                             Log(Locale.T("main.log.l2Cleared", Locale.T("main.reason.userDeclinedVerify", untrusted)));
-                            return ClearLedgerForStart(config);
+                            return ClearLedgerForStart(config, diskText);
                         }
                     }
 
@@ -2687,7 +2689,7 @@ namespace FlyDisk
             }
 
             Log(Locale.T("main.log.l2Cleared", Locale.T(reasonKey, diskText)));
-            return ClearLedgerForStart(config);
+            return ClearLedgerForStart(config, diskText);
         }
 
         /// <summary>
@@ -2698,13 +2700,16 @@ namespace FlyDisk
         /// 因此同样带着"单实例锁"这道闸。
         /// </summary>
         /// <returns>true = 删掉了、可以继续；false = 删失败（已提示用户）</returns>
-        private bool ClearLedgerForStart(DiskConfig config)
+        private bool ClearLedgerForStart(DiskConfig config, string diskText)
         {
             L2CacheInfo cache = SsdCacheService.DescribeL2Cache(config.SsdCachePath, config);
-            if (L2Manage.TryClear(cache, out string error)) return true;
-
-            Dialogs.Fail(this, Locale.T("dialog.l2Mismatch"), error);
-            return false;
+            if (!L2Manage.TryClear(cache, out string error))
+            {
+                Dialogs.Fail(this, Locale.T("dialog.l2Mismatch"), error);
+                return false;
+            }
+            // FD-097：清空清掉的是账本，不是容量门。重建（无账本）分支也必须检查超限，禁止静默夹取。
+            return ConfirmCapacityChange(config, diskText);
         }
 
         /// <summary>
@@ -2728,7 +2733,15 @@ namespace FlyDisk
             }
 
             Log(Locale.T("main.log.l2Cleared", Locale.T("main.reason.mismatchUserReset")));
-            return ClearLedgerForStart(config);
+            return ClearLedgerForStart(config, diskText);
+        }
+
+        /// <summary>FD-097：纯容量口径检查（无账本/清空重建分支也必须使用）；只算标称与上限，不弹窗。</summary>
+        internal static bool IsCapacityOverLimit(DiskConfig config, out int configuredSlots, out int effectiveSlots)
+        {
+            configuredSlots = SsdCacheService.ConfiguredSlotCountFor(config);
+            effectiveSlots = SsdCacheService.ComputeSlotCountFor(config);
+            return configuredSlots > 0 && effectiveSlots > 0 && effectiveSlots < configuredSlots;
         }
 
         /// <summary>
@@ -2745,9 +2758,9 @@ namespace FlyDisk
             // ①′ 块大小不符（预检前段已问过；这里兜底，避免绕过预检的调用路径）
             if (!HandleBlockSizeMismatch(config, diskText)) return false;
 
-            int configuredSlots = SsdCacheService.ConfiguredSlotCountFor(config);   // 标称（不夹取）
-            int effectiveSlots = SsdCacheService.ComputeSlotCountFor(config);       // 实际（可用空间上限）
+            bool overLimit = IsCapacityOverLimit(config, out int configuredSlots, out int effectiveSlots);
             if (configuredSlots <= 0 || effectiveSlots <= 0) return true;
+            // （FD-097）同一口径也由 IsCapacityOverLimit 暴露给回归测试：无账本/清空后的分支也必须执行到这里。
 
             string configuredText = CapacityText(configuredSlots, geometry);
             string effectiveText = CapacityText(effectiveSlots, geometry);
@@ -2755,7 +2768,7 @@ namespace FlyDisk
 
             // ① 超限：**阻止启动**，让用户去「L2 管理」把上限调小——不再替用户静默夹取。
             //    必须放在"有没有账本"之前：新建缓存时同样要拦住超限配置。
-            if (effectiveSlots < configuredSlots)
+            if (overLimit)
             {
                 Dialogs.Notice(this, Locale.T("dialog.l2OverCapacity"),
                     Locale.T("main.msg.l2OverCapacity", configuredText, effectiveText, reserveText));
