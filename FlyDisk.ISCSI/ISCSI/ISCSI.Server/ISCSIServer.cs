@@ -402,15 +402,21 @@ namespace ISCSI.Server
                 {
                     Thread timeoutThread = new Thread(delegate()
                     {
-                        // Session timeout is an event defined to occur when the last connection [..] timeout expires
-                        int timeout = state.Session.DefaultTime2Wait + state.Session.DefaultTime2Retain;
-                        Thread.Sleep(timeout * 1000);
-                        // Check if there are still no connections in this session
-                        connections = m_connectionManager.GetSessionConnections(state.Session);
-                        if (connections.Count == 0)
+                        try
                         {
-                            m_sessionManager.RemoveSession(state.Session, SessionTerminationReason.ConnectionFailure);
+                            // Session timeout is an event defined to occur when the last connection [..] timeout expires
+                            // FD-116：timeout 来自已被夹取到 0..3600 的两个参数；用 long 算毫秒，线程体加异常边界。
+                            int timeout = state.Session.DefaultTime2Wait + state.Session.DefaultTime2Retain;
+                            long sleepMs = Math.Max(0L, (long)timeout * 1000L);
+                            if (sleepMs > 0) Thread.Sleep((int)Math.Min(int.MaxValue, sleepMs));
+                            // Check if there are still no connections in this session
+                            connections = m_connectionManager.GetSessionConnections(state.Session);
+                            if (connections.Count == 0)
+                            {
+                                m_sessionManager.RemoveSession(state.Session, SessionTerminationReason.ConnectionFailure);
+                            }
                         }
+                        catch (Exception ex) { try { Log(Severity.Debug, "[session timeout] cleanup failed: {0}", ex.Message); } catch { } }
                     });
                     timeoutThread.IsBackground = true;
                     timeoutThread.Start();

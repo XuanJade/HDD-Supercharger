@@ -380,10 +380,15 @@ namespace ISCSI.Server
         {
             connection.ClearChapSecrets();
             ISCSISession session = connection.Session;
-            if (session == null || !connection.SessionCreated || connection.SessionTerminated)
+            if (session == null) return;
+            if (!connection.SessionCreated)
             {
+                // FD-121：登录失败的新连接（挂在已有会话上）不是该会话的正式连接，其终结不得触发延迟清理线程；
+                // 只给本连接自己的 ConnectionParameters 置位，不影响已有会话的活跃连接。
+                connection.SessionTerminated = true;
                 return;
             }
+            if (connection.SessionTerminated) return;
             connection.SessionTerminated = true;
             // 先清空 Target 再移除：失败登录不触发目标会话结束通知
             session.Target = null;
