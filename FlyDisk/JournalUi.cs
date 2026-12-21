@@ -53,6 +53,21 @@ namespace FlyDisk
             return false;
         }
 
+        /// <summary>
+        /// FD-098：重新联机路径拿到的常是全局 config（RuntimeGeometry 未解析）；用与启动链同一套
+        /// BlockGeometry.ForDisk 推导期望块大小，不能退回 0 让块大小判据被跳过。
+        /// </summary>
+        internal static int ExpectedJournalBlockSize(DiskConfig config, PhysicalDiskInfo disk, string identity)
+        {
+            if (config.RuntimeGeometry is { } g && g.BlockSize > 0) return g.BlockSize;
+            try { return BlockGeometry.ForDisk(config, identity, disk.BytesPerSector, disk.SizeBytes).BlockSize; }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"写回日志预检：推导期望块大小失败：{ex.Message}");
+                return 0;
+            }
+        }
+
         private static JournalAssessment InspectPending(DiskConfig config, PhysicalDiskInfo disk)
         {
             bool wasOnline = IsOnline(disk);
@@ -64,7 +79,7 @@ namespace FlyDisk
             {
                 if (location.Inspection.RequiresAttention) pending.Add(location);
             }
-            int expectedBlockSize = config.RuntimeGeometry?.BlockSize ?? 0;
+            int expectedBlockSize = ExpectedJournalBlockSize(config, disk, identity);
             return JournalLocator.Assess(pending, source, wasOnline, SameIdentityOnline(disk),
                 writeCounterProven: false, identity, expectedBlockSize);
         }

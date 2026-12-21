@@ -1224,8 +1224,16 @@ namespace FlyDisk.Engine
                 PhysicalDiskInfo info = PhysicalDiskHandle.Probe(diskNumber);
                 BlockSourceInfo sourceInfo = BlockSourceInfo.FromDisk(info, false);
                 string identity = PhysicalDiskHandle.DescribeIdentity(info);
+                // FD-098：重新联机与启动链同口径地把“本次配置的几何块大小”传给日志评估；
+                // 旧调用省了 expectedBlockSize（默认 0），会把旧块大小的日志漏判为可放行。
+                int expectedBlockSize = _config.RuntimeGeometry?.BlockSize ?? 0;
+                if (expectedBlockSize <= 0)
+                {
+                    try { expectedBlockSize = BlockGeometry.ForDisk(_config, identity, info.BytesPerSector, info.SizeBytes).BlockSize; }
+                    catch (Exception geomEx) { LogService.DebugFile($"重新联机：推导期望块大小失败：{geomEx.Message}"); }
+                }
                 if (!JournalLocator.CheckReonlineAllowed(_config, sourceInfo, identity,
-                        allowNonEmptyJournal, out int pendingBlocks))
+                        allowNonEmptyJournal, out int pendingBlocks, expectedBlockSize))
                 {
                     error = Locale.T("engine.reonline.journalPending", diskNumber, pendingBlocks);
                     LogService.DebugFile($"重新联机被拒绝：磁盘 {diskNumber} 仍有待处理的写回日志（{pendingBlocks} 块可重放；可能损坏或不可校验）");
