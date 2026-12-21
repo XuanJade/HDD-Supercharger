@@ -267,6 +267,7 @@
 
 
   "dialog.startFailed": "启动失败",
+  "dialog.startAborted": "启动已中止",
   "dialog.stopRejected": "已拒绝停止",
   "dialog.l2Mismatch": "L2 缓存不匹配",
   "dialog.l2Resize": "L2 缓存容量变化",
@@ -987,6 +988,10 @@
   "main.msg.startAllFailed": "未知原因（未记录到具体失败信息）。\r\n\r\n请查看 debug-security.log 后重试。",
   "main.msg.startFailedSummary": "本次启动未成功。",
   "main.msg.startFailedClose": "请修正上面的问题后重试。",
+  "main.msg.startAbortedNoActive": "本次启动已中止，没有留下仍在运行的加速会话。",
+  "main.msg.startAbortedStoppedOffline": "以下盘已停止并保持脱机：\r\n{0}",
+  "main.msg.startAbortedAlreadyOffline": "以下盘当前保持脱机：\r\n{0}",
+  "main.msg.startAbortedReonlineHint": "如需重新使用这些盘，请使用「重新联机硬盘」入口或磁盘管理联机。",
   "main.msg.l2OverCapacity": "L2 容量超过缓存盘可用空间：按当前配置需要 {0}，但为缓存盘保留 {2} 余量后该卷最多只能放 {1}。\r\n\r\n已中止启动。请到「L2 管理」把该卷上的上限调到不超过 {1}。",
   "dialog.l2OverCapacity": "L2 容量超过可用空间",
   "main.log.l2OverCapacity": "已中止启动：L2 容量超限（配置 {0}，该卷最多 {1}）。",

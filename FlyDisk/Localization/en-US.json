@@ -267,6 +267,7 @@
 
 
   "dialog.startFailed": "Start Failed",
+  "dialog.startAborted": "Start Aborted",
   "dialog.stopRejected": "Stop Rejected",
   "dialog.l2Mismatch": "L2 Cache Mismatch",
   "dialog.l2Resize": "L2 Cache Capacity Changed",
@@ -987,6 +988,10 @@
   "main.msg.startAllFailed": "Unknown reason (no specific failure was recorded).\r\n\r\nPlease check debug-security.log and try again.",
   "main.msg.startFailedSummary": "Startup did not succeed.",
   "main.msg.startFailedClose": "Please fix the issues above and try again.",
+  "main.msg.startAbortedNoActive": "Startup was aborted; no acceleration session is left running.",
+  "main.msg.startAbortedStoppedOffline": "The following disk(s) were stopped and remain offline:\r\n{0}",
+  "main.msg.startAbortedAlreadyOffline": "The following disk(s) currently remain offline:\r\n{0}",
+  "main.msg.startAbortedReonlineHint": "To use these disks again, open Reonline Disks or bring them online in Disk Management.",
   "main.log.l2Recovered": "L2 cache configuration recovered: {0} -> volume {1}.",
   "main.msg.l2OverCapacity": "The L2 capacity exceeds the free space on the cache volume: the current configuration needs {0}, but after keeping {2} free this volume can hold at most {1}.\r\n\r\nStartup was aborted. Open \"L2 Management\" and lower the limit for this volume to no more than {1}.",
   "dialog.l2OverCapacity": "L2 Capacity Exceeds Free Space",

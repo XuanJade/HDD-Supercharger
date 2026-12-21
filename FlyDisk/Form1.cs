@@ -1604,46 +1604,55 @@ namespace FlyDisk
 
             try
             {
+                var planned = new List<PreparedStart>();
                 var started = new List<Session>();
                 var failures = new List<string>();
-                var l2Decisions = new Dictionary<string, (bool AllowOnline, bool LedgerTrusted)>(StringComparer.Ordinal);
-                StartFailKind kind = await StartAllAsync(picked, runL2Preflight: true, started, failures, l2Decisions);
+                var stoppedOfflineHistory = new List<Session>();
+
+                // FD-011 两阶段：先为**所有**选中盘完成日志 T6/L2 可信校验/容量/占用等所有预检，
+                // 全部通过后才开始第一块引擎。任何一块预检取消时，还没有盘被 StartTargetCore 启动过。
+                StartFailKind kind = PrepareStarts(picked, planned, failures);
+                if (kind == StartFailKind.None)
+                    kind = await StartPreparedAsync(planned, started, failures);
 
                 if (kind == StartFailKind.CloneDisk)
                 {
-                    // 克隆盘类失败是"可恢复"的（已知 workaround：重启登录常能绕开"冗余路径"判定）：
-                    // 整套停止 → 等 1 秒 → **不再重跑 L2 预检**（用户刚才已经拍过板）→ 再试一次。
+                    // 克隆盘类失败是可重试的：整套停止 → 等 1 秒 → 用同一份已完整预检的 plan 再启动。
+                    // 第二轮不重问 L2/T6，也不重新 BuildSessionConfig（否则会丢 JournalDirective / 决策）；
+                    // 所有盘都已在阶段 A 取得 decision，重试阶段不得跳过任何盘的预检或给缺项默认放行。
                     Log(Locale.T("main.log.cloneRetry"));
                     int failuresBeforeStop = failures.Count;
                     await StopStartedAsync(started, failures);
+                    stoppedOfflineHistory.AddRange(started.Where(s => !_sessions.Contains(s)));
                     if (failures.Count > failuresBeforeStop)
                     {
-                        // 有会话停不下来：**不能整套重试**（否则等于拿同一个引擎再启一次），
-                        // 如实终止并把"停不下来"的原因一起弹出来。
+                        // 有会话停不下来：不能整套重试（否则等于拿同一个引擎再启一次）；如实聚合告知。
                         Log(Locale.T("main.log.startAborted"));
-                        ShowStartFailure(failures);
+                        ShowStartAbortedNotice(failures, stoppedOfflineHistory, picked, kind);
                         return;
                     }
 
                     await Task.Delay(CloneRetryDelayMs);
-
                     started.Clear();
                     failures.Clear();
-                    kind = await StartAllAsync(picked, runL2Preflight: false, started, failures, l2Decisions);
+                    kind = await StartPreparedAsync(planned, started, failures);
                 }
 
                 if (kind != StartFailKind.None)
                 {
-                    // 全成或全不成：把本次已起来的会话全部停掉（**盘保持脱机，不自动联机**）。
+                    // 全成或全不成：把本次已起来的会话全部停掉（盘保持脱机，不自动联机）。
                     await StopStartedAsync(started, failures);
+                    stoppedOfflineHistory.AddRange(started.Where(s => !_sessions.Contains(s)));
                     Log(Locale.T("main.log.startAborted"));
-                    // 用户主动中止（L2 预检）不弹"启动失败"——预检对话框已经把原因说清楚了；
-                    // 但若还有"停不下来"的会话，必须如实弹出来（否则用户以为已经全停了）。
-                    if (kind != StartFailKind.Cancelled || failures.Count > 0) ShowStartFailure(failures);
+                    // FD-011：中止必须有明确告知（含用户取消后已因 L2 校验保持脱机的盘/已停的盘 + 重联入口）；
+                    // 不能因为 kind==Cancelled 就静默跳过，也不能把停不下来的盘写成已停止。
+                    bool hasOffline = stoppedOfflineHistory.Count > 0 || picked.Any(IsDiskCurrentlyOfflineSafe);
+                    if (kind != StartFailKind.Cancelled || failures.Count > 0 || hasOffline)
+                        ShowStartAbortedNotice(failures, stoppedOfflineHistory, picked, kind);
                     return;
                 }
 
-                // FD-010：成功启动的会话已在 StartAllAsync 中逐块登记；这里不再重复 AddRange。
+                // FD-010：成功启动的会话已在 StartPreparedAsync 中逐块登记；这里不再重复 AddRange。
                 Log(Locale.T("main.log.multiDiskSummary", picked.Count));
             }
             finally
@@ -1788,13 +1797,24 @@ namespace FlyDisk
             Cancelled,
         }
 
+        /// <summary>FD-011：阶段 A 的完整预检产物。阶段 B 只消费它，不再重新解析配置或跳过任何盘的预检。</summary>
+        private sealed class PreparedStart
+        {
+            public required PhysicalDiskInfo Disk { get; init; }
+            public required int Index { get; init; }
+            public required DiskConfig Config { get; init; }
+            public required bool AllowOnlineLedger { get; init; }
+            public required bool LedgerTrustConfirmed { get; init; }
+        }
+
         /// <summary>
         /// 会话的唯一创建点：**所有盘（包括第一块）都走这里**。
-        /// 每块盘拿一份配置副本、一个独立引擎，回调也在这里统一挂。
+        /// FD-011：只消费阶段 A 已完整预检的 PreparedStart.Config（日志指令/决策随计划保留，克隆重试复用同一份）。
         /// </summary>
-        private Session CreateSession(PhysicalDiskInfo disk, int index)
+        private Session CreateSession(PreparedStart plan)
         {
-            DiskConfig config = BuildSessionConfig(disk, index);
+            PhysicalDiskInfo disk = plan.Disk;
+            DiskConfig config = plan.Config;
             // W14：引擎默认运行在独立 EngineHost 进程（服务/受监护子进程），UI 通过 IPC 代理控制；
             // 找不到宿主可执行文件时回退同进程 TargetService（旧环境可用）。
             IEngineSession engine = EngineHostClient.CreateSession(config, disk);
@@ -2051,64 +2071,78 @@ namespace FlyDisk
         /// 已成功的会话记录在 <paramref name="started"/>，由调用方在失败时统一停止、成功时登记。
         /// 失败原因逐条记录在 <paramref name="failures"/>（已本地化），由调用方聚合成一次弹窗。
         /// </summary>
-        private async Task<StartFailKind> StartAllAsync(
-            IReadOnlyList<PhysicalDiskInfo> picked, bool runL2Preflight,
-            List<Session> started, List<string> failures,
-            Dictionary<string, (bool AllowOnline, bool LedgerTrusted)> l2Decisions)
+        /// <summary>
+        /// FD-011 阶段 A：按选中顺序完成**每一块盘**的配置派生、写回日志 T6 预检、L2 可信/校验/清空/缩放/容量预检。
+        /// 此阶段不创建引擎、不调用 StartTargetCore，因此不会出现“前盘已起、后盘还在等预检/取消”。
+        /// L2Verify 仍可能按既有职责把某盘保持脱机：中止告知会列出当前脱机的盘与重联入口。
+        /// </summary>
+        private StartFailKind PrepareStarts(IReadOnlyList<PhysicalDiskInfo> picked, List<PreparedStart> prepared,
+            List<string> failures)
         {
             for (int index = 0; index < picked.Count; index++)
             {
                 PhysicalDiskInfo disk = picked[index];
-                Session? session = null;
-
                 try
                 {
-                    // 创建会话本身也可能失败（L2 初始化失败 / 配置异常）——放在 try 里，
-                    // 按"不可恢复"整体终止，而不是让异常冒到 ThreadException。
-                    session = CreateSession(disk, index);
-
-                    // W8.2-1：写回日志预检（与 L2 预检同层，任何盘脱机之前）：非空日志一律 T6 强警告，
-                    // 选择写入 session.Config.JournalDirective，引擎启动链再复核执行。
-                    if (!JournalUi.PrepareBeforeStart(this, session.Config, disk, Log))
+                    DiskConfig config = BuildSessionConfig(disk, index);
+                    if (!JournalUi.PrepareBeforeStart(this, config, disk, Log))
                     {
                         Log(Locale.T("main.log.startCancelledAtJournal", DiskText.Full(disk)));
                         return StartFailKind.Cancelled;
                     }
-
-                    // L2 预检只在第一轮做；重试时不再问用户（沿用第一轮已拍板的信任结果）
-                    string diskIdentity = PhysicalDiskHandle.DescribeIdentity(disk);
-                    bool allowOnlineLedger = false;
-                    bool ledgerTrustConfirmed = false;
-                    if (runL2Preflight)
+                    if (!RunL2Preflight(config, disk, out bool allowOnlineLedger, out bool ledgerTrustConfirmed))
                     {
-                        if (!RunL2Preflight(session.Config, disk, out allowOnlineLedger, out ledgerTrustConfirmed))
-                        {
-                            Log(Locale.T("main.log.startCancelledAtL2", DiskText.Full(disk)));
-                            return StartFailKind.Cancelled;
-                        }
-                        l2Decisions[diskIdentity] = (allowOnlineLedger, ledgerTrustConfirmed);
+                        Log(Locale.T("main.log.startCancelledAtL2", DiskText.Full(disk)));
+                        return StartFailKind.Cancelled;
                     }
-                    else if (l2Decisions.TryGetValue(diskIdentity, out var decision))
+                    prepared.Add(new PreparedStart
                     {
-                        allowOnlineLedger = decision.AllowOnline;
-                        ledgerTrustConfirmed = decision.LedgerTrusted;
-                    }
+                        Disk = disk, Index = index, Config = config,
+                        AllowOnlineLedger = allowOnlineLedger, LedgerTrustConfirmed = ledgerTrustConfirmed,
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Log(Locale.T("main.log.startFailed", ex.Message));
+                    failures.Add(Locale.T("main.log.startAttemptFailed", DiskText.Full(disk), ex.Message));
+                    return StartFailKind.Other;
+                }
+            }
+            return StartFailKind.None;
+        }
 
+        /// <summary>
+        /// FD-011 阶段 B：只启动阶段 A 已完整预检的 PreparedStart 队列。克隆重试复用它（同一 Config、JournalDirective、
+        /// AllowOnlineLedger/LedgerTrustConfirmed），不会回到“缺 decision 就当 false/false”的旧路径。
+        /// 已成功的会话仍按 FD-010 即时纳入 _sessions，失败由调用方 StopStartedAsync 处理。
+        /// </summary>
+        private async Task<StartFailKind> StartPreparedAsync(IReadOnlyList<PreparedStart> plan,
+            List<Session> started, List<string> failures)
+        {
+            for (int index = 0; index < plan.Count; index++)
+            {
+                PreparedStart prep = plan[index];
+                PhysicalDiskInfo disk = prep.Disk;
+                Session? session = null;
+                try
+                {
+                    // 此时全部选中盘都已经过阶段 A 的日志/L2 预检；绝不在这里重新 BuildSessionConfig 或跳过任何 decision。
+                    session = CreateSession(prep);
                     bool ok = false;
                     string failure = string.Empty;
                     while (true)
                     {
                         try
                         {
-                            (bool startOk, string startFailure) =
-                                await StartTargetCore(session.Engine, disk, allowOnlineLedger, ledgerTrustConfirmed);
+                            (bool startOk, string startFailure) = await StartTargetCore(session.Engine, disk,
+                                prep.AllowOnlineLedger, prep.LedgerTrustConfirmed);
                             ok = startOk;
                             failure = startFailure;
                             break;
                         }
                         catch (JournalReplayException replayFailure)
                         {
-                            // W8.2-1 重放失败三选：再试 / 忽略（二次确认）/ 先终止
+                            // W8.2-1 重放失败三选：再试 / 忽略（二次确认）/ 先终止。重试时沿用这份已更新的 directive。
                             Log(Locale.T("main.log.journalReplayFailedDetail", DiskText.Full(disk),
                                 replayFailure.Result.FailedFirstBlock, replayFailure.Result.FailedLastBlock,
                                 replayFailure.Result.Error));
@@ -2136,13 +2170,11 @@ namespace FlyDisk
                 }
                 catch (IscsiCloneCheckException ex)
                 {
-                    // 克隆盘类：可重试（见 StartTarget 里的"整套重试一次"）
                     failures.Add(Locale.T("main.log.startAttemptFailed", DiskText.Full(disk), ex.Message));
                     return StartFailKind.CloneDisk;
                 }
                 catch (Exception ex)
                 {
-                    // 其余异常（例如 L2 初始化失败）一律不可恢复
                     Log(Locale.T("main.log.startFailed", ex.Message));
                     failures.Add(Locale.T("main.log.startAttemptFailed", DiskText.Full(disk), ex.Message));
                     return StartFailKind.Other;
@@ -2151,14 +2183,10 @@ namespace FlyDisk
                 if (session == null) return StartFailKind.Other;
 
                 Log(Locale.T("main.log.targetReady", session.Engine.ListenEndpoint, session.Config.TargetIqn));
-                LogAutoMountResult(session.Engine, isPrimary: index == 0);
-
+                LogAutoMountResult(session.Engine, isPrimary: prep.Index == 0);
                 started.Add(session);
-                // FD-010：每块盘一成功就放入 _sessions，启动中即可被停止/跳过/关机追踪；
-                // 若随后预检取消或别的盘失败，StopStartedAsync 成功后逐块移除，清理失败的继续保留给用户处理。
                 if (!_sessions.Contains(session)) _sessions.Add(session);
             }
-
             return StartFailKind.None;
         }
 
@@ -2219,16 +2247,51 @@ namespace FlyDisk
             }
         }
 
-        /// <summary>把失败原因聚合成**一次**弹窗（不再逐块弹）。</summary>
-        private void ShowStartFailure(IReadOnlyList<string> failures)
+        /// <summary>FD-011：中止告知只读探测选中盘当前是否仍脱机；探测失败不武断列为脱机。</summary>
+        private static bool IsDiskCurrentlyOfflineSafe(PhysicalDiskInfo disk)
         {
-            string body = failures.Count == 0
-                ? Locale.T("main.msg.startAllFailed")
-                : Dialogs.Body(Locale.T("main.msg.startFailedSummary"),
-                    string.Join(Environment.NewLine, failures),
-                    Locale.T("main.msg.startFailedClose"));
+            try { return !PhysicalDiskHandle.Probe(disk.DiskNumber, logDetails: false).IsOnline; }
+            catch { return false; }
+        }
 
-            Dialogs.Fail(this, Locale.T("dialog.startFailed"), body);
+        /// <summary>
+        /// FD-011：统一启动中止告知（一次弹窗）：已停止并保持脱机的盘、因预检/L2 校验已脱机的盘、
+        /// 仍未停下来的失败原因分别列清；有脱机盘时明确给出「重新联机硬盘」入口。
+        /// </summary>
+        private void ShowStartAbortedNotice(IReadOnlyList<string> failures, IReadOnlyList<Session> stoppedOffline,
+            IReadOnlyList<PhysicalDiskInfo> picked, StartFailKind kind)
+        {
+            var blocks = new List<string>();
+            var listed = new HashSet<int>();
+            var stoppedNames = new List<string>();
+            foreach (Session session in stoppedOffline)
+            {
+                if (!listed.Add(session.Disk.DiskNumber)) continue;
+                stoppedNames.Add(DiskText.Full(session.Disk, forceOffline: true));
+            }
+            if (stoppedNames.Count > 0)
+                blocks.Add(Locale.T("main.msg.startAbortedStoppedOffline", string.Join(Environment.NewLine, stoppedNames)));
+
+            var extraOffline = new List<string>();
+            foreach (PhysicalDiskInfo disk in picked)
+            {
+                if (listed.Contains(disk.DiskNumber)) continue;
+                if (!IsDiskCurrentlyOfflineSafe(disk)) continue;
+                listed.Add(disk.DiskNumber);
+                extraOffline.Add(DiskText.Full(disk, forceOffline: true));
+            }
+            if (extraOffline.Count > 0)
+                blocks.Add(Locale.T("main.msg.startAbortedAlreadyOffline", string.Join(Environment.NewLine, extraOffline)));
+
+            if (failures.Count > 0)
+            {
+                blocks.Add(Locale.T("main.msg.startFailedSummary") + Environment.NewLine + string.Join(Environment.NewLine, failures));
+            }
+            if (blocks.Count == 0)
+                blocks.Add(Locale.T("main.msg.startAbortedNoActive"));
+            if (stoppedNames.Count > 0 || extraOffline.Count > 0)
+                blocks.Add(Locale.T("main.msg.startAbortedReonlineHint"));
+            Dialogs.Notice(this, Locale.T("dialog.startAborted"), Dialogs.Body(blocks.ToArray()));
         }
 
         /// <summary>
@@ -2825,7 +2888,7 @@ namespace FlyDisk
         /// 启动（本地形态）。**L2 账本的一切已经在 <see cref="PrepareL2BeforeStart"/> 里问完了**，
         /// 所以这里只剩"起引擎 + 处理返回值"——引擎不再返回任何"要你去问用户"的结果（见 AGENTS.md §2.3）。
         ///
-        /// **不弹窗**：失败原因交给批量编排聚合（见 <see cref="StartAllAsync"/>）；
+        /// **不弹窗**：失败原因交给批量编排聚合（见 <see cref="PrepareStarts"/> / <see cref="StartPreparedAsync"/>）；
         /// 真异常（例如 L2 初始化失败、克隆盘检查不通过）直接上抛，由编排层按类型分流。
         /// </summary>
         private async Task<(bool ok, string failure)> StartTargetCore(
