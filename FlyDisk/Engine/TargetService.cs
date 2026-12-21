@@ -1760,6 +1760,10 @@ namespace FlyDisk.Engine
             if (!ListenAddressPolicy.IsLoopbackOnly(_config.ListenAddress))
                 return EngineResult.Reject(Locale.T("engine.start.listenAddressLoopbackOnly", _config.ListenAddress ?? ""));
 
+            // FD-113：直接手改 config.json / 直接服务调用也必须在脱机前拒绝非法端口。
+            if (!ListenAddressPolicy.IsValidListenPort(_config.ListenPort))
+                return EngineResult.Reject(Locale.T("engine.start.listenPortOutOfRange", _config.ListenPort));
+
             if (info.DiskNumber < 0)
                 return EngineResult.Reject(Locale.T("engine.start.noDisk"));
 

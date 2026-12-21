@@ -6,6 +6,7 @@
  */
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using Utilities;
 
@@ -41,7 +42,12 @@ namespace ISCSI
             {
                 if (!m_pduLength.HasValue)
                 {
-                    m_pduLength = ISCSIPDU.GetPDULength(m_buffer, m_readOffset);
+                    int declaredLength = ISCSIPDU.GetPDULength(m_buffer, m_readOffset);
+                    // FD-122：头部声明的 TotalAHSLength+DataSegmentLength 必须有上限，
+                    // 否则 m_bytesInBuffer 永远到不了 m_pduLength，接收循环永久挂住并 OOM。
+                    if (declaredLength < ISCSIPDU.BasicHeaderSegmentLength || declaredLength > m_buffer.Length)
+                        throw new InvalidDataException($"iSCSI PDU declared length {declaredLength} exceeds receive buffer {m_buffer.Length}");
+                    m_pduLength = declaredLength;
                 }
                 return m_bytesInBuffer >= m_pduLength.Value;
             }

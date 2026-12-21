@@ -27,6 +27,8 @@ namespace ISCSI.Server
         public uint NextR2TSN;
         public uint NextOffset;
         public uint TotalR2Ts; // Numbers of R2Ts that will be sent during this transfer
+        // FD-119：已按顺序收到的 Data-Out 截止偏移（下一条 Data-Out 的 BufferOffset 必须等于它）。
+        public uint NextDataOffset;
 
         public TransferEntry(SCSICommandPDU command, uint nextR2TSN, uint nextOffset, uint totalR2Ts)
         {
@@ -139,6 +141,7 @@ namespace ISCSI.Server
         {
             m_taskTagToTransferTag.Add(initiatorTaskTag, transferTag);
             TransferEntry entry = new TransferEntry(command, nextR2TSN, nextOffset, totalR2Ts);
+            entry.NextDataOffset = command.DataSegmentLength;
             m_transfers.Add(transferTag, entry);
             return entry;
         }

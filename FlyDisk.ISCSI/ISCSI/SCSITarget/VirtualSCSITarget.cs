@@ -460,14 +460,29 @@ namespace SCSI
 
             try
             {
-                long lba = (long)command.LogicalBlockAddress64;
+                // FD-123：32 位高位 LBA 不得强转成负数再 FlushRange；溢出/越界按 LBA Out of Range 拒绝。
+                ulong rawLba = command.LogicalBlockAddress64;
                 uint blocks = command.TransferLength;
-                if (blocks == 0 || lba + blocks >= disk.TotalSectors)
+                long totalSectors = disk.TotalSectors;
+                if (totalSectors <= 0 || rawLba > (ulong)long.MaxValue || (long)rawLba >= totalSectors)
+                {
+                    Log(Severity.Error, "Synchronize cache error: LBA out of range");
+                    response = FormatSenseData(SenseDataParameter.GetIllegalRequestLBAOutOfRangeSenseData());
+                    return SCSIStatusCodeName.CheckCondition;
+                }
+                long lba = (long)rawLba;
+                if (blocks == 0)
                 {
                     flushable.Flush();
                 }
                 else
                 {
+                    if ((ulong)blocks > (ulong)(totalSectors - lba))
+                    {
+                        Log(Severity.Error, "Synchronize cache error: range exceeds device");
+                        response = FormatSenseData(SenseDataParameter.GetIllegalRequestLBAOutOfRangeSenseData());
+                        return SCSIStatusCodeName.CheckCondition;
+                    }
                     flushable.FlushRange(lba, blocks);
                 }
 
@@ -477,6 +492,12 @@ namespace SCSI
             {
                 Log(Severity.Error, "Synchronize cache error: {0}", ex.ToString());
                 response = FormatSenseData(SenseDataParameter.GetMediumErrorWriteFaultSenseData());
+                return SCSIStatusCodeName.CheckCondition;
+            }
+            catch (ArgumentOutOfRangeException ex)
+            {
+                Log(Severity.Error, "Synchronize cache error: {0}", ex.Message);
+                response = FormatSenseData(SenseDataParameter.GetIllegalRequestLBAOutOfRangeSenseData());
                 return SCSIStatusCodeName.CheckCondition;
             }
         }
@@ -502,6 +523,17 @@ namespace SCSI
         public SCSIStatusCodeName Write(SCSICommandDescriptorBlock command, LUNStructure lun, byte[] data, out byte[] response)
         {
             Disk disk = m_disks[lun];
+            // FD-120：Payload 长度必须严格等于 CDB 声明的块数 × 每扇区字节数，否则拒绝，不刷错区间。
+            ulong expectedWriteBytes;
+            try { expectedWriteBytes = checked(command.TransferLength * (ulong)disk.BytesPerSector); }
+            catch (OverflowException) { expectedWriteBytes = ulong.MaxValue; }
+            if (command.TransferLength == 0 || expectedWriteBytes > (ulong)int.MaxValue ||
+                data == null || (ulong)data.Length != expectedWriteBytes)
+            {
+                Log(Severity.Error, "Write error: payload length does not match CDB transfer length");
+                response = FormatSenseData(SenseDataParameter.GetIllegalRequestInvalidFieldInCDBSenseData());
+                return SCSIStatusCodeName.CheckCondition;
+            }
             if (disk.IsReadOnly)
             {
                 Log(Severity.Verbose, "LUN {0}: Refused attempt to write to a read-only disk", lun);

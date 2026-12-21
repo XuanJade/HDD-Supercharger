@@ -17,6 +17,26 @@ namespace ISCSI.Server
 {
     internal class TargetResponseHelper
     {
+        /// <summary>FD-112：单条 SCSI 命令期望数据的总上限（防止 32 位强转负数或 2 GiB 分配）。</summary>
+        internal const uint MaxExpectedDataTransferLength = 256u * 1024u * 1024u;
+
+        /// <summary>FD-112：所有来自网络的命令长度先约束，再进入任何分配/拷贝/R2T 计算。</summary>
+        private static void ValidateIncomingCommand(SCSICommandPDU command, ConnectionParameters connection, ISCSISession session)
+        {
+            if (command == null) throw new InvalidDataException("SCSI command is null");
+            if (command.ExpectedDataTransferLength > MaxExpectedDataTransferLength)
+                throw new InvalidDataException($"ExpectedDataTransferLength {command.ExpectedDataTransferLength} exceeds limit {MaxExpectedDataTransferLength}");
+            if (command.DataSegmentLength > command.ExpectedDataTransferLength)
+                throw new InvalidDataException("DataSegmentLength exceeds ExpectedDataTransferLength");
+            if (command.Data == null || command.Data.Length < command.DataSegmentLength)
+                throw new InvalidDataException("PDU data buffer is shorter than DataSegmentLength");
+            if (command.Write && command.DataSegmentLength < command.ExpectedDataTransferLength && !session.InitialR2T &&
+                (long)command.DataSegmentLength > Math.Min((long)session.FirstBurstLength, (long)command.ExpectedDataTransferLength))
+                throw new InvalidDataException("Immediate data exceeds FirstBurstLength");
+            if (connection.TargetMaxRecvDataSegmentLength <= 0)
+                throw new InvalidDataException("Target MaxRecvDataSegmentLength must be positive");
+        }
+
         internal static List<ReadyToTransferPDU> GetReadyToTransferPDUs(SCSICommandPDU command, ConnectionParameters connection, out List<SCSICommandPDU> commandsToExecute)
         {
             // We return either SCSIResponsePDU or List<SCSIDataInPDU>
@@ -24,6 +44,7 @@ namespace ISCSI.Server
             commandsToExecute = new List<SCSICommandPDU>();
 
             ISCSISession session = connection.Session;
+            ValidateIncomingCommand(command, connection, session);
 
             if (command.Write && command.DataSegmentLength < command.ExpectedDataTransferLength)
             {
@@ -92,13 +113,25 @@ namespace ISCSI.Server
                 throw new InvalidTargetTransferTagException(request.TargetTransferTag);
             }
 
+            if (transfer.Command.Data == null || transfer.Command.Data.Length != (int)transfer.Command.ExpectedDataTransferLength)
+                throw new InvalidDataException("transfer command data buffer does not match ExpectedDataTransferLength");
+            if (request.Data == null || request.Data.Length != (int)request.DataSegmentLength)
+                throw new InvalidDataException("Data-Out buffer length does not match DataSegmentLength");
             uint offset = request.BufferOffset;
             uint totalLength = (uint)transfer.Command.ExpectedDataTransferLength;
+            uint segmentLength = request.DataSegmentLength;
+            if (segmentLength == 0 || segmentLength > (uint)connection.TargetMaxRecvDataSegmentLength)
+                throw new InvalidDataException("Data-Out segment length out of range");
+            if (offset != transfer.NextDataOffset)
+                throw new InvalidDataException($"Data-Out BufferOffset {offset} != expected sequential offset {transfer.NextDataOffset}");
+            if (offset > totalLength || segmentLength > totalLength - offset)
+                throw new InvalidDataException("Data-Out range exceeds ExpectedDataTransferLength");
 
             // Store segment (we only execute the command after receiving all of its data)
-            Array.Copy(request.Data, 0, transfer.Command.Data, offset, request.DataSegmentLength);
+            Array.Copy(request.Data, 0, transfer.Command.Data, offset, (int)segmentLength);
+            transfer.NextDataOffset = offset + segmentLength;
 
-            if (offset + request.DataSegmentLength == totalLength)
+            if (transfer.NextDataOffset == totalLength)
             {
                 // Last Data-out PDU
                 connection.RemoveTransfer(request.InitiatorTaskTag, request.TargetTransferTag);

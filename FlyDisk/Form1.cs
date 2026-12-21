@@ -2382,7 +2382,10 @@ namespace FlyDisk
 
             DiskConfig config = _config.Clone();
             config.TargetIqn = secondary ? $"{_config.TargetIqn}-{index + 1}" : _config.TargetIqn;
-            config.ListenPort = _config.ListenPort + index;
+            // FD-117：多盘端口 = 基准 + 序号，先按 long 计算并校验 1..65535；越界在这里（脱机/启动前）就拒绝。
+            if (!ListenAddressPolicy.TryAllocateDiskPort(_config.ListenPort, index, out int allocatedPort))
+                throw new InvalidOperationException(Locale.T("engine.start.listenPortOutOfRange", _config.ListenPort));
+            config.ListenPort = allocatedPort;
             config.EnableSsdCache = l2Enabled;
             config.SsdCachePath = l2Path;
             config.SsdCacheMaxBytes = l2Max;
