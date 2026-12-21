@@ -41,8 +41,9 @@ namespace FlyDisk.Models
     public readonly struct BlockGeometry
     {
         /// <summary>
-        /// 块的**推荐**下限（4 KiB）：自动建议与"无 L2 时的最小块"都从这里起步。
-        /// 用户手动配置时可以低到 1 个扇区（元数据开销由「L2 管理」的索引内存列呈现）。
+        /// 块的普通路径下限（4 KiB）：自动建议、无 L2 最小块、L2 管理的手动输入与引擎规整都用它。
+        /// FD-016 起不允许普通路径静默接受 512B/1 扇区块（读放大/元数据开销不受控）；
+        /// 旧 512B 容器/配置的块字节与容器头不匹配时由既有 L2 清空/中止预检明确提示，不静默重解释。
         /// </summary>
         public const int MinBlockBytes = 4096;
 
@@ -88,9 +89,13 @@ namespace FlyDisk.Models
         public static bool IsValidSector(int bytesPerSector)
             => bytesPerSector > 0 && bytesPerSector <= MaxBlockBytes;
 
-        /// <summary>最小每块扇区数：**1 扇区**（块 = 一个扇区；512→512 B、4096→4 KiB）。下限只为给用户自由度，自动配置不会取到这里。</summary>
+        /// <summary>
+        /// 普通路径最小每块扇区数（FD-016）：与推荐下限同为块 ≥4 KiB（512→8、4096→1）。
+        /// 旧的 1 扇区/512B 配置会被 UI 与 BlockGeometry.Clamped 一并规整到 4 KiB；已存在的 512B 容器不会静默按 4K 重解释，
+        /// 而是与容器头块大小不符，由既有预检要求清空或中止。
+        /// </summary>
         public static int MinSectorsFor(int bytesPerSector)
-            => bytesPerSector <= 0 ? 0 : 1;
+            => PreferredMinSectorsFor(bytesPerSector);
 
         /// <summary>
         /// 推荐下限：块 ≥ 4 KiB（512→8、4096→1、520→8、528→8）。

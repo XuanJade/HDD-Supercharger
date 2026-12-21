@@ -817,11 +817,14 @@ namespace FlyDisk.Engine
             PulseSpace();
         }
 
-        /// <summary>拼整块用：L1 有就用 L1，否则从源读一整块（盘尾残块补零）。</summary>
+        /// <summary>
+        /// FD-016：保留的同步便利入口（当前写回准备已改为 ReadWholeBlockFromDisk 锁外 + hazard）。
+        /// 如果还有调用，旧块读取也必须 L1→L2(touch:false)→源，不能只查 L1 后回源 HDD。
+        /// </summary>
         private byte[] LoadBlockForWrite(long blockIndex)
         {
             var block = new byte[BlockSize];
-            if (_cache.TryPeekL1(blockIndex, block, 0)) return block;
+            if (_cache.TryPeekBlock(blockIndex, block, 0)) return block;
             ReadWholeBlockFromDisk(blockIndex, block);
             return block;
         }
@@ -1008,11 +1011,11 @@ namespace FlyDisk.Engine
             if (!WaitForBufferSpace(group.PendingBytes + neededBytes, deadline, out string? bufferError))
                 throw new IOException(bufferError ?? Locale.T("engine.writeback.degraded"));
 
-            List<(long BlockIndex, byte[] Data)> finals;
+            // FD-016：准备（含 L2 旧块查询/缺块源读）不持 _ioLock 完成源读；仅返回后在短锁内记入同组 overlay。
+            List<(long BlockIndex, byte[] Data)> finals = PrepareWriteBackFinals(
+                buffer, offset, data, firstBlock, lastBlock, group.Overlay);
             lock (_ioLock)
             {
-                if (TryGetWriteBackAbort(out string? prepareAbort)) throw new IOException(prepareAbort);
-                finals = PrepareWriteBackFinalsLocked(buffer, offset, data, firstBlock, lastBlock, group.Overlay);
                 foreach ((long blockIndex, byte[] final) in finals)
                 {
                     group.Overlay[blockIndex] = final;
@@ -1757,13 +1760,9 @@ namespace FlyDisk.Engine
                     if (!WaitForBufferSpace(rangeBlocks * BlockSize, deadline, out string? bufferError))
                         throw new IOException(bufferError ?? Locale.T("engine.writeback.degraded"));
 
-                    // 3) 准备整块（只短暂持 _ioLock；源盘错误在这里抛出，尚未改缓冲/日志）
-                    List<(long BlockIndex, byte[] Data)> finals;
-                    lock (_ioLock)
-                    {
-                        if (TryGetWriteBackAbort(out string? prepareAbort)) throw new IOException(prepareAbort);
-                        finals = PrepareWriteBackFinalsLocked(buffer, offset, data, firstBlock, lastBlock);
-                    }
+                    // 3) 准备整块（FD-016：锁内只查 L1/L2/buffer；缺块 HDD 源读在 _ioLock 外，回锁校验写代次后拼块）
+                    //    源盘错误在这里抛出，尚未改缓冲/日志。
+                    List<(long BlockIndex, byte[] Data)> finals = PrepareWriteBackFinals(buffer, offset, data, firstBlock, lastBlock);
 
                     // 4) 日志锁内 Append/AppendGroup + Flush(true)（fsync 不持 _ioLock）
                     if (_journal != null)
@@ -1844,37 +1843,114 @@ namespace FlyDisk.Engine
             return records;
         }
 
-        private List<(long BlockIndex, byte[] Data)> PrepareWriteBackFinalsLocked(WriteBackBuffer buffer,
-            long offset, byte[] data, long firstBlock, long lastBlock,
+        /// <summary>
+        /// FD-016：准备写回整块（部分写 RMW）。旧实现在 _ioLock 内调用 LoadBlockForWrite→ReadWholeBlockFromDisk，
+        /// 默认 L1 关闭时每次 4K/512B 部分写都对大 L2 块做一次持锁 HDD 随机读，并忽略 L2 旧块。
+        /// 新流程：锁内只查 overlay/buffer/L1/L2 并登记 hazard；缺块源读在 _ioLock 外；回锁校验代次后拼块。
+        /// 调用方已持有 _writeGate（同一时刻只有一个写者）；hazard 让并发写/写回在重叠源读期间等待。
+        /// </summary>
+        private List<(long BlockIndex, byte[] Data)> PrepareWriteBackFinals(
+            WriteBackBuffer buffer, long offset, byte[] data, long firstBlock, long lastBlock,
             Dictionary<long, byte[]>? overlay = null)
         {
-            var prepared = new List<(long BlockIndex, byte[] Data, bool IsNew)>();
-            for (long blockIndex = firstBlock; blockIndex <= lastBlock; blockIndex++)
+            while (true)
             {
-                long blockStart = blockIndex * BlockSize;
-                long copyStart = Math.Max(blockStart, offset);
-                long copyEnd = Math.Min(blockStart + BlockSize, offset + data.Length);
-                int count = (int)(copyEnd - copyStart);
-                if (count <= 0) continue;
+                var bases = new List<(long BlockIndex, byte[]? Base)>();
+                var missing = new List<long>();
+                long generation;
+                object? readToken = null;
 
-                if (overlay != null && overlay.TryGetValue(blockIndex, out byte[]? staged))
+                // 相 1（持 _ioLock）：只做内存查找（含 L2 touch:false）与登记，不做 HDD 读。
+                lock (_ioLock)
                 {
-                    prepared.Add((blockIndex, staged, false));
+                    if (TryGetWriteBackAbort(out string? abort)) throw new IOException(abort);
+                    generation = _hazards.Generation;
+                    for (long blockIndex = firstBlock; blockIndex <= lastBlock; blockIndex++)
+                    {
+                        long blockStart = blockIndex * BlockSize;
+                        long copyStart = Math.Max(blockStart, offset);
+                        long copyEnd = Math.Min(blockStart + BlockSize, offset + data.Length);
+                        int count = (int)(copyEnd - copyStart);
+                        if (count <= 0) continue;
+
+                        if (overlay != null && overlay.TryGetValue(blockIndex, out byte[]? staged))
+                        {
+                            bases.Add((blockIndex, staged));
+                        }
+                        else if (buffer.TryGetBuffer(blockIndex, out byte[] existing))
+                        {
+                            bases.Add((blockIndex, existing));
+                        }
+                        else
+                        {
+                            bool fullOverwrite = copyStart == blockStart && count == BlockSize;
+                            if (fullOverwrite)
+                            {
+                                bases.Add((blockIndex, null));
+                            }
+                            else
+                            {
+                                var cached = new byte[BlockSize];
+                                // TryPeekBlock = L1→L2 touch:false：绝不提升频率/写账本；L2 有旧块时不再回源 HDD。
+                                if (_cache.TryPeekBlock(blockIndex, cached, 0))
+                                {
+                                    bases.Add((blockIndex, cached));
+                                }
+                                else
+                                {
+                                    bases.Add((blockIndex, null));
+                                    missing.Add(blockIndex);
+                                }
+                            }
+                        }
+                    }
+                    if (missing.Count > 0)
+                        readToken = _hazards.BeginRead(missing[0], missing[^1]);
                 }
-                else if (buffer.TryGetBuffer(blockIndex, out byte[] existing))
+
+                if (missing.Count == 0)
+                    return BuildWriteBackFinals(bases, offset, data);
+
+                // 相 2（不持 _ioLock）：只读缺块源盘。hazard 已登记，写/写回源写在重叠区间会等我们退场。
+                var missingData = new Dictionary<long, byte[]>(missing.Count);
+                try
                 {
-                    prepared.Add((blockIndex, existing, false));
+                    foreach (long blockIndex in missing)
+                    {
+                        var block = new byte[BlockSize];
+                        ReadWholeBlockFromDisk(blockIndex, block);
+                        missingData[blockIndex] = block;
+                    }
                 }
-                else
+                finally
                 {
-                    bool fullOverwrite = copyStart == blockStart && count == BlockSize;
-                    byte[] block = fullOverwrite ? new byte[BlockSize] : LoadBlockForWrite(blockIndex);
-                    prepared.Add((blockIndex, block, true));
+                    _hazards.EndRead(readToken!);
+                }
+
+                // 相 3（持 _ioLock）：确认源读期间没有重叠写代次推进；陈旧则丢弃旧读重试（不能把旧盘数据补丁后写入）。
+                lock (_ioLock)
+                {
+                    if (TryGetWriteBackAbort(out string? abort)) throw new IOException(abort);
+                    if (_hazards.HasOverlappingWriteSince(generation, missing[0], missing[^1]))
+                    {
+                        LogService.DebugFile($"写回部分写准备：源读期间发生重叠写，丢弃一次旧读并重试（块 {missing[0]}..{missing[^1]}）");
+                        continue;
+                    }
+                    for (int i = 0; i < bases.Count; i++)
+                    {
+                        if (missingData.TryGetValue(bases[i].BlockIndex, out byte[]? read))
+                            bases[i] = (bases[i].BlockIndex, read);
+                    }
+                    return BuildWriteBackFinals(bases, offset, data);
                 }
             }
+        }
 
-            var finals = new List<(long BlockIndex, byte[] Data)>(prepared.Count);
-            foreach ((long blockIndex, byte[] oldData, bool _) in prepared)
+        private List<(long BlockIndex, byte[] Data)> BuildWriteBackFinals(
+            List<(long BlockIndex, byte[]? Base)> bases, long offset, byte[] data)
+        {
+            var finals = new List<(long BlockIndex, byte[] Data)>(bases.Count);
+            foreach ((long blockIndex, byte[]? oldData) in bases)
             {
                 long blockStart = blockIndex * BlockSize;
                 long copyStart = Math.Max(blockStart, offset);
@@ -1882,7 +1958,11 @@ namespace FlyDisk.Engine
                 int count = (int)(copyEnd - copyStart);
                 bool fullOverwrite = copyStart == blockStart && count == BlockSize;
                 byte[] final = new byte[BlockSize];
-                if (!fullOverwrite) Buffer.BlockCopy(oldData, 0, final, 0, BlockSize);
+                if (!fullOverwrite)
+                {
+                    if (oldData == null) throw new IOException($"写回部分写缺少块 {blockIndex} 的旧数据");
+                    Buffer.BlockCopy(oldData, 0, final, 0, BlockSize);
+                }
                 Buffer.BlockCopy(data, (int)(copyStart - offset), final,
                     (int)(copyStart - blockStart), count);
                 finals.Add((blockIndex, final));

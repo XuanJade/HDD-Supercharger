@@ -1460,7 +1460,7 @@ namespace FlyDisk
             view.Sectors.SelectionStart = Math.Min(caret, view.Sectors.Text.Length);
         }
 
-        /// <summary>失焦/保存时把扇区数静默夹取到合法区间（[最小, 最大]，由块几何决定）</summary>
+        /// <summary>失焦/保存时把扇区数夹取到合法区间（FD-016 起最小为 4 KiB；输入 1 扇区会规整为 8 扇区并回显，不静默保留 512B）</summary>
         private void NormalizeSectors(RowView view)
         {
             Row row = view.Data;

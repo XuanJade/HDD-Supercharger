@@ -665,6 +665,7 @@
     
     
     <li><strong>选中一行</strong>后，窗口底部会显示这一行的完整详情（盘、卷、上限、实占、块大小、索引内存、启用、状态），列太窄时也可以在这里看全并复制。</li>
+    <li><strong>块大小（FD-016）</strong>：普通路径最小 4 KiB；自动建议也不会低于 4 KiB。手动输入低于下限会回显为规整后的值（例如 512 B 扇区输入 1 会变为 8 扇区=4 KiB），不再静默使用单扇区块。已有 512B 块大小的旧容器不会被按 4K 重解释；若块大小与容器头不符，启动预检会要求清空或中止。</li>
     <li>修改完成后点<strong>「确定」</strong>保存，「取消」或直接关闭窗口不生效。</li>
 </ul>
 <p class="tip">&nbsp;L2 文件不会预先占满空间上限：随实际写入逐步增长，用多少占多少，未用到的空间用户仍可自由使用。</p>
@@ -1107,6 +1108,7 @@
     <li><strong>Delete</strong>: removes this row <strong>and deletes its cache file</strong>, freeing disk space.</li>
     <li><strong>Clear cache content</strong>: keeps the configuration, deletes only the cached content, and resets "Used" to 0; it is rebuilt on the next acceleration.</li>
     <li><strong>Selecting a row</strong> shows its full details at the bottom (disk, volume, limit, used, block size, index memory, enabled, status); if a column is too narrow, read or copy it there.</li>
+    <li><strong>Block size (FD-016)</strong>: the ordinary minimum is 4 KiB and automatic suggestions never go below it. Manual input below the floor is normalized and echoed back (e.g. entering 1 on a 512 B-sector disk becomes 8 sectors = 4 KiB), so single-sector blocks are no longer silently accepted. Existing 512B-block containers are not silently reinterpreted as 4K; if the configured block size differs from the container header, startup preflight asks you to clear or abort.</li>
     <li>Click <strong>"OK"</strong> to save; "Cancel" or closing the window directly discards the changes.</li>
 </ul>
 <p class="tip">&nbsp;The L2 file does not fill the whole limit up front: it grows with actual writes, uses only as much as it needs, and the unused space remains available to you.</p>

@@ -407,8 +407,8 @@ namespace FlyDisk
         private static long L2IndexBytes(L2DiskConfig entry)
         {
             int sector = entry.BytesPerSector > 0 ? entry.BytesPerSector : 512;
-            int sectors = entry.SectorsPerBlock > 0
-                ? entry.SectorsPerBlock : BlockGeometry.PreferredMinSectorsFor(sector);
+            // FD-016：1 扇区/512B 旧值在普通路径按最小 4KiB 规整，估算也按同一口径显示。
+            int sectors = Math.Max(entry.SectorsPerBlock, BlockGeometry.PreferredMinSectorsFor(sector));
             long blockBytes = (long)sectors * sector;
             if (blockBytes <= 0) return 0;
             return entry.MaxBytes / blockBytes * SsdCacheService.MetadataBytesPerBlock;
