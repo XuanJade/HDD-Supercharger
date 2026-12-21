@@ -683,13 +683,15 @@ namespace FlyDisk.Engine
                     $"本次只校验容器范围内的 {count} 块。");
             }
 
-            long needed = (long)(maxSlot + 2) * _blockSize;
-            if (_container.Length < needed)
+            if (maxSlot >= 0)
             {
-                throw new InvalidOperationException(
-                    Locale.T("l2v.err.containerLength", _container.Length, needed));
+                if (!L2LedgerFormat.ContainerCoversSlot(_container.Length, _blockSize, maxSlot, out long needed))
+                    throw new InvalidOperationException(Locale.T("l2v.err.containerLength", _container.Length, needed));
             }
-
+            else if (_container.Length < _blockSize)
+            {
+                throw new InvalidOperationException(Locale.T("l2v.err.containerLength", _container.Length, _blockSize));
+            }
             _blocks = blocks;
             _slots = slots;
         }

@@ -2350,6 +2350,7 @@ namespace FlyDisk.Engine
                 int effectiveSlotCount = _slotCount;
                 bool[] ringed = new bool[_slotCount];
                 int registered = 0, dropped = 0;
+                int maxSlotRead = -1;   // FD-087：检查点正文里最大的已登记槽（校验容器长度是否覆盖它）
                 ulong bodyHash;
                 using (var body = new HashingStream(fs))
                 {
@@ -2363,6 +2364,7 @@ namespace FlyDisk.Engine
                             if (slot < 0) return false;
                             if (block < 0) continue;
                             if (slot >= effectiveSlotCount) { dropped++; continue; }
+                            if (slot > maxSlotRead) maxSlotRead = slot;
                             if (ringed[slot]) return false;
                             ringed[slot] = true;
                             if (_slotBlockIndex[slot] >= 0) return false;
@@ -2390,6 +2392,13 @@ namespace FlyDisk.Engine
                 }
                 if (registered + dropped != mCount) return false;
                 if (_blocksByIndex.Count != registered) return false;
+                // FD-087：索引里登记的每个槽都必须真的落在容器文件长度内，否则后续 ReadSlot 会抛短读。
+                if (maxSlotRead >= 0 &&
+                    !L2LedgerFormat.ContainerCoversSlot(_container!.Length, _blockSize, maxSlotRead, out long requiredLength))
+                {
+                    LogService.DebugFile($"W9 装载拒绝：容器长度 {_container.Length} 不覆盖最大登记槽 {maxSlotRead}（需要 {requiredLength} 字节）");
+                    return false;
+                }
                 _mHead = 0;
                 Interlocked.Exchange(ref _usedSlots, registered);
                 _holeSlots = 0;
@@ -2515,6 +2524,11 @@ namespace FlyDisk.Engine
                             int slot = op.Slot;
                             if (slot < 0 || op.Block < 0) return false;
                             if (slot >= effectiveSlotCount) break;   // FD-006 缩容：越界高槽的日志操作按丢弃处理
+                            if (!L2LedgerFormat.ContainerCoversSlot(_container!.Length, _blockSize, slot, out long neededBytes))
+                            {
+                                LogService.DebugFile($"W9 重放拒绝：容器长度 {_container.Length} 不覆盖日志槽 {slot}（需要 {neededBytes} 字节）");
+                                return false;
+                            }
                             if (inRing[slot] || _slotBlockIndex[slot] >= 0) return false;
                             if (_blocksByIndex.ContainsKey(op.Block)) return false;
                             _slotBlockIndex[slot] = op.Block;

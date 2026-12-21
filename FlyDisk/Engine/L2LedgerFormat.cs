@@ -280,6 +280,29 @@ namespace FlyDisk.Engine
             }
             return h;
         }
+
+        /// <summary>
+        /// FD-087：容器文件长度是否覆盖指定槽（槽 n 的数据区从 (n+1)*blockSize 到 (n+2)*blockSize）。
+        /// 加载器与 L2Verifier 共用这一边界函数；负数/零块大小/溢出/不够长一律 false。
+        /// </summary>
+        public static bool ContainerCoversSlot(long containerLength, int blockSize, int slot, out long requiredLength)
+        {
+            requiredLength = 0;
+            if (containerLength < 0 || blockSize <= 0 || slot < 0) return false;
+            try
+            {
+                requiredLength = checked(((long)slot + 2) * blockSize);
+                return containerLength >= requiredLength;
+            }
+            catch (OverflowException)
+            {
+                requiredLength = 0;
+                return false;
+            }
+        }
+
+        public static bool ContainerCoversSlot(long containerLength, int blockSize, int slot)
+            => ContainerCoversSlot(containerLength, blockSize, slot, out _);
     }
 
     /// <summary>启动前 / 管理界面的只读探测结果。</summary>
