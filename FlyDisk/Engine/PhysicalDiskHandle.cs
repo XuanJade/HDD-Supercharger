@@ -186,6 +186,15 @@ namespace FlyDisk.Engine
 
         private SafeFileHandle? _handle;
 
+        // FD-018：仅测试注入（null=真实系统调用）。用于证明 Open/OpenReadOnly 在联机/原本脱机两条分支都
+        // after-offline 发 UpdateDiskProperties，且不触碰真实物理盘。
+        internal static Func<int, PhysicalDiskInfo>? OpenProbeOverride;
+        internal static Func<int, SafeFileHandle>? OpenAttributeHandleOverride;
+        internal static Func<int, SafeFileHandle>? OpenReadOnlyDataHandleOverride;
+        internal static Func<int, (SafeFileHandle? Handle, int Error)>? ExclusiveOpenOverride;
+        internal static Func<SafeFileHandle, bool>? OfflineForTakeoverOverride;
+        internal static Func<SafeFileHandle, bool>? UpdateDiskPropertiesOverride;
+
         private PhysicalDiskHandle(int diskNumber, PhysicalDiskInfo info, SafeFileHandle handle, bool wasOnline)
         {
             DiskNumber = diskNumber;
@@ -309,6 +318,7 @@ namespace FlyDisk.Engine
         {
             if (diskNumber < 0)
                 throw new ArgumentOutOfRangeException(nameof(diskNumber), Locale.T("engine.disk.badDiskNumber"));
+            if (OpenProbeOverride != null) return OpenProbeOverride(diskNumber);
 
             using SafeFileHandle probe = CreateProbeHandle(diskNumber);
             if (probe.IsInvalid)
@@ -361,13 +371,22 @@ namespace FlyDisk.Engine
                 // 紧接着登录克隆盘时 Windows 会把克隆盘当成"冗余路径"置为脱机/只读
                 // （2026-12-04 真机日志：原状态联机 → 克隆盘 3 脱机/只读，Error 19）。
                 // 这条 IOCTL 只是让 partmgr 重新枚举，失败不影响脱机本身。
-                if (!PhysicalDiskControl.UpdateDiskProperties(probe))
-                {
-                    LogService.DebugFile($"磁盘 {diskNumber} 已脱机，但重新枚举（IOCTL_DISK_UPDATE_PROPERTIES）失败");
-                }
+                RefreshDiskPropertiesAfterOffline(probe, diskNumber);
+            }
+            else
+            {
+                // FD-018：原本已脱机（例如 L2Verify 校验后保持脱机、上次停止保持脱机）也必须发一次重新枚举；
+                // 旧实现只在 wasOnline 分支发，Windows partmgr 可能缓存旧属性，紧接着登录克隆盘会被误判成冗余路径。
+                RefreshDiskPropertiesAfterOfflineFromNewAttributeHandle(diskNumber);
             }
 
-            SafeFileHandle? handle = TryOpenExclusive(diskNumber, out int exclusiveError);
+            SafeFileHandle? handle; int exclusiveError;
+            if (ExclusiveOpenOverride != null)
+            {
+                (SafeFileHandle? hookedHandle, int hookedError) = ExclusiveOpenOverride(diskNumber);
+                handle = hookedHandle; exclusiveError = hookedError;
+            }
+            else handle = TryOpenExclusive(diskNumber, out exclusiveError);
             if (handle == null)
             {
                 // 拿不到独占就**拒绝启动**、绝不降级（见 AGENTS.md §2.1：独占是硬不变量）：
@@ -407,9 +426,17 @@ namespace FlyDisk.Engine
                 // 与 Open 同口径：脱机属性必须持久化，否则重启后盘自己回来，"没人写过它"这条判据不成立
                 if (!OfflineForTakeover(probe))
                     throw new IOException(Locale.T("engine.disk.offlineFailed", diskNumber));
+                RefreshDiskPropertiesAfterOffline(probe, diskNumber);
+            }
+            else
+            {
+                // FD-018：只读校验打开同样在接管已脱机盘后补发重新枚举（旧 OpenReadOnly 从未发过 UpdateDiskProperties）。
+                RefreshDiskPropertiesAfterOfflineFromNewAttributeHandle(diskNumber);
             }
 
-            SafeFileHandle handle = CreateDiskHandle(diskNumber, FileAccess.Read, FileShare.Read);
+            SafeFileHandle handle = OpenReadOnlyDataHandleOverride != null
+                ? OpenReadOnlyDataHandleOverride(diskNumber)
+                : CreateDiskHandle(diskNumber, FileAccess.Read, FileShare.Read);
             if (handle.IsInvalid)
             {
                 // 打不开就不要把盘留在"看不见"的状态里：恢复成我们打开它之前的样子
@@ -698,7 +725,48 @@ namespace FlyDisk.Engine
         /// （见类注释）；同时也让"开机保持脱机"在进程退出后依然成立。
         /// </summary>
         private static bool OfflineForTakeover(SafeFileHandle probe)
-            => PhysicalDiskControl.SetOnlineStatus(probe, online: false, persist: true);
+            => OfflineForTakeoverOverride != null ? OfflineForTakeoverOverride(probe)
+                : PhysicalDiskControl.SetOnlineStatus(probe, online: false, persist: true);
+
+        /// <summary>
+        /// FD-018：脱机（含原本已脱机的接管）之后重发 IOCTL_DISK_UPDATE_PROPERTIES。
+        /// 失败/异常只落诊断日志，不阻断打开（与旧联机分支口径一致；IOCTL 只是让 partmgr 重新枚举）。
+        /// </summary>
+        private static void RefreshDiskPropertiesAfterOffline(SafeFileHandle probe, int diskNumber)
+        {
+            bool ok;
+            try
+            {
+                ok = UpdateDiskPropertiesOverride != null
+                    ? UpdateDiskPropertiesOverride(probe)
+                    : PhysicalDiskControl.UpdateDiskProperties(probe);
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"磁盘 {diskNumber} 已脱机，但 IOCTL_DISK_UPDATE_PROPERTIES 异常（继续打开）：{ex.Message}");
+                return;
+            }
+            if (!ok)
+                LogService.DebugFile($"磁盘 {diskNumber} 已脱机，但 IOCTL_DISK_UPDATE_PROPERTIES 返回失败（继续打开）");
+        }
+
+        private static void RefreshDiskPropertiesAfterOfflineFromNewAttributeHandle(int diskNumber)
+        {
+            try
+            {
+                using SafeFileHandle attr = CreateAttributeHandle(diskNumber);
+                if (attr.IsInvalid)
+                {
+                    LogService.DebugFile($"磁盘 {diskNumber} 原本已脱机，补发 IOCTL_DISK_UPDATE_PROPERTIES 时无法取得属性句柄（继续打开）");
+                    return;
+                }
+                RefreshDiskPropertiesAfterOffline(attr, diskNumber);
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile($"磁盘 {diskNumber} 原本已脱机，补发 IOCTL_DISK_UPDATE_PROPERTIES 失败（继续打开）：{ex.Message}");
+            }
+        }
 
         /// <summary>
         /// 复读**本句柄对应的磁盘**此刻的属性（脱机 / 只读）。
@@ -1348,8 +1416,9 @@ namespace FlyDisk.Engine
         /// 真正的独占是 <see cref="Open"/> 里那次 <c>FileShare.None</c> 的打开。
         /// </summary>
         private static SafeFileHandle CreateAttributeHandle(int diskNumber)
-            => CreateDiskHandle(diskNumber, FileAccess.ReadWrite,
-                FileShare.ReadWrite | FileShare.Delete);
+            => OpenAttributeHandleOverride != null ? OpenAttributeHandleOverride(diskNumber)
+                : CreateDiskHandle(diskNumber, FileAccess.ReadWrite,
+                    FileShare.ReadWrite | FileShare.Delete);
 
         /// <summary>只查询信息用的探针句柄（<see cref="Probe"/>；同样是临时句柄，共享从宽）</summary>
         private static SafeFileHandle CreateProbeHandle(int diskNumber)

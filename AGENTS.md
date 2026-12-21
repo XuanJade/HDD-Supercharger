@@ -142,8 +142,8 @@
 - **占用查询**：菜单入口，只列联机盘；进度可取消；结果只读可复制。实现 `Engine/HandleScan/`（Handle2，MIT）+ `Engine/VolumeOccupancy.cs`；只对 File 类型句柄查名字，跳过本进程。
 - **弹窗模板**：T1 告知/T2 失败/T3 确认/T4 分支/T5 崩溃。T4 无默认按钮，最右“什么都不做”，关闭/Esc 同义；正文结论→空行→明细→空行→“请…”；后果段 ⚠️ 打头。除崩溃兜底外禁止直接 `MessageBox.Show`。
 - **自动挂载**：MSiSCSI 服务在跑 → AddPortal → Login；只清理本程序会话/门户，不停系统服务。`IsInformationalSession=false`、`IsPersistent=false`。登录失败 = 启动失败，引导关闭「启用自动 iSCSI 登录」后重试手动挂载。
-- **源盘联机起步/克隆盘只读恢复**：源盘刚脱机后发 `IOCTL_DISK_UPDATE_PROPERTIES`，避免克隆盘被判冗余路径；克隆盘仍只读时 `TryOnline(isClone:true)` 先清只读位再联机；只对克隆盘做。
-- **Gate A 观察（2026-12-17）**：L2 校验后源盘保持脱机直接启动也会触发 partmgr 59（克隆盘 3 被判冗余路径/只读）；先联机再用 `PhysicalDiskHandle.TryOffline`（带 `IOCTL_DISK_UPDATE_PROPERTIES`）脱机后启动正常。待 W10B/partmgr 59 专项评估启动路径是否需刷新属性。
+- **源盘联机起步/克隆盘只读恢复**：源盘刚脱机后发 `IOCTL_DISK_UPDATE_PROPERTIES`，避免克隆盘被判冗余路径；克隆盘仍只读时 `TryOnline(isClone:true)` 先清只读位再联机；只对克隆盘做。**FD-018（2026-12-21）**：`PhysicalDiskHandle.Open` 与 `OpenReadOnly` 在**确认脱机后无条件各发恰好一次** `UpdateDiskProperties`（原本已脱机/校验后脱机也发；失败只落诊断日志、不阻断打开），且在取数据句柄之前；可通过类内测试钩子验证顺序而不碰真实盘。管理员真机“校验完成后保持脱机直接启动”待授权验证。
+- **Gate A 观察（2026-12-17）**：L2 校验后源盘保持脱机直接启动也会触发 partmgr 59（克隆盘 3 被判冗余路径/只读）；先联机再用 `PhysicalDiskHandle.TryOffline`（带 `IOCTL_DISK_UPDATE_PROPERTIES`）脱机后启动正常。W10B/partmgr 59 专项：FD-018 已在打开路径对原本已脱机（含 L2 校验后）也无条件补发 `IOCTL_DISK_UPDATE_PROPERTIES`；管理员真机复验待授权。
 - **运行期双写守卫（W3）**：每 2 秒复核源盘仍脱机 + 同签名在线盘（排除本会话克隆盘）；命中 `BlockWrites` 冻结写路径（SCSI Medium Error），读放行，只告警不自动停服。启动由 `PhysicalDiskHandle.Open` 自动脱机，失败拒绝启动。
 - **多盘同时加速**：一块盘 = 一个 `TargetService`；每块盘一份 `DiskConfig.Clone()`，端口 = 配置端口+序号、IQN 加后缀；每盘独立 L2。全成或全不成，失败聚合一次弹窗；副本检查按会话级，克隆盘失败先摘 iSCSI 会话再停 target；整套重试只针对 `IscsiCloneCheckException`。
 - **关机/注销**：走 `TryStopForShutdown()`——不做“有连接就拒绝”，卷刷写尽力而为，绝不外抛；只落诊断日志。
