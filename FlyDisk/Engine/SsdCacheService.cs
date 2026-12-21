@@ -754,6 +754,30 @@ namespace FlyDisk.Engine
                 return true;
             }
 
+            // FD-095：预检不能只看头部魔数/哈希。把装载器会拒绝的结构问题提前在这里判为 Corrupt，
+            // 这样 UI 能拿到「校验/清空/中止」的分支，而不是预检 Clean → 构造器 ledgerInconsistent。
+            if (indexVersion == INDEX_VERSION)
+            {
+                string reason = string.Empty;
+                bool crossFieldsOk = header.LogVersion == L2LedgerFormat.LogVersion &&
+                                     header.BlockSize == container.BlockSize &&
+                                     header.DeviceIdentity == container.DeviceIdentity &&
+                                     header.SlotCount == container.SlotCount;
+                if (!crossFieldsOk || !TryValidateIndexV5Structure(indexPath, header, out reason))
+                {
+                    LogService.DebugFile($"L2 预检：v5 索引结构与装载判据不一致（按损坏处理）：" +
+                        $"LogVersion={header.LogVersion} BlockSize={header.BlockSize}/{container.BlockSize} " +
+                        $"DeviceIdentity={header.DeviceIdentity}/{container.DeviceIdentity} SlotCount={header.SlotCount}/{container.SlotCount} body={reason}");
+                    probe = new L2LedgerProbe
+                    {
+                        Status = L2LedgerStatus.Corrupt,
+                        ContainerVersion = containerVersion,
+                        IndexVersion = indexVersion,
+                    };
+                    return true;
+                }
+            }
+
             L2LedgerStatus status = header.State switch
             {
                 L2LedgerState.Clean => L2LedgerStatus.Clean,
@@ -865,6 +889,47 @@ namespace FlyDisk.Engine
                 if (frames[i].Kind == L2LogFrameKind.CleanCommit) return frames[i].Source;
             }
             return fallback;
+        }
+
+        /// <summary>
+        /// FD-095：只读校验 v5 索引正文（mCount×13 + ghostCount×8）的长度与 FNV64 尾哈希，
+        /// 并使用与装载器相同的 mCount/GhostCount 上界。预检与装载不得再判据分叉。
+        /// </summary>
+        private static bool TryValidateIndexV5Structure(string indexPath, L2IndexHeader h, out string reason)
+        {
+            reason = string.Empty;
+            try
+            {
+                if (h.Version != L2LedgerFormat.IndexVersion ||
+                    h.LogVersion != L2LedgerFormat.LogVersion ||
+                    h.BlockSize <= 0 || h.SlotCount <= 0) { reason = "header-fields"; return false; }
+                if (h.MCount < 0 || h.MCount > h.SlotCount) { reason = "mCount"; return false; }
+                if (h.GhostCount < 0 || h.GhostCount > (long)h.SlotCount * 4) { reason = "ghostCount"; return false; }
+                long bodyLen = checked((long)h.MCount * 13 + (long)h.GhostCount * 8);
+                using var fs = new FileStream(indexPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 16);
+                if (fs.Length < (long)INDEX_HEADER_SIZE + bodyLen + 8) { reason = "length"; return false; }
+                fs.Position = INDEX_HEADER_SIZE;
+                using (var hs = new HashingStream(fs))
+                {
+                    byte[] buf = new byte[65536];
+                    long remaining = bodyLen;
+                    while (remaining > 0)
+                    {
+                        int n = hs.Read(buf, 0, (int)Math.Min(buf.Length, remaining));
+                        if (n <= 0) { reason = "short-read"; return false; }
+                        remaining -= n;
+                    }
+                    byte[] trailer = new byte[8];
+                    fs.ReadExactly(trailer, 0, 8);
+                    if (BitConverter.ToUInt64(trailer, 0) != hs.Hash) { reason = "body-hash"; return false; }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                reason = ex.GetType().Name + ": " + ex.Message;
+                return false;
+            }
         }
 
         /// <summary>只读取出账本里的源盘写入基线；账本不是 Clean 时返回 false。</summary>
