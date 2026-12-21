@@ -1587,9 +1587,8 @@ namespace FlyDisk
             // W8.2-10（B-2）：无掉电保护的极速模式（无 L2 或未选「极速·断电保护」）必须红字强确认。
             if (!ConfirmSpeedWithoutProtection(picked)) return;
 
-            // **脱机之前**先逐盘查占用：占用状态下脱机有概率失败（见 docs/启动前占用检查_设计与施工计划.md）。
-            // 用户终止时任何盘都还没被脱机，系统状态一点没动。
-            if (!ConfirmOccupancyBeforeStart(picked)) return;
+            // FD-109：启动加速不再做句柄占用预检/拦截（源盘被应用占用不妨碍脱机+独占接管，启动后软件可重新打开）。
+            // 菜单「占用查询」、停止失败的占用检查、以及下面 PrepareStarts 触发的 L2 校验入口前检查仍保留。
 
             // 记住这次的选择（**全部**）：只用于下次在选盘框里默认勾中，绝不作为启动依据
             _state.LastAcceleratedDiskIdentities = new List<string>();
@@ -1666,13 +1665,6 @@ namespace FlyDisk
         }
 
         /// <summary>
-        /// 启动前的占用检查（**任何盘脱机之前**执行）：逐盘串行扫描，查到占用 / 扫描失败时
-        /// 由 <see cref="OccupancyQuery.RunForStart"/> 当场问用户“继续启动还是终止启动”，选继续才查下一块。
-        ///
-        /// 原本就脱机的盘**跳过**：它没有挂载卷可定位，别人也打不开它上面的文件。
-        /// 返回 false = 用户终止，调用方直接放弃本次启动（此刻没有任何盘被脱机）。
-        /// </summary>
-        /// <summary>
         /// W8.2-10（B-2）：极速写回若没有「极速·断电保护」（无可用 L2，或模式档位是极速而非保护），
         /// 写命令只在 RAM 里，两次刷新之间断电/蓝屏/强杀会丢窗口内已确认写。保留该模式但必须红字强确认。
         /// </summary>
@@ -1711,42 +1703,6 @@ namespace FlyDisk
                 Log(Locale.T("main.log.speedNoProtectionCancelled"));
             }
             return proceed;
-        }
-
-        private bool ConfirmOccupancyBeforeStart(IReadOnlyList<PhysicalDiskInfo> disks)
-        {
-            var checkable = new List<PhysicalDiskInfo>(disks.Count);
-            foreach (PhysicalDiskInfo disk in disks)
-            {
-                if (IsDiskOnlineNow(disk))
-                {
-                    checkable.Add(disk);
-                }
-                else
-                {
-                    Log(Locale.T("main.log.occupySkipOffline", DiskText.Short(disk.DiskNumber)));
-                }
-            }
-
-            if (checkable.Count == 0)
-            {
-                Log(Locale.T("main.log.occupySkippedAll"));
-                return true;
-            }
-
-            OccupancyGateResult result = OccupancyQuery.RunForStart(this, checkable);
-            if (result == OccupancyGateResult.Aborted)
-            {
-                Log(Locale.T("main.log.occupyAborted"));
-                return false;
-            }
-
-            if (result == OccupancyGateResult.Continued)
-                Log(Locale.T("main.log.occupyContinued"));
-            else
-                Log(Locale.T("main.log.occupyPassed", checkable.Count));
-
-            return true;
         }
 
         /// <summary>
@@ -2710,6 +2666,10 @@ namespace FlyDisk
                             return ClearLedgerForStart(config, diskText);
                         }
                     }
+
+                    // FD-109：启动不再统一做占用拦截，但启动预检里触发的 L2 校验仍会经 OpenReadOnly 脱机源盘，
+                    // 所以这里（用户已选择校验后、打开校验窗口前）保留一次校验口径的占用检查。
+                    if (!ConfirmOccupancyBeforeVerify(disk)) return false;
 
                     // 校验窗口是模态的：它自己脱机 + 独占源盘、并抢 cache.lock（此刻引擎还没打开盘），跑完保持脱机
                     bool consistent;

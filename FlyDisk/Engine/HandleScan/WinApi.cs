@@ -34,6 +34,7 @@ namespace FlyDisk.Engine.HandleScan
         internal enum ProcessAccessRights : uint
         {
             PROCESS_DUP_HANDLE = 0x0040,
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000,
             PROCESS_QUERY_INFORMATION = 0x0400,
             PROCESS_VM_READ = 0x0010,
         }

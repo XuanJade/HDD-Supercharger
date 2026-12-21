@@ -43,7 +43,7 @@ namespace FlyDisk.Engine
     /// 登出时的 <c>WaitUntilZero</c> 会白等 10 秒（见 <c>TargetService.StopCore</c> 的注释）。
     /// <see cref="Stop"/> 只给测试与将来的受控收尾用。
     /// </summary>
-    public sealed class ScsiParallelTarget : SCSITargetInterface
+    public sealed class ScsiParallelTarget : SCSITargetInterface, IWriteCacheControllable
     {
         /// <summary>一条待执行命令：库的 <c>SCSICommand</c> 是私有的，这里另建一份同样的载荷</summary>
         private sealed class WorkItem
@@ -361,10 +361,15 @@ namespace FlyDisk.Engine
             }
         }
 
+        /// <summary>FD-106：仅测试注入；读已算完依赖但尚未入队（仍持 _writeGate）时调用，用于证明与写登记原子。</summary>
+        internal static Action? ReadDependencyEnqueueWindowHook;
+
         /// <summary>
-        /// 入队（由接收线程调用——**单线程**，所以这里的顺序就是 CmdSN 顺序）。
-        /// W8.2-6：读 N worker / 写 1 worker 严格 FIFO / 其余 1 worker；FLUSH 不进队列；
-        /// 写按 [firstLba,lastLba] 登记范围栅栏，读在入队时只算一次重叠写依赖。
+        /// 入队（通常由会话接收线程调用）。
+        /// FD-106：不能只依赖“每会话单接收线程”就假设全局单生产者：两个 TCP 连接/会话可并发调用。
+        /// 读的“快照在途写范围 → 依赖号”与 TryEnqueue 必须在同一 _writeGate 临界区内完成；
+        /// 普通写登记序号/范围与 TryEnqueue 也在同锁内，避免读先查0、写后登记后读反超。
+        /// W8.2-6：读 N worker / 写 1 worker 严格 FIFO / 其余 1 worker；FLUSH 不进队列。
         /// </summary>
         public void QueueCommand(byte[] commandBytes, LUNStructure lun, byte[] data, object task,
             OnCommandCompleted OnCommandCompleted)
@@ -392,20 +397,24 @@ namespace FlyDisk.Engine
             if (IsReadCommand(commandBytes))
             {
                 long dependency = 0;
-                if (TryGetCdbRange(commandBytes, out long rFirst, out long rBlocks) && rBlocks > 0)
+                bool enqueued;
+                // FD-106：依赖快照与入队同锁，期间任何写不能插入登记；否则后到的读会拿 dep=0 反超在途写。
+                lock (_writeGate)
                 {
-                    long rLast = rFirst + rBlocks - 1;
-                    lock (_writeGate)
+                    if (TryGetCdbRange(commandBytes, out long rFirst, out long rBlocks) && rBlocks > 0)
                     {
+                        long rLast = rFirst + rBlocks - 1;
                         foreach (KeyValuePair<long, (long First, long Last)> kv in _inFlightWriteRanges)
                         {
                             if (kv.Value.First <= rLast && kv.Value.Last >= rFirst && kv.Key > dependency)
                                 dependency = kv.Key;
                         }
                     }
+                    item.WaitForWriteSeq = dependency;
+                    ReadDependencyEnqueueWindowHook?.Invoke();
+                    enqueued = _readQueue.TryEnqueue(item);
                 }
-                item.WaitForWriteSeq = dependency;
-                if (!_readQueue.TryEnqueue(item))
+                if (!enqueued)
                 {
                     CompleteQueuedWithError(item);
                     return;
@@ -414,14 +423,16 @@ namespace FlyDisk.Engine
             else if (IsWriteCommand(commandBytes))
             {
                 long seq;
+                bool enqueued;
                 lock (_writeGate)
                 {
                     seq = ++_writeSeq;
                     if (TryGetCdbRange(commandBytes, out long wFirst, out long wBlocks) && wBlocks > 0)
                         _inFlightWriteRanges[seq] = (wFirst, wFirst + wBlocks - 1);
+                    item.WriteSeq = seq;
+                    enqueued = _writeQueue.TryEnqueue(item);
                 }
-                item.WriteSeq = seq;
-                if (!_writeQueue.TryEnqueue(item))
+                if (!enqueued)
                 {
                     // 命令没进队列，必须撤掉本次写入的栅栏序号（终止态下不会再有读写越过它）。
                     MarkWriteCompleted(item);

@@ -41,8 +41,10 @@ namespace ISCSI.Server
         /// </summary>
         public bool WriteCacheEnabled
         {
-            get { return (m_target as VirtualSCSITarget)?.WriteCacheEnabled ?? false; }
-            set { if (m_target is VirtualSCSITarget virtualTarget) virtualTarget.WriteCacheEnabled = value; }
+            // FD-107：包装层 ScsiParallelTarget 也实现同一可选能力接口；不能只认 VirtualSCSITarget，
+            // 否则设置静默无效（WCE=0）而写回模式仍依赖 FLUSH 等写。
+            get { return (m_target as IWriteCacheControllable)?.WriteCacheEnabled ?? false; }
+            set { if (m_target is IWriteCacheControllable controllable) controllable.WriteCacheEnabled = value; }
         }
 
         public ISCSITarget(string targetName, SCSITargetInterface scsiTarget)

@@ -110,7 +110,7 @@
 | 主题层 | `FlyDisk.Theming` | `ThemeManager`/`ThemePalette`/`ThemedForm`/`ThemedTabControl`/`AppIcon`/`ShortcutIcon` |
 | 本地化 | `FlyDisk.Localization` | `Locale`/`LocalizationManager`（zh-CN/en-US） |
 
-- 主按钮链：启动加速 → 取消请求 → 停止加速。启动 = 占用检查 → 校验 → 脱机 → 独占打开 → 装缓存 → 起 target → 自动登录；启动失败默认恢复原状，**克隆盘类失败例外**（源盘保持脱机，整套重试必须从脱机起步）。多盘“全成或全不成”，已起的其它会话全部停掉并保持脱机。
+- 主按钮链：启动加速 → 取消请求 → 停止加速。启动 = 配置/风险确认（FD-109起不做启动占用拦截）→ 校验（含必要的 L2 校验，其入口才有占用检查）→ 脱机 → 独占打开 → 装缓存 → 起 target → 自动登录；启动失败默认恢复原状，**克隆盘类失败例外**（源盘保持脱机，整套重试必须从脱机起步）。多盘“全成或全不成”，已起的其它会话全部停掉并保持脱机。
 - 用户可见过程信息由界面层说；引擎异常/自检/降级只落诊断日志。
 
 ---
@@ -123,7 +123,7 @@
 
 - **启动异常兜底顺序（2026-12-17）**：`ApplicationConfiguration.Initialize()` 之后、`UIThemeHelper.Initialize()` 之前必须完成 `SetUnhandledExceptionMode(CatchException)` + `Application.ThreadException` + `AppDomain.CurrentDomain.UnhandledException` 注册。WinForms 规定线程上一旦创建过窗口句柄就不能再改异常模式，而 `UIThemeHelper.Initialize()` 的全局字体/AntdUI 初始化在部分机器上会提前建出句柄（本机实测必现）。`Main` 另包顶层 try/catch：写 `crash.log` / `debug-security.log` 并弹最小 MessageBox，避免启动阶段静默退出。
 - **启动硬拦**：非系统盘/非程序所在盘/非 pagefile 所在盘/非只读/有稳定身份（`型号|序列号`，无序列号拒绝）；块大小 4 KiB；L2 不能与被加速盘同盘。机械盘/可移动介质只警告。判据统一走 `PhysicalDiskHandle`。
-- **脱机前占用检查**：界面层在选盘与 L2 配置/容量校验后、任何盘脱机前，逐盘串行调用 Handle2 扫描；发现占用时红字提示，分支「继续启动/终止启动」。校验 L2 入口也先做一次；启动预检里触发的校验不重复。引擎不参与该判断。
+- **占用检查（FD-109，2026-12-21）**：**启动加速不再做句柄占用预检/拦截**（普通联机盘被应用占用不妨碍脱机+独占接管，启动后应用可重新打开）；`StartTarget` 不调用 `ConfirmOccupancyBeforeStart`/`OccupancyQuery.RunForStart`（后者从 Form1 启动链移除）。仍保留：手动「校验 L2」入口前与启动预检触发 `new L2VerifyForm` 之前各调用一次 `ConfirmOccupancyBeforeVerify`（启动预检里的校验以前靠启动门，现需自己检查）；菜单「占用查询」及停止失败后的占用查询入口保留。引擎不参与占用判断。
 - **独占**：`IOCTL_DISK_SET_DISK_ATTRIBUTES`（persist=true）整盘脱机 + `dwShareMode=0` 独占。探针句柄用 `FILE_SHARE_READ|WRITE|DELETE`；独占只由 `dwShareMode=0` 保证。
 - **首次启动确认**：`WarningAccepted=false` 时在语言确定后、旧 L2 检查前显示 `WarningForm`；同意才写 true；不同意/关闭直接退出，不触碰磁盘。
 - **停止顺序（不可颠倒）**：**⓪′ 锁卷→克隆盘临时脱机→锁保持中登出（W8.2-4 K）** → 拒绝仍有发起程序 ESTABLISHED 连接的停止 → `_disk.IsIdle` 空闲预检（最多 2 秒）→ 停 target → 关 LUN 后端（fence）→ 判空闲（2 秒）→ 提交账本（干净/脏）→ 等待真正空闲后释放 → 关句柄（盘保持脱机）。自动挂载登出失败按 0s/0.5s/1s 重试 3 次；关机只试一次。2 秒只是干净/脏判据，不是等待终点；没等到先落脏账本，再内联等到真正空闲。**永不强放**：释放/关句柄必须完整执行。停止期间 `IsStopping=true`，禁止重入/改设置/校验/联机。
@@ -180,6 +180,7 @@
 
 - 安全模式写直透物理盘（`FILE_FLAG_WRITE_THROUGH`）；写后按块处置：整块覆盖 `UpdateBlock`（只刷已有副本，W1），残缺首尾块作废。
 - **W7 部分写合并（2026-12-07）**：写穿模式非整块覆盖时，块已在 L1/L2 则源写前 `CacheService.TryPeekBlock` 取旧整块打补丁，源写成功后 `UpdateBlock`；未命中不新建、仍作废。512 B/非对齐写不再踢掉整块；写回模式由 `WriteBackLocked` 天然覆盖。
+- **FD-106~109（2026-12-21）中优先第二轮**：FD-106 `ScsiParallelTarget.QueueCommand` 把读的依赖快照与 `_readQueue.TryEnqueue`、普通写的 `_writeSeq` 登记/范围与 `_writeQueue.TryEnqueue` 都放在同一 `_writeGate` 内（跨会话接收线程并发也不能让后到读拿 dep=0 反超在途写；测试钩子 `ReadDependencyEnqueueWindowHook` 只在读持锁窗内用）。FD-107 新增 `IWriteCacheControllable` 可选能力，VirtualSCSITarget 与 ScsiParallelTarget 都实现；`ISCSITarget.WriteCacheEnabled` 按接口转发，ModeSense6 Caching WCE 字节随外层 set true/false。FD-108 `ProcessUtils.OpenProcessToDuplicateHandle` 首请求仅 `DUP_HANDLE|QUERY_LIMITED_INFORMATION`（不含 VM_READ/QUERY_INFORMATION），被拒停退为纯 `DUP_HANDLE`，无查询权限仍可复制句柄。FD-109 见上面占用检查条。
 - **FD-024（2026-12-21）SMART/权限/句柄**：`SmartCounterReader.TryParse` 仅解析 ATA SMART 页 `[2,362)` 的30条属性（offset350最后一条有效；offset362后残留F1不采信，展示解析原已同界）；`SsdCacheService.TryEnableVolumePrivilege` 调 AdjustTokenPrivileges 前 `Marshal.SetLastPInvokeError(0)`，再判 TRUE+LastError0（ERROR_NOT_ALL_ASSIGNED仍失败）；`L2LedgerLog.TryOpenAppend` FileStream 改 nullable+finally Dispose，SetLength/Flush/Position/构造异常不泄漏；测试钩子 `TryOpenAppendTestHook` 仅内部。CDB[2]=0x0E 已由 Gate1 `9cbb8c5` 同源关闭，不重复实现。USB 桥真机待授权。
 - **FD-023（2026-12-21）VPD/NAA**：Supported VPD 增 0xB0 BlockLimits、0xB1 BlockDeviceCharacteristics；0xB0 optimal/granularity=max(1,CacheBlockSizeBytes/BytesPerSector)、maximum=max(1,16MiB/BytesPerSector) 以逻辑块上报（随扇区/块几何变）；0xB1 用 VirtualSCSITarget.MediumRotationRate←BlockSourceInfo.MediumRotationRate←PhysicalDiskInfo（非旋转已知报1，未知保持0，不猜RPM）；EngineHost wire 透传该字段。0x83 不再默认加 OUI5/LUN0 的共同 NAA；TargetService 订阅 OnDeviceIdentificationInquiry，用厂商/产品/序列号/容量/扇区/固件+TargetIqn 的 SHA-256 派生 16B NAA6（`Engine/ScsiNaa.cs`），同盘同target稳定、不同盘/后缀不同，保留库加 iSCSI name string。**ModeSense10(0x5A) 未实现**：无管理员真机 CDB 抓包证据，按计划待抓到再按10字节CDB/8字节头/LLBAA补；不可写成已做。详见 docs/FD023_HDD属性与NAA修复记录_20261221.md。
 - **FD-016（2026-12-21）部分写 RMW**：极速非整块写先查 overlay→写回 buffer→L1/L2（`CacheService.TryPeekBlock`，`touch:false` 不提升频率/不写账本）；L2 命中用旧整块补丁，不再回源 HDD。L1/L2/buffer 都无旧块时，缺块 HDD 源读在 `_ioLock` 外：锁内登记 `_hazards.BeginRead`、释放后 `SourceRead`、回锁 `HasOverlappingWriteSince(generation)` 为真则丢弃旧读重试；调用方仍持 `_writeGate`，buffer/内存源 A-2a 与 W8.3 组提交顺序不变。普通路径最小缓存块统一 4 KiB（`BlockGeometry.MinSectorsFor` = `PreferredMinSectorsFor`；旧 1 扇区/512B 输入被规整，旧 512B 容器块大小不符走既有清空/中止预检，不静默重解释）。

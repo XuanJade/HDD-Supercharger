@@ -12,6 +12,12 @@ namespace SCSI
 {
     public delegate void OnCommandCompleted(SCSIStatusCodeName status, byte[] responseBytes, object task);
 
+    /// <summary>FD-107：可选能力接口：ISCSITarget 通过它把 Caching 页 WCE 转发给包装层，不再只认 VirtualSCSITarget 具体类型。</summary>
+    public interface IWriteCacheControllable
+    {
+        bool WriteCacheEnabled { get; set; }
+    }
+
     public interface SCSITargetInterface
     {
         event EventHandler<StandardInquiryEventArgs> OnStandardInquiry;

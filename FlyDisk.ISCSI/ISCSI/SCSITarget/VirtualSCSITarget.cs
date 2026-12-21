@@ -13,7 +13,7 @@ using Utilities;
 
 namespace SCSI
 {
-    public class VirtualSCSITarget : SCSITarget
+    public class VirtualSCSITarget : SCSITarget, IWriteCacheControllable
     {
         private List<Disk> m_disks;
 

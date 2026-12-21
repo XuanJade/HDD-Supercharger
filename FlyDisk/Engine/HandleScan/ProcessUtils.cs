@@ -30,22 +30,30 @@ namespace FlyDisk.Engine.HandleScan
     /// <summary>进程级小工具（只保留"打开别人进程"与"取可执行文件路径"）</summary>
     internal static class ProcessUtils
     {
-        /// <summary>
-        /// 以 `PROCESS_DUP_HANDLE | QUERY_INFORMATION | VM_READ` 打开目标进程。
-        /// **失败是常态**：受保护进程、系统进程、权限不足都会打不开，调用方把它计为"未知占用者"。
-        /// </summary>
-        internal static SafeProcessHandle? OpenProcessToDuplicateHandle(UIntPtr pid)
-        {
-            SafeProcessHandle handle = WinApi.OpenProcess(
-                WinApi.ProcessAccessRights.PROCESS_DUP_HANDLE |
-                WinApi.ProcessAccessRights.PROCESS_QUERY_INFORMATION |
-                WinApi.ProcessAccessRights.PROCESS_VM_READ,
-                false, pid);
+        /// <summary>FD-108：复制句柄只需要 DUP_HANDLE；取 exe 路径只需要 QUERY_LIMITED_INFORMATION，绝不申请 VM_READ。</summary>
+        internal const WinApi.ProcessAccessRights DuplicateHandleAccessMask =
+            WinApi.ProcessAccessRights.PROCESS_DUP_HANDLE |
+            WinApi.ProcessAccessRights.PROCESS_QUERY_LIMITED_INFORMATION;
 
+        /// <summary>
+        /// 以最小权限打开目标进程：先 DUP_HANDLE|QUERY_LIMITED_INFORMATION；若因查询权限被拒，再退到仅 DUP_HANDLE。
+        /// **失败是常态**：受保护进程/权限不足时计为"未知占用者"。opener 仅供单测注入（null=真实 Win32）。
+        /// </summary>
+        internal static SafeProcessHandle? OpenProcessToDuplicateHandle(UIntPtr pid,
+            Func<WinApi.ProcessAccessRights, SafeProcessHandle>? opener = null)
+        {
+            opener ??= access => WinApi.OpenProcess(access, false, pid);
+            SafeProcessHandle handle = opener(DuplicateHandleAccessMask);
             if (handle.IsInvalid)
             {
                 handle.Dispose();
-                return null;
+                // PROCESS_QUERY_LIMITED_INFORMATION 被策略拒绝时，复制句柄本身仍可能可用（进程名变 null，但不漏扫）。
+                handle = opener(WinApi.ProcessAccessRights.PROCESS_DUP_HANDLE);
+                if (handle.IsInvalid)
+                {
+                    handle.Dispose();
+                    return null;
+                }
             }
             return handle;
         }
