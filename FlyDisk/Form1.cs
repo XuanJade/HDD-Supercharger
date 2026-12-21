@@ -3004,6 +3004,19 @@ namespace FlyDisk
                         return;
                     }
 
+                    if (stopped.PostLogoutForcedDirty)
+                    {
+                        // FD-009：登出并提交停止门后不能回滚；引擎已自动按强制停止落脏账本完成清理。
+                        // 此时必须明确告知用户，而不是把残余连接/在途读写当作可重试的普通拒绝。
+                        Log(Locale.T("main.log.stopPostLogoutDirty",
+                            DiskText.Full(session.Disk, forceOffline: true),
+                            LedgerText(session.Engine.LastLedgerCommit)));
+                        if (!_shutdownClosing)
+                        {
+                            try { Dialogs.Notice(this, Locale.T("stop.postLogoutDirty.title"), stopped.Message); }
+                            catch (Exception ex) { LogService.DebugFile($"停止后强制收尾提示失败：{ex.Message}"); }
+                        }
+                    }
                     stoppedCount++;
                     _sessions.Remove(session);
                     ReportDrainResult(session, stopped.Drain);

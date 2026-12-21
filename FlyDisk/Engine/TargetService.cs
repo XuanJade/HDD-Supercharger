@@ -772,6 +772,21 @@ namespace FlyDisk.Engine
             // 每次停止都从 0 起算：这一步没跑（清理路径 / 没有克隆盘）时界面不该报一个上次留下的耗时。
             LastStopFlushMs = 0;
 
+            // FD-009：K 门会锁卷/脱机/登出，之后无法把盘原样恢复。先把“额外的 iSCSI 连接”挡在门外：
+            // 自动挂载由 IscsiInitiator 以 MaximumConnections=1 建立，最多只应有一条属于它的连接；
+            // 手动挂载（未由本对象自动登录）任何连接都属于外部。未知（-1）不在门口拒绝，
+            // 登出后的实测会按强制停止兜底，绝不留下“目标还运行但克隆盘已脱机”的半停止态。
+            if (verifyVolumes && !_skipStopRequested)
+            {
+                int preflightConnections = GetActiveConnectionCount();
+                if (StopLogoutPolicy.HasExternalConnectionsBeforeGate(_initiator.IsMounted, preflightConnections))
+                {
+                    LogService.DebugFile($"停止加速：锁卷/脱机之前发现额外 iSCSI 连接（{preflightConnections} 条，autoMounted={_initiator.IsMounted}），拒绝停止且未改动目标、卷或盘");
+                    return EngineResult.RejectStop(StopFailureKind.ExternalConnections,
+                        Locale.T("stop.fail.connections"), preflightConnections, 0);
+                }
+            }
+
             // ⓪′ 【W8.2-4 候选 K】停止安全门（顺序不可颠倒：锁卷 → 克隆盘临时脱机 → 锁保持中登出）：
             //     ① 锁卷（失败=有打开文件/占用 ⇒ 拒绝停止，一个字节都不动；锁把卷刷空并卸载）；
             //     ② 锁保持中把克隆盘整盘临时脱机（persist=false；锁已把卷卸载，脱机仅几毫秒）；
@@ -894,6 +909,7 @@ namespace FlyDisk.Engine
                 if (logoutOk)
                 {
                     _cloneDiscovery.MarkLoggedOut();
+                    // 提交 = 只解锁并忘掉临时脱机的盘（设备随登出会话消失）。此后不可再“拒绝后重试”。
                     stopGuard?.Commit();
                     if (verifyVolumes) LastStopFlushMs = Environment.TickCount64 - guardStart;
                 }
@@ -906,34 +922,34 @@ namespace FlyDisk.Engine
                         return EngineResult.RejectStop(StopFailureKind.VolumeBusy,
                             Locale.T("stop.fail.skipRequested"), 0, 0);
                 }
-                // FD-074: 登出失败本身就是停止门，不能再用 0/-1 连接数把它当作已摘除。
-                // 登出成功后才等待连接消失并区分外部会话；以上两类拒绝都不关闭 target/源盘。
-                int connections = GetActiveConnectionCount();
-                if (StopLogoutPolicy.Decide(logoutOk, connections) == StopLogoutAction.RejectLogout)
+
+                // FD-074：登出失败本身就是停止门，不能用 0/-1 连接数把它当作已摘除。
+                // 此时上面的 Rollback 已解锁并把临时脱机的克隆盘恢复联机，返回拒绝仍是“什么都没动”。
+                if (!logoutOk)
                 {
+                    int failedConnections = GetActiveConnectionCount();
                     return EngineResult.RejectStop(StopFailureKind.InitiatorLogoutFailed,
-                        Locale.T("stop.fail.logout"), connections, _initiator.LastLogoutRc);
+                        Locale.T("stop.fail.logout"), failedConnections, _initiator.LastLogoutRc);
                 }
+
+                // FD-009：从 Commit 起，外部连接和在途读写都不能再作为“可重试的拒绝”返回——
+                // 自动挂载会话已经登出、guard 已提交，盘已临时脱机。先给刚登出的自己的连接 2 秒收敛；
+                // 仍不满足就明确按强制停止收尾并落脏账本，返回带 PostLogoutForcedDirty 的成功结果。
                 WaitForAutoConnectionGone();
-
-            // 拒绝的理由：停止会把盘从**正在使用它的文件系统**脚下抽走（target 下线 + 关句柄 + 盘保持脱机），
-            // 挂在 iSCSI 上的 NTFS 会当场收到介质错误——这跟运行中拔盘是同一件事。
-            // （走到这里时上面那条自动连接已摘除，剩下的都是用户手动挂的"额外"连接。）
-                connections = GetActiveConnectionCount();
-                if (StopLogoutPolicy.Decide(logoutOk, connections) == StopLogoutAction.RejectConnections)
+                int connections = GetActiveConnectionCount();
+                Report(StopPhase.WaitingForIdle);
+                bool idle = connections > 0 || _disk == null || _disk.WaitForIdle(StopIdleProbeMs);
+                StopPostLogoutAction postLogout = StopLogoutPolicy.DecideAfterLogout(connections, idle);
+                if (postLogout != StopPostLogoutAction.ContinueNormal)
                 {
-                    return EngineResult.RejectStop(StopFailureKind.ExternalConnections,
-                        Locale.T("stop.fail.connections"), connections, 0);
+                    string message = postLogout == StopPostLogoutAction.ForceDirtyExternalConnections
+                        ? Locale.T("stop.postLogoutDirty.connections", connections)
+                        : Locale.T("stop.postLogoutDirty.inflight");
+                    LogService.DebugFile($"停止加速：登出后不能正常收尾（{postLogout}，connections={connections}，idle={idle}），按强制停止落脏账本完成清理");
+                    Report(StopPhase.Draining);
+                    DrainResult? forcedDrain = StopCore(restoreDeviceState: false, forceDirtyLedger: true);
+                    return EngineResult.SuccessWithDrain(forcedDrain, postLogoutForcedDirty: true, message: message);
                 }
-
-            // **关闭入口之前**先确认没有在途命令：不空闲就直接判失败。
-            // 此刻 Close() 还没调用，盘与缓存都保持原样——"停止失败 = 什么都没动"才成立。
-            Report(StopPhase.WaitingForIdle);
-            if (_disk != null && !_disk.WaitForIdle(StopIdleProbeMs))
-            {
-                return EngineResult.RejectStop(StopFailureKind.InFlightBusy,
-                    Locale.T("stop.fail.inflight"), connections, 0);
-            }
 
                 Report(StopPhase.Draining);
                 DrainResult? drain = StopCore(restoreDeviceState: false, drainPrompt: drainPrompt);
@@ -2678,7 +2694,7 @@ namespace FlyDisk.Engine
     {
         private EngineResult(EngineOutcome outcome, string message,
             StopFailureKind failureKind = StopFailureKind.None, int connections = 0, uint logoutRc = 0,
-            DrainResult? drain = null)
+            DrainResult? drain = null, bool postLogoutForcedDirty = false)
         {
             Outcome = outcome;
             Message = message;
@@ -2686,6 +2702,7 @@ namespace FlyDisk.Engine
             Connections = connections;
             LogoutRc = logoutRc;
             Drain = drain;
+            PostLogoutForcedDirty = postLogoutForcedDirty;
         }
 
         /// <summary>结果分类（决定 UI 走哪个分支）</summary>
@@ -2706,15 +2723,21 @@ namespace FlyDisk.Engine
         /// <summary>W8.2-6：本次停止的写回 drain 结果（成功停止时可能有放弃/超时信息）。</summary>
         public DrainResult? Drain { get; }
 
+        /// <summary>FD-009：登出并提交 K 门后仍有连接/在途读写，已自动改走强制停止并落脏账本；Message 给出原因。</summary>
+        public bool PostLogoutForcedDirty { get; }
+
         /// <summary>是否成功</summary>
         public bool Ok => Outcome == EngineOutcome.Ok;
 
         /// <summary>成功（含"无需操作"）</summary>
         public static readonly EngineResult Success = new(EngineOutcome.Ok, string.Empty);
 
-        /// <summary>成功并携带 drain 结果（W8.2-6）</summary>
-        public static EngineResult SuccessWithDrain(DrainResult? drain) =>
-            drain == null ? Success : new EngineResult(EngineOutcome.Ok, string.Empty, drain: drain);
+        /// <summary>成功并携带 drain 结果（W8.2-6）；FD-009 可同时标注“登出后不可回滚，已自动落脏强停”。</summary>
+        public static EngineResult SuccessWithDrain(DrainResult? drain, bool postLogoutForcedDirty = false, string message = "") =>
+            drain == null && !postLogoutForcedDirty
+                ? Success
+                : new EngineResult(EngineOutcome.Ok, message ?? string.Empty, drain: drain,
+                    postLogoutForcedDirty: postLogoutForcedDirty);
 
         /// <summary>被拒：直接提示用户</summary>
         public static EngineResult Reject(string message) => new(EngineOutcome.Rejected, message);
@@ -2726,8 +2749,9 @@ namespace FlyDisk.Engine
         /// <summary>W14：从 EngineHost 的跨进程线缆数据还原结果（字段与私有构造一致）。</summary>
         public static EngineResult FromParts(EngineOutcome outcome, string message,
             StopFailureKind failureKind = StopFailureKind.None, int connections = 0, uint logoutRc = 0,
-            DrainResult? drain = null)
-            => new(outcome, message ?? string.Empty, failureKind, connections, logoutRc, drain);
+            DrainResult? drain = null, bool postLogoutForcedDirty = false)
+            => new(outcome, message ?? string.Empty, failureKind, connections, logoutRc, drain,
+                postLogoutForcedDirty);
     }
 
     /// <summary>停止失败的原因分类（界面据此决定正文与可选出口）</summary>
