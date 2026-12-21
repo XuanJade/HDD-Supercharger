@@ -220,6 +220,8 @@ namespace FlyDisk.Engine
         private readonly long[] _ghostRing;
         private readonly HashSet<long> _ghostSet = new();
         private int _ghostHead, _ghostCount;
+        // FD-006：本次 v5 装载时索引头记的 SlotCount（用于判断是否需要把缩放后的槽数写回容器头/索引头/日志头）。
+        private int _loadedCheckpointSlotCount;
 
         // ===== 空闲槽栈 =====
         private readonly int[] _freeStack;
@@ -427,6 +429,10 @@ namespace FlyDisk.Engine
                     {
                         if (!TryLoadIndexV5(previousId, storedSlots))
                             throw new L2LedgerUnusableException(Locale.T("engine.l2.ledgerInconsistent"));
+                        // FD-006：v5 的有效槽数以本次配置为准。容器头/索引头还记着上一次的槽数时，
+                        // 成功装载后统一写回为本次 _slotCount 并重建检查点，避免每次启动重复缩放/丢高半区缓存。
+                        if (storedSlots != _slotCount || _loadedCheckpointSlotCount != _slotCount)
+                            NormalizeV5SlotCountAfterLoad();
                         TruncateToUsedSlabs();
                         loaded = true;
                     }
@@ -2156,6 +2162,30 @@ namespace FlyDisk.Engine
         internal static int EffectiveSlotCountForLoad(int configSlotCount, int containerSlotCount)
             => containerSlotCount > 0 ? Math.Min(configSlotCount, containerSlotCount) : configSlotCount;
 
+        /// <summary>FD-006：v5 缩放装载成功后，把新的槽数写回容器头并重建一份新检查点（索引/日志头随之统一）。</summary>
+        private void NormalizeV5SlotCountAfterLoad()
+        {
+            // ① 容器头：保持 ContainerId 不变（账本仍是同一份），只把 SlotCount 改成本次生效值。
+            byte[] header = new byte[_blockSize];
+            new L2ContainerHeader
+            {
+                ContainerId = _containerId,
+                SlotCount = _slotCount,
+                BlockSize = _blockSize,
+                DeviceIdentity = _deviceIdentity,
+            }.Write(header);
+            _container!.Position = 0;
+            _container.Write(header, 0, _blockSize);
+            _container.Flush(true);
+
+            // ② 用当前（已按新槽数过滤的）内存状态重建 v5 检查点和日志头：索引头/日志头/容器头与
+            // 本次配置四处一致，被丢弃的高槽也不再留在检查点正文。
+            long lastLsn = _log?.LastLsn ?? _checkpointLsn;
+            WriteCheckpointInternal(L2LedgerState.Clean, _loadedSourceState, _generation + 1, lastLsn,
+                rotateLog: true, appendSessionStartAfterRotate: true);
+            LogService.DebugFile($"W9 FD-006：槽数从 {_loadedCheckpointSlotCount} 归一为 {_slotCount}（容器头+索引头+日志头+检查点）");
+        }
+
         private bool TryLoadIndex(long containerId, int containerSlotCount = 0)
         {
             string indexPath = Path.Combine(_dir, IndexFileName);
@@ -2277,8 +2307,10 @@ namespace FlyDisk.Engine
                 if (ghostCount < 0 || ghostCount > (long)h.SlotCount * 4) return false;
                 _loadedSourceState = h.Source;
                 _generation = h.Generation;
+                _loadedCheckpointSlotCount = h.SlotCount;
                 _checkpointLsn = h.CheckpointLsn;
-                int effectiveSlotCount = EffectiveSlotCountForLoad(_slotCount, containerSlotCount);
+                // FD-006：v5 以本次配置槽数为唯一口径；旧头部槽数只用于装载后的归一化。
+                int effectiveSlotCount = _slotCount;
                 bool[] ringed = new bool[_slotCount];
                 int registered = 0, dropped = 0;
                 ulong bodyHash;
@@ -2444,7 +2476,8 @@ namespace FlyDisk.Engine
                         case L2LogOp.Insert:
                         {
                             int slot = op.Slot;
-                            if (slot < 0 || slot >= effectiveSlotCount || op.Block < 0) return false;
+                            if (slot < 0 || op.Block < 0) return false;
+                            if (slot >= effectiveSlotCount) break;   // FD-006 缩容：越界高槽的日志操作按丢弃处理
                             if (inRing[slot] || _slotBlockIndex[slot] >= 0) return false;
                             if (_blocksByIndex.ContainsKey(op.Block)) return false;
                             _slotBlockIndex[slot] = op.Block;
@@ -2461,7 +2494,8 @@ namespace FlyDisk.Engine
                         case L2LogOp.Update:
                         {
                             int slot = op.Slot;
-                            if (slot < 0 || slot >= effectiveSlotCount) return false;
+                            if (slot < 0) return false;
+                            if (slot >= effectiveSlotCount) break;   // 缩容丢弃高槽，不因旧日志拒载
                             if (_slotBlockIndex[slot] != op.Block) return false;
                             _slotFlags[slot] = op.Flags;
                             if (op.DataHash != 0) tailHashes[slot] = op.DataHash;
@@ -2470,7 +2504,8 @@ namespace FlyDisk.Engine
                         case L2LogOp.Invalidate:
                         {
                             int slot = op.Slot;
-                            if (slot < 0 || slot >= effectiveSlotCount) return false;
+                            if (slot < 0) return false;
+                            if (slot >= effectiveSlotCount) break;
                             if (_slotBlockIndex[slot] != op.Block) return false;
                             _blocksByIndex.Remove(op.Block);
                             _slotBlockIndex[slot] = -1;
@@ -2483,7 +2518,8 @@ namespace FlyDisk.Engine
                         case L2LogOp.RingPop:
                         {
                             int slot = op.Slot;
-                            if (slot < 0 || slot >= effectiveSlotCount) return false;
+                            if (slot < 0) return false;
+                            if (slot >= effectiveSlotCount) break;
                             if (_mCount <= 0) return false;
                             int expectedSlot = _mRing[_mHead];
                             if (expectedSlot != slot) return false;
@@ -2496,7 +2532,8 @@ namespace FlyDisk.Engine
                         case L2LogOp.RingPush:
                         {
                             int slot = op.Slot;
-                            if (slot < 0 || slot >= effectiveSlotCount) return false;
+                            if (slot < 0) return false;
+                            if (slot >= effectiveSlotCount) break;
                             if (inRing[slot]) return false;
                             if (_slotBlockIndex[slot] < 0) return false;
                             _slotFlags[slot] = op.Flags;
@@ -2509,7 +2546,8 @@ namespace FlyDisk.Engine
                         case L2LogOp.Discard:
                         {
                             int slot = op.Slot;
-                            if (slot < 0 || slot >= effectiveSlotCount) return false;
+                            if (slot < 0) return false;
+                            if (slot >= effectiveSlotCount) break;
                             if (_slotBlockIndex[slot] < 0 || inRing[slot]) return false;
                             long b = _slotBlockIndex[slot];
                             if (_blocksByIndex.TryGetValue(b, out int mapped) && mapped == slot) _blocksByIndex.Remove(b);
