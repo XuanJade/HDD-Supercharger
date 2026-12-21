@@ -397,6 +397,14 @@ namespace FlyDisk.Engine
             stats.SsdGeneration = _ssd?.Generation ?? 0;
             stats.SsdLoadMs = _ssd?.LoadMs ?? 0;
             stats.SsdConservativeThreshold = _ssd?.ConservativeOccupancy ?? 0;
+            // FD-017：检查点停顿/后台写耗时只读观测，不改变 FD-091 状态机。
+            stats.SsdAsyncCheckpointCount = _ssd?.AsyncCheckpointCount ?? 0;
+            stats.SsdSyncCheckpointCount = _ssd?.SyncCheckpointCount ?? 0;
+            stats.SsdLastAsyncCapturePauseMs = _ssd?.LastAsyncCapturePauseMs ?? 0;
+            stats.SsdLastAsyncBackgroundMs = _ssd?.LastAsyncBackgroundMs ?? 0;
+            stats.SsdLastAsyncHandoffPauseMs = _ssd?.LastAsyncHandoffPauseMs ?? 0;
+            stats.SsdMaxAsyncCheckpointPauseMs = _ssd?.MaxAsyncCheckpointPauseMs ?? 0;
+            stats.SsdLastAsyncTailBytes = _ssd?.LastAsyncTailBytes ?? 0;
             return stats;
         }
 

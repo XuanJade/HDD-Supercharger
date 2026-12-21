@@ -274,6 +274,15 @@ namespace FlyDisk.Models
         /// <summary>加载账本耗时（毫秒）</summary>
         public double SsdLoadMs { get; set; }
 
+        /// <summary>FD-017：已完成的异步检查点交接次数（只读监控）。</summary>
+        public long SsdAsyncCheckpointCount { get; set; }
+        public long SsdSyncCheckpointCount { get; set; }
+        public long SsdLastAsyncCapturePauseMs { get; set; }
+        public long SsdLastAsyncBackgroundMs { get; set; }
+        public long SsdLastAsyncHandoffPauseMs { get; set; }
+        public long SsdMaxAsyncCheckpointPauseMs { get; set; }
+        public long SsdLastAsyncTailBytes { get; set; }
+
         /// <summary>L2 转入保守准入的占用率（引擎**夹取后**的生效值，供检查器画水位线；L2 未启用时为 0）</summary>
         public double SsdConservativeThreshold { get; set; }
     }

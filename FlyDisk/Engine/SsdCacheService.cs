@@ -254,6 +254,14 @@ namespace FlyDisk.Engine
         private long _generation;
         private long _loadMs;
         private long _lastFlushMs;
+        // FD-017：异步检查点观测（只统计/记录，不改 FD-091 的调度、格式与崩溃一致性语义）。
+        private long _asyncCheckpointCount;
+        private long _syncCheckpointCount;
+        private long _lastAsyncCapturePauseMs;
+        private long _lastAsyncBackgroundMs;
+        private long _lastAsyncHandoffPauseMs;
+        private long _maxAsyncCheckpointPauseMs;
+        private long _lastAsyncTailBytes;
         private readonly bool _loadedFromDisk;
 
         // ===== W9：append-only 元数据日志 + 检查点 =====
@@ -300,6 +308,15 @@ namespace FlyDisk.Engine
         /// <summary>FD-007：重放结束后“占用但不在环上”的槽被自动回收为 miss 的次数。</summary>
         public int OrphanSlotRecoveries { get; private set; }
         public long CheckpointLsn => _checkpointLsn;
+        /// <summary>FD-017：已完成的异步检查点交接次数（只读观测）。</summary>
+        public long AsyncCheckpointCount => Interlocked.Read(ref _asyncCheckpointCount);
+        /// <summary>FD-017：超过 MaxAsyncSnapshotSlots 等回退到同步检查点的次数。</summary>
+        public long SyncCheckpointCount => Interlocked.Read(ref _syncCheckpointCount);
+        public long LastAsyncCapturePauseMs => Interlocked.Read(ref _lastAsyncCapturePauseMs);
+        public long LastAsyncBackgroundMs => Interlocked.Read(ref _lastAsyncBackgroundMs);
+        public long LastAsyncHandoffPauseMs => Interlocked.Read(ref _lastAsyncHandoffPauseMs);
+        public long MaxAsyncCheckpointPauseMs => Interlocked.Read(ref _maxAsyncCheckpointPauseMs);
+        public long LastAsyncTailBytes => Interlocked.Read(ref _lastAsyncTailBytes);
 
         #endregion
 
@@ -2291,6 +2308,7 @@ namespace FlyDisk.Engine
         {
             if (!_checkpointPending || _frozen || _freezing || _log == null || _log.Faulted || _container == null || !_persistLedger) return;
             _checkpointPending = false;
+            Interlocked.Increment(ref _syncCheckpointCount);
             try
             {
                 MetadataLogFaultHook?.Invoke("checkpoint");
@@ -2332,7 +2350,9 @@ namespace FlyDisk.Engine
                     L2CheckpointSnapshot? snap = CaptureAsyncCheckpointSnapshot();
                     if (snap == null) return;
                     if (_asyncCheckpointCancelled) return;
+                    long bgStart = Environment.TickCount64;
                     WriteAsyncCheckpointIndexFile(snap, tempIndexPath);
+                    Interlocked.Exchange(ref _lastAsyncBackgroundMs, Math.Max(0, Environment.TickCount64 - bgStart));
                     if (_asyncCheckpointCancelled || _frozen || _freezing) return;
                     MetadataLogFaultHook?.Invoke("checkpoint-async-written");
                     if (_asyncCheckpointCancelled || _frozen || _freezing) return;
@@ -2374,6 +2394,7 @@ namespace FlyDisk.Engine
             {
                 if (_asyncCheckpointCancelled || _frozen || _freezing || _freezeTimedOut || !_persistLedger ||
                     _log == null || _log.Faulted || _container == null || !_checkpointPending) return null;
+                long pauseStart = Environment.TickCount64;
                 _checkpointPause = true;
                 try
                 {
@@ -2397,8 +2418,10 @@ namespace FlyDisk.Engine
                         SlotFlags = (byte[])_slotFlags.Clone(),
                         Ring = (int[])_mRing.Clone(), GhostRing = (long[])_ghostRing.Clone(),
                     };
+                    long captureMs = Math.Max(0, Environment.TickCount64 - pauseStart);
+                    Interlocked.Exchange(ref _lastAsyncCapturePauseMs, captureMs);
                     LogService.DebugFile($"FD-091 异步检查点快照捕获：LSN {l0}、M {snap.MCount}、G {snap.GhostCount}、" +
-                        $"槽 {snap.SlotCount}、日志偏移 {snap.LogOffset}");
+                        $"槽 {snap.SlotCount}、日志偏移 {snap.LogOffset}、暂停 {captureMs} ms");
                     return snap;
                 }
                 finally
@@ -2467,6 +2490,7 @@ namespace FlyDisk.Engine
             {
                 if (_asyncCheckpointCancelled || _frozen || _freezing || _freezeTimedOut || !_persistLedger ||
                     _log == null || _log.Faulted || _container == null) { cancelled = true; return false; }
+                long pauseStart = Environment.TickCount64;
                 _checkpointPause = true;
                 try
                 {
@@ -2520,8 +2544,18 @@ namespace FlyDisk.Engine
                     _checkpointLsn = snap.Lsn;
                     _checkpointPending = _log.Length >= CheckpointThresholdBytes;
                     _lastFlushMs = Environment.TickCount64 - t0;
+                    long handoffPauseMs = Math.Max(0, Environment.TickCount64 - pauseStart);
+                    Interlocked.Exchange(ref _lastAsyncHandoffPauseMs, handoffPauseMs);
+                    Interlocked.Exchange(ref _lastAsyncTailBytes, Math.Max(0, oldLength - snap.LogOffset));
+                    long candidateMax = Math.Max(Interlocked.Read(ref _lastAsyncCapturePauseMs), handoffPauseMs);
+                    long oldMax;
+                    while (candidateMax > (oldMax = Interlocked.Read(ref _maxAsyncCheckpointPauseMs)) &&
+                           Interlocked.CompareExchange(ref _maxAsyncCheckpointPauseMs, candidateMax, oldMax) != oldMax) { }
+                    Interlocked.Increment(ref _asyncCheckpointCount);
                     LogService.DebugFile($"FD-091 异步检查点交接完成：代 {_generation}、检查点 LSN {snap.Lsn}、" +
-                        $"尾帧 {liveLastLsn - snap.Lsn - 1}、新日志 {_log.Length} B、交接 {_lastFlushMs} ms");
+                        $"尾帧 {liveLastLsn - snap.Lsn - 1}、新日志 {_log.Length} B、交接 {_lastFlushMs} ms；" +
+                        $"FD-017 观测 capturePause={Interlocked.Read(ref _lastAsyncCapturePauseMs)} ms、后台写={Interlocked.Read(ref _lastAsyncBackgroundMs)} ms、" +
+                        $"handoffPause={handoffPauseMs} ms、尾日志={Interlocked.Read(ref _lastAsyncTailBytes)} B、maxPause={Interlocked.Read(ref _maxAsyncCheckpointPauseMs)} ms");
                     return true;
                 }
                 catch (Exception ex) { error = ex.Message; return false; }
