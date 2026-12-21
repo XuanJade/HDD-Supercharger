@@ -142,6 +142,18 @@ namespace FlyDisk.Models
         /// <summary>累计落盘的批次数（诊断用）</summary>
         public long WriteBackFlushesTotal { get; set; }
 
+        // ===== FD-015：脏上限与 drain 预算估算（UI 可见，不承诺硬盘 SLA）=====
+        /// <summary>当前生效的 RAM 写回脏上限（字节）</summary>
+        public long WriteBackDirtyCapBytes { get; set; }
+        /// <summary>正常停止单轮写回超时预算（毫秒）</summary>
+        public int WriteBackDrainBudgetMs { get; set; }
+        /// <summary>脏上限/ETA 估算使用的假定 HDD 随机写 IOPS</summary>
+        public int WriteBackDrainBudgetIops { get; set; }
+        /// <summary>按当前待写回块数 / 有效随机吞吐估算的排空秒数</summary>
+        public double WriteBackEstimatedDrainSeconds { get; set; }
+        /// <summary>估算排空时间是否超过 WriteBackDrainBudgetMs</summary>
+        public bool WriteBackEstimatedOverBudget { get; set; }
+
         // ===== 读块去向的滑动窗口（见 后续待办.md 第七节）=====
         // 口径：**按读取量滑动，不是按时间**——"近 1MB" = 最近读过的 1MB 数据量。
         // 累计计数器只能加不能减、回答不了"最近 N"，所以引擎另留了一份有界历史（环形缓冲）来算这两个窗口。

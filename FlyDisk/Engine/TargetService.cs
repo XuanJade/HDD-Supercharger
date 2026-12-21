@@ -1903,8 +1903,15 @@ namespace FlyDisk.Engine
                 WriteBackEnabled = _disk?.WriteBackEnabled ?? false,
                 PendingWriteBlocks = _disk?.PendingWriteBlocks ?? 0,
                 PendingWriteBytes = _disk?.PendingWriteBytes ?? 0,
-                WriteBackFlushesTotal = _disk?.WriteBackFlushesTotal ?? 0
+                WriteBackFlushesTotal = _disk?.WriteBackFlushesTotal ?? 0,
+                WriteBackDirtyCapBytes = _disk?.WriteBackDirtyCapBytes ?? 0,
+                WriteBackDrainBudgetMs = _disk?.WriteBackDrainBudgetMs ?? 60000,
+                WriteBackDrainBudgetIops = _disk?.WriteBackDrainBudgetIops ?? WriteBackDrainBudget.DefaultIops,
             };
+            stats.WriteBackEstimatedDrainSeconds = WriteBackDrainBudget.EstimateDrainSeconds(
+                stats.PendingWriteBlocks, stats.WriteBackDrainBudgetIops);
+            stats.WriteBackEstimatedOverBudget = WriteBackDrainBudget.IsOverDrainBudget(
+                stats.PendingWriteBlocks, stats.WriteBackDrainBudgetMs, stats.WriteBackDrainBudgetIops);
 
             _cache?.FillSnapshot(stats);
 

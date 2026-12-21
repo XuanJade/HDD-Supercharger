@@ -209,6 +209,8 @@
   "mode.status.running": "Safe {0} · Speed {1}",
   "mode.status.preheat": " · preheat {0}%",
   "mode.status.writeBack": " · {0} blocks pending write-back",
+  "mode.status.writeBackEta": " · est. drain about {0} s",
+  "mode.status.writeBackOverBudget": " (⚠️ estimated over the {0} s drain budget)",
   "mode.status.none": "Not accelerated",
   "mode.msg.stopFirst": "Stop acceleration before changing modes (changes apply on the next start).",
   "mode.msg.saved": "Mode settings saved; they apply on the next start.",

@@ -36,8 +36,12 @@ namespace FlyDisk.Engine
         private readonly int _blockSize;
         private readonly long _maxBytes;
 
-        /// <summary>按块号升序保存；落盘时天然是 LBA 顺序，省掉每次 flush 的排序。</summary>
+        /// <summary>按块号索引保存，Take 选批后再按 LBA 排序（保留写入合并的连续性）。</summary>
         private readonly SortedDictionary<long, byte[]> _blocks = new();
+        // FD-015：按“最后变脏/替换”的先后排队（头最老、尾最新）。旧实现永远取最低 LBA，
+        // 持续低区写会让高 LBA 脏块无限饥饿；这里选中后按 LBA 排序只影响源写合并，不影响公平选批。
+        private readonly LinkedList<long> _dirtyAge = new();
+        private readonly Dictionary<long, LinkedListNode<long>> _ageNodes = new();
 
         private long _bytes;
         private int _count;
@@ -81,6 +85,7 @@ namespace FlyDisk.Engine
         public void Add(long blockIndex, byte[] data)
         {
             _blocks.Add(blockIndex, data);
+            _ageNodes[blockIndex] = _dirtyAge.AddLast(blockIndex);
             Interlocked.Add(ref _bytes, data.Length);
             Interlocked.Increment(ref _count);
         }
@@ -96,17 +101,29 @@ namespace FlyDisk.Engine
             }
             if (ReferenceEquals(old, data)) return;
             _blocks[blockIndex] = data;
+            // 新写内容 = 重新变脏；移到年龄队尾，避免热低 LBA 反复替换却永远最优先。
+            if (_ageNodes.Remove(blockIndex, out LinkedListNode<long>? node)) _dirtyAge.Remove(node);
+            _ageNodes[blockIndex] = _dirtyAge.AddLast(blockIndex);
         }
 
-        /// <summary>按块号升序取最多 <paramref name="maxBlocks"/> 块（引用，不复制）。</summary>
+        /// <summary>
+        /// FD-015：按最老变脏优先取最多 <paramref name="maxBlocks"/> 块（引用，不复制）。
+        /// 返回前再按 LBA 升序，让 WriteBatchToSource 继续把连续块合并成一次源写；
+        /// 公平顺序只由 _dirtyAge 决定。调用方必须持 _ioLock（与其余方法一样）。
+        /// </summary>
         public List<KeyValuePair<long, byte[]>> Take(int maxBlocks)
         {
-            var batch = new List<KeyValuePair<long, byte[]>>(Math.Min(maxBlocks, _blocks.Count));
-            foreach (KeyValuePair<long, byte[]> entry in _blocks)
+            int want = Math.Max(0, Math.Min(maxBlocks, _blocks.Count));
+            var batch = new List<KeyValuePair<long, byte[]>>(want);
+            if (want == 0) return batch;
+            LinkedListNode<long>? node = _dirtyAge.First;
+            while (node != null && batch.Count < want)
             {
-                batch.Add(entry);
-                if (batch.Count >= maxBlocks) break;
+                long blockIndex = node.Value;
+                if (_blocks.TryGetValue(blockIndex, out byte[]? data)) batch.Add(new(blockIndex, data));
+                node = node.Next;
             }
+            batch.Sort((a, b) => a.Key.CompareTo(b.Key));
             return batch;
         }
 
@@ -128,6 +145,8 @@ namespace FlyDisk.Engine
         public void Clear()
         {
             _blocks.Clear();
+            _dirtyAge.Clear();
+            _ageNodes.Clear();
             Interlocked.Exchange(ref _bytes, 0);
             Interlocked.Exchange(ref _count, 0);
         }
@@ -145,6 +164,7 @@ namespace FlyDisk.Engine
             if (!_blocks.TryGetValue(blockIndex, out byte[]? data)) return false;
             if (!ReferenceEquals(data, expected)) return false;
             _blocks.Remove(blockIndex);
+            if (_ageNodes.Remove(blockIndex, out LinkedListNode<long>? ageNode)) _dirtyAge.Remove(ageNode);
             Interlocked.Add(ref _bytes, -_blockSize);
             Interlocked.Decrement(ref _count);
             return true;

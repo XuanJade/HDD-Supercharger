@@ -17,6 +17,7 @@
 
 using System;
 using System.Collections.Generic;
+using FlyDisk.Engine;
 
 namespace FlyDisk.Models
 {
@@ -233,6 +234,9 @@ namespace FlyDisk.Models
         /// <summary>W8.2-6：正常停止 drain 写回缓冲的单轮超时（毫秒，默认 60 s）。</summary>
         public int DrainTimeoutMs { get; init; } = 60000;
 
+        /// <summary>FD-015：脏上限反推使用的假定随机写 IOPS（由 DiskConfig 配置规整）。</summary>
+        public int WriteBackDrainBudgetIops { get; init; } = WriteBackDrainBudget.DefaultIops;
+
         /// <summary>
         /// 按盘的模式条目推导策略。
         /// **无条目 / 非法模式（entry = null）⇒ 安全模式**；
@@ -265,6 +269,7 @@ namespace FlyDisk.Models
             ReadAroundBlocks = 0,
             DrainTimeoutMs = Math.Clamp(config.DrainTimeoutMs <= 0 ? 60000 : config.DrainTimeoutMs,
                 100, 3600000),
+            WriteBackDrainBudgetIops = WriteBackDrainBudget.NormalizeIops(config.WriteBackDrainBudgetIops),
         };
 
         private static CachePolicy ForSpeed(DiskModeConfig entry, DiskConfig config)

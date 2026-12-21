@@ -321,6 +321,12 @@ namespace FlyDisk.Models
         public int DrainTimeoutMs { get; set; } = 60000;
 
         /// <summary>
+        /// FD-015：RAM 写回脏上限按“DrainTimeoutMs × 假定 HDD 随机写 IOPS × 0.75 安全系数”反推时使用的 IOPS。
+        /// 默认 180（偏保守，可配 16..4096）；只是预算假设，不代替真机排空实测。0/负按默认。
+        /// </summary>
+        public int WriteBackDrainBudgetIops { get; set; } = 180;
+
+        /// <summary>
         /// W8.2-4（B-1）：关机/注销时刷写克隆卷的预算（毫秒，默认 15 s，可配置）。
         /// 15 s 是给机械盘推完一次真实脏页积压的余量；0/负值按默认，夹到 [1 s, 60 s]。
         /// </summary>

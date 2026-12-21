@@ -3631,6 +3631,16 @@ namespace FlyDisk
             if (stats?.WriteBackEnabled == true && stats.PendingWriteBlocks > 0)
             {
                 text += Locale.T("mode.status.writeBack", stats.PendingWriteBlocks);
+                // FD-015：待写回不仅给块数，还按配置的 IOPS 假设给预计排空时间；超过 DrainTimeoutMs 预算时明确告警。
+                string eta = stats.WriteBackEstimatedDrainSeconds >= 10
+                    ? stats.WriteBackEstimatedDrainSeconds.ToString("0")
+                    : stats.WriteBackEstimatedDrainSeconds.ToString("0.0");
+                text += Locale.T("mode.status.writeBackEta", eta);
+                if (stats.WriteBackEstimatedOverBudget)
+                {
+                    text += Locale.T("mode.status.writeBackOverBudget",
+                        (stats.WriteBackDrainBudgetMs / 1000.0).ToString("0.#"));
+                }
             }
             return text;
         }

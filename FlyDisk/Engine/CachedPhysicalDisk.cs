@@ -145,6 +145,7 @@ namespace FlyDisk.Engine
         private bool _journalDisposed;
         private bool _flusherJoined;
         private readonly int _drainTimeoutMs = 60000;
+        private readonly int _writeBackDrainBudgetIops = WriteBackDrainBudget.DefaultIops;
         private string? _writeBackDegradedReason;
         private readonly bool _journalReplayed;
         private readonly int _journalReplayedBlocks;
@@ -217,6 +218,7 @@ namespace FlyDisk.Engine
             _journalReplayed = journalReplayedBlocks > 0;
             _journalDirty = journalDirty;
             _drainTimeoutMs = policy.DrainTimeoutMs > 0 ? policy.DrainTimeoutMs : 60000;
+            _writeBackDrainBudgetIops = WriteBackDrainBudget.NormalizeIops(policy.WriteBackDrainBudgetIops);
             // 块可以大到 1 MiB：合并上限至少装得下一块，否则这类配置会退化成"永远不合并"
             MaxMergedBlocks = Math.Max(1, MaxMergedReadBytes / BlockSize);
             _scratch = new byte[blockSize];
@@ -226,7 +228,8 @@ namespace FlyDisk.Engine
             // 写回窗口来自模式条目（默认 2000 ms），到期由后台线程把脏块按 LBA 顺序合并落盘。
             if (policy.Write == WritePolicy.Deferred)
             {
-                _writeBack = new WriteBackBuffer(blockSize, ResolveDirtyCap(blockSize));
+                // FD-015：脏上限 = min(内存硬上限, max(最小可工作下限, DrainTimeoutMs × 假定随机写 IOPS × 0.75))。
+                _writeBack = new WriteBackBuffer(blockSize, ResolveDirtyCap(blockSize, _drainTimeoutMs, _writeBackDrainBudgetIops));
                 _writeBackWindowMs = Math.Clamp(policy.DeferredWindowMs,
                     CachePolicy.MinDeferredWindowMs, CachePolicy.MaxDeferredWindowMs);
                 _flushSignal = new AutoResetEvent(false);
@@ -254,20 +257,17 @@ namespace FlyDisk.Engine
             }
         }
 
-        /// <summary>写回脏数据上限：min(物理内存 / 8, 2 GiB)，至少 64 块，避免小内存机器上一块都放不下。</summary>
-        private static long ResolveDirtyCap(int blockSize)
+        /// <summary>FD-015：内存硬上限 ∩ (drain 预算反推上限，至少一条最大请求可工作)。</summary>
+        private static long ResolveDirtyCap(int blockSize, int drainTimeoutMs, int budgetIops)
         {
-            const long MaxDirtyBytes = 2L * 1024 * 1024 * 1024;
-            long cap = 512L * 1024 * 1024;
+            bool memoryKnown = false;
+            ulong totalPhysical = 0;
             if (SystemMemory.TryRead(out MemoryStatus memory) && memory.TotalPhysicalBytes > 0)
             {
-                ulong eighth = memory.TotalPhysicalBytes / 8;
-                cap = eighth > (ulong)MaxDirtyBytes ? MaxDirtyBytes : (long)eighth;
+                memoryKnown = true; totalPhysical = memory.TotalPhysicalBytes;
             }
-            // 下限 64 MiB：单条 SCSI 写最大 16 MiB（MaxTransferLength=32768 扇区），
-            // 否则小内存机器上一条大请求就会“容量不够、整条失败”。
-            long minimum = Math.Max((long)blockSize * 64, 64L * 1024 * 1024);
-            return Math.Max(minimum, Math.Min(cap, MaxDirtyBytes));
+            return WriteBackDrainBudget.ComputeCapBytes(blockSize, drainTimeoutMs, budgetIops,
+                memoryKnown, totalPhysical);
         }
 
         public override int BytesPerSector => _raw.BytesPerSector;
@@ -831,6 +831,12 @@ namespace FlyDisk.Engine
 
         /// <summary>本次会话是否启用了 RAM 写回。</summary>
         public bool WriteBackEnabled => _writeBack != null;
+        /// <summary>FD-015：当前脏上限字节数（内存硬上限与 drain 预算反推取小）。</summary>
+        public long WriteBackDirtyCapBytes => _writeBack?.MaxBytes ?? 0;
+        /// <summary>FD-015：本赛季用于估算排空时间的假定 HDD 随机写 IOPS。</summary>
+        public int WriteBackDrainBudgetIops => _writeBackDrainBudgetIops;
+        /// <summary>FD-015：当前写回缓冲的 drain 预算（毫秒）。</summary>
+        public int WriteBackDrainBudgetMs => _drainTimeoutMs;
 
         /// <summary>本次会话是否启用了写回日志（掉电保护）。</summary>
         public bool JournalEnabled => _journal != null;

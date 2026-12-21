@@ -93,7 +93,7 @@
 - **形态**：WinForms 界面（`FlyDisk.exe`，`requireAdministrator`）+ 独立引擎宿主（`FlyDisk.EngineHost.exe`，W14；默认由 UI 拉起为受监护子进程，也可安装为 Windows 服务；命名管道 IPC）；引擎代码仍同项目 `FlyDisk.dll`，活动会话与物理盘句柄在宿主进程中。
 - **接管**：启动时整盘脱机 + 独占打开，用自研 iSCSI target 把盘重新暴露给 Windows（只监听 `127.0.0.1`）；Windows 挂回原有 NTFS 卷，读写先过缓存层。
 - **为什么不用 WinFsp**：阶段一文件系统形态会被游戏启动器判定“不是正常本地卷”。iSCSI 块设备对外是 `disk.sys` 枚举出的真实磁盘。
-- **读缓存 + 极速模式 RAM 写回（W6-2/W6-3）**：安全模式写透传；极速模式写先确认到 RAM（默认 2 秒窗口、脏上限 `min(1/8 物理内存, 2 GiB)`），后台按 LBA 合并落盘，FLUSH/FUA 同步落盘。可选的**掉电保护**（每盘 `wb.journal`）需该盘有 L2 卷。
+- **读缓存 + 极速模式 RAM 写回（W6-2/W6-3）**：安全模式写透传；极速模式写先确认到 RAM（默认 2 秒窗口；FD-015 起脏上限按 `DrainTimeoutMs × WriteBackDrainBudgetIops × 0.75` 反推，并取 `min(1/8 物理内存, 2 GiB)` 与 ≥24 MiB 工作下限；默认 4K/60s/180IOPS≈8100 块，状态栏显示估算排空与超预算告警），后台按 LBA 合并落盘，FLUSH/FUA 同步落盘。可选的**掉电保护**（每盘 `wb.journal`）需该盘有 L2 卷。
 - **停止后保持脱机是设计**：使用 L2 的盘停止后保持脱机；未使用 L2 的盘在用户主动停止成功后由界面层**自动尝试联机一次**。启动失败清理/克隆盘重试/关机路径不自动联机。
   2026-12-09 起另有配置项 `AutoReonlineAfterStop`（需求 2，默认关，「重联硬盘」页的开关）：打开后**连使用 L2 的盘**停止后也自动联机，
   代价是下次加速时该盘 L2 账本会被判过期、要先校验（界面红字警告，日志 `main.log.stoppedDiskAutoOnlineL2`）。默认口径不变。
@@ -180,7 +180,7 @@
 
 - 安全模式写直透物理盘（`FILE_FLAG_WRITE_THROUGH`）；写后按块处置：整块覆盖 `UpdateBlock`（只刷已有副本，W1），残缺首尾块作废。
 - **W7 部分写合并（2026-12-07）**：写穿模式非整块覆盖时，块已在 L1/L2 则源写前 `CacheService.TryPeekBlock` 取旧整块打补丁，源写成功后 `UpdateBlock`；未命中不新建、仍作废。512 B/非对齐写不再踢掉整块；写回模式由 `WriteBackLocked` 天然覆盖。
-- **W6-2 RAM 写回**：`Write=Deferred` 建 `WriteBackBuffer`（块号→整块）；写只拼块立即返回；读先查缓冲；部分写读旧块打补丁。脏上限 `min(物理内存/8,2 GiB)`（下限 max(64 块,64 MiB)），超限同步刷一批背压。后台每 `DeferredWindowMs`（默认 2000 ms）按 LBA 合并 ≤4 MiB 落盘；FLUSH/FUA 同步；落盘后刷新缓存副本，失败作废；盘尾只写 Size 内字节。
+- **W6-2 RAM 写回**：`Write=Deferred` 建 `WriteBackBuffer`（块号→整块）；写只拼块立即返回；读先查缓冲；部分写读旧块打补丁。脏上限 FD-015：`min(内存硬上限 min(物理内存/8,2 GiB), max(24 MiB 工作下限, DrainTimeoutMs×WriteBackDrainBudgetIops×0.75))`（默认 4K/60s/180IOPS≈8100 块，超限同步刷一批背压）；`WriteBackBuffer.Take` 先按“最老变脏优先”选批，再按 LBA 升序返回保持源写合并（防低 LBA 饥饿）。后台每 `DeferredWindowMs`（默认 2000 ms）按 LBA 合并 ≤4 MiB 落盘；FLUSH/FUA 同步；落盘后刷新缓存副本，失败作废；盘尾只写 Size 内字节。
   **W8.1 增量**：后台落盘的**源写已移出 `_ioLock`**（锁内取批 → 锁外写源盘 → 锁内提交）。之前整批 4 MiB 都在锁里写（机械盘 ~30 ms），期间所有读连查缓存都进不来：真机实测 4K 随机 QD32 掉到 91 IOPS、排队 10–38 ms。提交时用 `WriteBackBuffer.TryRemove(block, expected)` 判定"这块还是不是我写下去的那一份"，被新写替换过的不刷新缓存。`StopCore` 在 Close 后、判空闲/账本前 `DrainWrites`，失败保留重试，绝不带脏块退出。WCE 只在 Deferred 上报 1。双写守卫冻结后 `Flush` 拒绝写源、`Drain` 放弃脏块并落脏账本。
 - **W6-3 写回日志**：极速+有 L2 卷+用户勾选；`<L2目录>\wb.journal`，32 B 头 + 记录头(24 B)+整块数据+CRC32；写前 `Flush(true)` 成功才确认；启动 target 前重放，作废对应 L1/L2，强制脏账本；半条/CRC 不符截掉；源盘落盘后截回文件头；写日志失败停止接收新写。**W8.3 组提交（2026-12-16 已落地）**：见下方增量。
   **W8.2-1（fail-closed，已落地 2026-12-15）**：L2/缓存"清空"永不删除或修改 `wb.journal`（只删 cache.dat/index.bin 与 W9 的 index.log/index.log.tmp）；
@@ -232,7 +232,7 @@
   - **写等读**：写在动源盘前等重叠的在途读注销（`InFlightIoTable`）；**注销路径绝不取 `_ioLock`**（否则死锁）。超时 30 s ⇒ 该写按 IOException 失败。
   - **写代次**：每次源盘写完成后递增；读回填前比对，不一致就放弃回填（宁可少一次命中，不留陈旧副本）。跨 LBA 的并发写也会让别的读放弃回填——刻意保守。
   - **队列**：用自己的 `CommandQueue`，**每条命令 `Pulse` 一次**。库里的 `BlockingQueue` 只在"空→非空"Pulse 一次，一次压进 4 条只唤醒 1 个 worker（回归测试逮到过：4×120 ms 的读跑了 514 ms）；而用 `PulseAll` 又是惊群——真机实测排队 106 µs vs 执行 23 µs，改成单次 Pulse 后排队降到 13 µs、执行降到 12.9 µs（+25% 吞吐）。
-- **P1b-1 快路（已落地）**：纯 L1 命中**一次 `_ioLock` 都不取**（`TryServeFromL1`：`TryPeekL1` 内部只有 `_wheelLock`，拷贝期间槽位不会被淘汰）。前提是**写回缓冲为空**——极速模式下写回只进缓冲、不更新 L1，缓冲非空时 L1 可能是旧值，必须退回三相慢路。`WriteBackBuffer.Count` 是 `Interlocked` 维护的，无锁读安全。真机：99.95% 的读命中，这条路径是 QD 吞吐的主路。
+- **P1b-1 快路（已落地）**：纯 L1 命中**一次 `_ioLock` 都不取**（`TryServeFromL1`：`TryPeekL1` 内部只有 `_wheelLock`，拷贝期间槽位不会被淘汰）。前提是**写回缓冲为空且没有正在从缓冲提交到 L1 的批次**（FD-012 `_writeBackCommitting` 迁移标记）——极速模式下写回只进缓冲、不更新 L1，缓冲非空或最后一块已 TryRemove 但 L1 尚未 UpdateBlock 时 L1 可能是旧值，必须退回三相慢路。`WriteBackBuffer.Count` 是 `Interlocked` 维护的，无锁读安全。真机：99.95% 的读命中，这条路径是 QD 吞吐的主路。
 - **P1b-2（未做）**：源盘 `FILE_FLAG_OVERLAPPED` + N 条通道，把 `IBlockSource.MaxConcurrentIo` 提到 8。**当前它恒为 1**。真机数据说明它优先级低：整场 982 万条命令只回源 4 563 次（0.05%），源盘 QD 不是瓶颈。
 - **P2（试过，已回退）**：把纯 L1 命中的小读直接放在接收线程上执行并回调，省掉"入队 + 唤醒 worker"两跳。
   **实测是负优化，已 `git revert`（ebdf8ce）**：4K 随机 QD1 从 **10,046 IOPS 掉到 235 IOPS**、QD32 从 30.9k 掉到 11.4k；日志里没有任何"内联执行失败"，说明这条路确实在执行，慢在别处。

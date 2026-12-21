@@ -209,6 +209,8 @@
   "mode.status.running": "安全 {0} · 极速 {1}",
   "mode.status.preheat": " · 预热 {0}%",
   "mode.status.writeBack": " · 待写回 {0} 块",
+  "mode.status.writeBackEta": " · 预计排空约 {0} 秒",
+  "mode.status.writeBackOverBudget": "（⚠️ 预计超过 {0} 秒 drain 预算）",
   "mode.status.none": "未加速",
   "mode.msg.stopFirst": "请先停止加速，再修改模式（本轮模式改动下次启动生效）。",
   "mode.msg.saved": "模式设置已保存，下次启动生效。",
