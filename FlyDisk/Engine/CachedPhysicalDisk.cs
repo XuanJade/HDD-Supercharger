@@ -152,6 +152,9 @@ namespace FlyDisk.Engine
         private volatile bool _journalFaulted;
         private long _writeBackFlushes;
         private long _writeBackReads;
+        private int _writeBackCommitting;
+        /// <summary>FD-012：仅测试注入（null=不触发）。在写回批已 TryRemove、尚未刷新 L1 的窗口执行。</summary>
+        internal static Action<long>? WriteBackAfterRemoveBeforeCacheHook;
 
         // ===== 源盘 I/O 计时（W8.1 P0）=====
         // 只用于回答"执行时间里有多少花在源盘上"；读写主路径本身不受影响。
@@ -707,20 +710,30 @@ namespace FlyDisk.Engine
             WriteBackBuffer? buffer = _writeBack;
             if (buffer == null) return;
 
-            foreach ((long blockIndex, byte[] data) in batch)
+            // FD-012：整个“TryRemove 缩短 Count → 刷新 L1”的迁移窗口必须对无锁快路可见。
+            // 先置迁移标记再降 Count；快路在 Count==0 后仍见标记非 0 会回退到慢路（拿 _ioLock 等 L1 更新完）。
+            Interlocked.Increment(ref _writeBackCommitting);
+            try
             {
-                if (!buffer.TryRemove(blockIndex, data)) continue;   // 期间被新写替换：留给下一批
-                try
+                foreach ((long blockIndex, byte[] data) in batch)
                 {
-                    _cache.UpdateBlock(blockIndex, data, 0);
-                }
-                catch (Exception ex)
-                {
-                    LogService.DebugFile($"写回落盘后刷新缓存失败（改为作废）：{ex.Message}");
-                    try { _cache.InvalidateRange(blockIndex, 1); } catch { /* 缓存故障已记录 */ }
+                    if (!buffer.TryRemove(blockIndex, data)) continue;   // 期间被新写替换：留给下一批
+                    try
+                    {
+                        WriteBackAfterRemoveBeforeCacheHook?.Invoke(blockIndex);
+                        _cache.UpdateBlock(blockIndex, data, 0);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogService.DebugFile($"写回落盘后刷新缓存失败（改为作废）：{ex.Message}");
+                        try { _cache.InvalidateRange(blockIndex, 1); } catch { /* 缓存故障已记录 */ }
+                    }
                 }
             }
-
+            finally
+            {
+                Interlocked.Decrement(ref _writeBackCommitting);
+            }
         }
 
         private void PulseSpace()
@@ -1398,7 +1411,8 @@ namespace FlyDisk.Engine
                                     long requestStart, long requestEnd)
         {
             // Count 是 Interlocked 维护的（见 WriteBackBuffer 注释），无锁读安全。
-            if (_writeBack != null && _writeBack.Count > 0) return false;
+            // FD-012：Count 可能先归零、L1 尚未 UpdateBlock；必须同时看到迁移标记为 0 才能信 L1。
+            if (_writeBack != null && (_writeBack.Count > 0 || Volatile.Read(ref _writeBackCommitting) != 0)) return false;
 
             byte[] scratch = ThreadScratch();
             for (long blockIndex = firstBlock; blockIndex <= lastBlock; blockIndex++)
@@ -1562,7 +1576,10 @@ namespace FlyDisk.Engine
 
                     // read-around：只在"末尾那段未命中一直延伸到请求末尾"时预读。
                     // 预读数据**不返回给调用方**，只进 L1；真被并发写打断时相 3 的代次会把它丢掉。
-                    if (_readAround && canCache && tailRunBlocks >= ReadAroundTriggerBlocks)
+                    // FD-012：与串行路径同一判据：末尾未命中段必须真的抵达本次请求的 lastBlock；
+                    // 否则段后还有命中，不能从段尾重复预读请求后半。
+                    if (_readAround && canCache && tailRunBlocks >= ReadAroundTriggerBlocks &&
+                        tailRunStart + tailRunBlocks > lastBlock)
                     {
                         TryReadAroundParallel(tailRunStart + tailRunBlocks, filled);
                     }

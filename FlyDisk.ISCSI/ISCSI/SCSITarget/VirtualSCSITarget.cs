@@ -36,10 +36,20 @@ namespace SCSI
             m_disks = disks;
         }
 
+        // FD-012：malformed / 多级 LUN 只是该命令的 Illegal Request（INVALID LUN），
+        // 绝不能在隐式转 ushort 时抛到 ScsiParallelTarget 的 worker 异常边界、把整条队列变成全局故障。
+        // 绝不把无法解析的 LUN 兜底成 0（那会误操作磁盘 0）。
+        private static bool TryGetLunIndex(LUNStructure lun, out ushort index)
+        {
+            if (!lun.IsSingleLevelLUN) { index = 0; return false; }
+            index = lun.SingleLevelLUN;
+            return true;
+        }
+
         // FlyDisk 增量（W8.3）：取指定 LUN 的后端盘；ScsiParallelTarget 用它判断能否做写回日志组提交。
         public Disk GetDisk(LUNStructure lun)
         {
-            ushort index = lun;
+            if (!TryGetLunIndex(lun, out ushort index)) return null;
             if (index >= m_disks.Count) return null;
             return m_disks[index];
         }
@@ -75,7 +85,7 @@ namespace SCSI
                 uint allocationLength = command.TransferLength;
                 return ReportLUNs(allocationLength, out response);
             }
-            else if (lun >= m_disks.Count)
+            else if (!TryGetLunIndex(lun, out ushort lunIndex) || lunIndex >= m_disks.Count)
             {
                 Log(Severity.Warning, "Initiator error: tried to execute command on LUN {0} which does not exist", lun);
                 response = FormatSenseData(SenseDataParameter.GetIllegalRequestInvalidLUNSenseData());

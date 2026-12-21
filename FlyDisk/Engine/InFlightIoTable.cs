@@ -154,6 +154,10 @@ namespace FlyDisk.Engine
         {
             lock (_lock)
             {
+                // FD-012：固定 1024 项覆盖环。代次差超过容量说明旧写区间已被覆盖，无法证明“无重叠”；
+                // 保守返回 true（本次不回填，少一次命中），绝不能拿被覆盖后的空窗口把陈旧源读回填。
+                // 恰好 1024 次时环里仍完整保留 generation+1..generation+1024，不能一概判真。
+                if (_generation - generation > RecentWriteCapacity) return true;
                 foreach ((long Seq, long Start, long End) entry in _recentWrites)
                 {
                     if (entry.Seq == 0 || entry.Seq <= generation) continue;

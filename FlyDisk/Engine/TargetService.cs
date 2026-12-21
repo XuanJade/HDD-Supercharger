@@ -619,11 +619,16 @@ namespace FlyDisk.Engine
             {
                 int readWorkers = Math.Clamp(_config.ParallelWorkers, 1, 16);
                 parallelShim = new ScsiParallelTarget(virtualTarget, readWorkers);
+                // FD-012：构造即启动全部 worker 线程；必须在任何后续可抛操作（尤其是 CHAP 凭据准备）之前登记，
+                // 否则异常走 StopCore 时 _targetShim 还是 null，这批线程永远收不回来。
+                _targetShim = parallelShim;
                 scsiTarget = parallelShim;
                 LogService.DebugFile($"[W8.1] 并行目标已启用：读 worker {readWorkers}（其余命令仍单线程 FIFO）");
             }
 
             var target = new ISCSITarget(_config.TargetIqn, scsiTarget);
+            // FD-012：目标对象同样一构造就登记；CHAP/事件订阅/AddTarget 任一异常时由 Start 失败清理关闭它。
+            _target = target;
             target.WriteCacheEnabled = writeBack;
 
             // W8.4：本地 iSCSI 访问控制。每次启动都加载（首次自动生成）CHAP 凭据并**强制**启用；
