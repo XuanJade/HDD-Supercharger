@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.ServiceProcess;
 using System.Threading.Tasks;
+using FlyDisk.Engine;
 using FlyDisk.EngineIpc;
 
 namespace FlyDisk.EngineHost
@@ -79,7 +80,13 @@ namespace FlyDisk.EngineHost
         {
             EngineHostServer? server = _server;
             _server = null;
-            try { server?.ShutdownAllAndStop(); } catch { }
+            try
+            {
+                // FD-010：服务停止/关机也要消费并记录 ShutdownAllAndStop 的结果，不能把 false 静默丢弃。
+                bool all = server == null || server.ShutdownAllAndStop();
+                if (!all) LogService.DebugFile("EngineHost service stop: one or more session shutdown requests did not report cleanupComplete");
+            }
+            catch (Exception ex) { LogService.DebugFile($"EngineHost service stop: shutdown cleanup exception: {ex.Message}"); }
             try { server?.Dispose(); } catch { }
         }
 

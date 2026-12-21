@@ -480,7 +480,8 @@ namespace FlyDisk.EngineIpc
                         {
                             try { ok = session.Engine.TryStopForShutdown(); }
                             catch { ok = false; }
-                            if (!session.Engine.IsRunning) RemoveSession(session.Id, session);
+                            // FD-010：只有确认收尾成功（pending 归零）才移除；IsRunning=false 但 IsStopping=true 的待收尾现场必须保留。
+                            if (ok) RemoveSession(session.Id, session);
                         }
                         await conn.SendResponseAsync(env.Id, EngineHostProtocol.ToElement(ok)).ConfigureAwait(false);
                         return;
@@ -529,15 +530,18 @@ namespace FlyDisk.EngineIpc
             bool all = true;
             foreach (HostSession session in sessions)
             {
+                bool ok = false;
                 try
                 {
-                    if (!session.Engine.TryStopForShutdown()) all = false;
+                    ok = session.Engine.TryStopForShutdown();
                 }
                 catch
                 {
-                    all = false;
+                    ok = false;
                 }
-                if (!session.Engine.IsRunning) RemoveSession(session.Id, session);
+                if (!ok) all = false;
+                // FD-010：失败/待收尾的会话继续留在宿主跟踪表中，不因 IsRunning=false 被误删。
+                if (ok) RemoveSession(session.Id, session);
             }
             return all;
         }

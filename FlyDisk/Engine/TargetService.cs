@@ -178,6 +178,9 @@ namespace FlyDisk.Engine
         /// </summary>
         private const int StopIdleProbeMs = 2000;
 
+        /// <summary>FD-010：停止路径等待写回线程退出的硬上限；超时只保留待收尾现场，绝不撤销仍在使用的缓冲/释放对象。</summary>
+        internal const int FlusherJoinTimeoutMs = 2000;
+
         /// <summary>
         /// 无限期等待在途命令时，每隔多久往诊断日志里写一行"仍在等待"。
         /// 只影响日志，不影响等待本身。
@@ -458,14 +461,16 @@ namespace FlyDisk.Engine
             LastStartupFailureCleanupPlan = plan;
             if (plan == StartupFailureCleanupPlan.KeepOfflineLogoutUnconfirmed)
             {
-                StopCore(restoreDeviceState: false);
+                StopCoreCore(restoreDeviceState: false, forceDirtyLedger: false, drainPrompt: null,
+                    abandonWritesWithoutDrain: true, drainDeadlineTick: 0);
                 string message = Locale.T("engine.start.logoutUnconfirmed", originalFailure.Message,
                     logout.LogoutAccepted, logout.StillMounted, logout.ActiveConnections);
                 LogService.DebugFile($"启动失败：iSCSI 登出未确认（{logout}），源盘保持脱机且不自动重试：{originalFailure.Message}");
                 throw new IscsiStartupLogoutException(message, originalFailure);
             }
 
-            StopCore(restoreDeviceState: plan == StartupFailureCleanupPlan.RestoreSourceAfterConfirmedLogout);
+            StopCoreCore(restoreDeviceState: plan == StartupFailureCleanupPlan.RestoreSourceAfterConfirmedLogout,
+                forceDirtyLedger: false, drainPrompt: null, abandonWritesWithoutDrain: true, drainDeadlineTick: 0);
         }
 
         /// <summary>FD-050：按旧的重试节奏尝试摘除自动挂载会话，并用发起端状态 + 本机连接数确认结果。</summary>
@@ -761,7 +766,12 @@ namespace FlyDisk.Engine
         private EngineResult StopRunningCore(bool verifyVolumes, Func<DrainResult, int>? drainPrompt = null,
             Action<StopProgress>? onProgress = null)
         {
-            if (!IsRunning) return EngineResult.Success;
+            if (!IsRunning)
+            {
+                // FD-010：FD-048 的关机宽限可能留下“target 已停但待收尾”的现场；此时不能谎称可以成功重试。
+                if (IsStopping) return EngineResult.Reject(Locale.T("engine.stop.pending"));
+                return EngineResult.Success;
+            }
 
             void Report(StopPhase phase, int round = 0, int total = 0) =>
                 onProgress?.Invoke(new StopProgress(phase, round, total));
@@ -947,12 +957,14 @@ namespace FlyDisk.Engine
                         : Locale.T("stop.postLogoutDirty.inflight");
                     LogService.DebugFile($"停止加速：登出后不能正常收尾（{postLogout}，connections={connections}，idle={idle}），按强制停止落脏账本完成清理");
                     Report(StopPhase.Draining);
-                    DrainResult? forcedDrain = StopCore(restoreDeviceState: false, forceDirtyLedger: true);
+                    DrainResult? forcedDrain = StopCoreCore(restoreDeviceState: false, forceDirtyLedger: true,
+                        drainPrompt: null, abandonWritesWithoutDrain: true, drainDeadlineTick: 0);
                     return EngineResult.SuccessWithDrain(forcedDrain, postLogoutForcedDirty: true, message: message);
                 }
 
                 Report(StopPhase.Draining);
-                DrainResult? drain = StopCore(restoreDeviceState: false, drainPrompt: drainPrompt);
+                DrainResult? drain = StopCoreCore(restoreDeviceState: false, forceDirtyLedger: false,
+                    drainPrompt: drainPrompt, abandonWritesWithoutDrain: !verifyVolumes, drainDeadlineTick: 0);
                 return EngineResult.SuccessWithDrain(drain);
             }
             finally
@@ -1003,12 +1015,10 @@ namespace FlyDisk.Engine
             return remaining > int.MaxValue ? int.MaxValue : (int)remaining;
         }
 
-        private bool FlushCloneVolumesForShutdown()
+        private bool FlushCloneVolumesForShutdown(long flushDeadlineTick, int budgetMs)
         {
             try
             {
-                int budgetMs = EffectiveShutdownFlushBudgetMs;
-                long flushDeadlineTick = Environment.TickCount64 + budgetMs;
                 bool allFlushed = true;
                 CloneDiskDiscoverySnapshot cloneSnapshot = _cloneDiscovery.Snapshot();
                 if (cloneSnapshot.State == CloneDiskDiscoveryState.NoLogin ||
@@ -1089,7 +1099,10 @@ namespace FlyDisk.Engine
             {
                 // ⓪′ 【W8.0】关机前**尽力**把克隆卷刷空：设备还在，刷得动，能少一次"关机把卷硬摘掉"。
                 //    这一步不拒绝、不抛出：关机不能因为一块盘不肯闲着就不走。刷不干净就按脏账本落盘。
-                bool volumesFlushed = FlushCloneVolumesForShutdown();
+                // FD-010：关机全流程共享这一个 deadline（不仅是卷刷写）：StopCore 的空闲等待与写回超时都只能用它剩余的时间。
+                int shutdownBudgetMs = EffectiveShutdownFlushBudgetMs;
+                long shutdownDeadlineTick = Environment.TickCount64 + shutdownBudgetMs;
+                bool volumesFlushed = FlushCloneVolumesForShutdown(shutdownDeadlineTick, shutdownBudgetMs);
 
                 // 先按正常路径摘一次自动挂载的会话（登不出去也不影响后面）。结果只用于日志区分。
                 _initiator.Disconnect();
@@ -1097,7 +1110,8 @@ namespace FlyDisk.Engine
 
                 // 无论摘没摘干净，都走完整收尾：停 target（中止服务、掐断所有会话）→ 关 LUN 后端 →
                 // 判空闲（超时落脏账本）→ 等真正空闲 → 释放 → 关句柄（盘保持脱机）。
-                StopCore(restoreDeviceState: false, forceDirtyLedger: !volumesFlushed);
+                StopCoreCore(restoreDeviceState: false, forceDirtyLedger: !volumesFlushed,
+                    drainPrompt: null, abandonWritesWithoutDrain: false, drainDeadlineTick: shutdownDeadlineTick);
 
                 // FD-048：若关机宽限内仍有在途 IO，StopCore 已按脏账本有界返回但保留缓存/句柄（_cleanupPending 仍为 1）。
                 bool cleanupComplete = Volatile.Read(ref _cleanupPending) == 0;
@@ -1144,7 +1158,8 @@ namespace FlyDisk.Engine
 
             // 【W8.0】**强制停止一律落脏账本**：它跳过连接守卫与空闲预检，还可能丢下尚未写盘的缓存数据。
             // 即便某一瞬间"看着空闲"，也不能把 L2 标成可信——下次启动多校验一次，好过带着不确定性往上叠。
-            DrainResult? drain = StopCore(restoreDeviceState: false, forceDirtyLedger: true);
+            DrainResult? drain = StopCoreCore(restoreDeviceState: false, forceDirtyLedger: true,
+                drainPrompt: null, abandonWritesWithoutDrain: true, drainDeadlineTick: 0);
 
             // ⑥ FD-080: 登出/撤门户在返回前同步尝试一次，失败只落诊断日志。
             // 调用方已在线程池线程执行 ForceStop；不能留 fire-and-forget 任务，
@@ -1303,6 +1318,12 @@ namespace FlyDisk.Engine
         /// </param>
         private DrainResult? StopCore(bool restoreDeviceState, bool forceDirtyLedger = false,
             Func<DrainResult, int>? drainPrompt = null)
+            => StopCoreCore(restoreDeviceState, forceDirtyLedger, drainPrompt,
+                abandonWritesWithoutDrain: false, drainDeadlineTick: 0);
+
+        /// <summary>FD-010：StopCore 的完整策略入口；保留旧 StopCore 签名供既有反射回归使用。</summary>
+        private DrainResult? StopCoreCore(bool restoreDeviceState, bool forceDirtyLedger,
+            Func<DrainResult, int>? drainPrompt, bool abandonWritesWithoutDrain, long drainDeadlineTick)
         {
             // ⓪ 自动挂载会话由调用方在进入 StopCore 之前摘除：
             //    StopRunningCore 会按 0s / 0.5s / 1s 重试 3 次，StopForShutdownCore 只试一次。
@@ -1390,20 +1411,47 @@ namespace FlyDisk.Engine
             // ③ 判空闲：只用于决定账本是干净还是脏，不是等待的终点。
             //    双写守卫已冻结（源盘可能被系统联机 / 出现同签名盘）时，L2 同样不可信：
             //    必须按脏账本落盘，下次启动强制校验；绝不能把“源盘可能已被别人写过”的缓存标成干净。
-            idle = disk == null || disk.WaitForIdle(StopIdleProbeMs);
+            // FD-010：关机路径的总预算也限制这里的首轮空闲探测（默认 2 秒）；预算为 0 时不再无条件睡满。
+            int idleProbeWaitMs = StopIdleProbeMs;
+            if (drainDeadlineTick > 0)
+                idleProbeWaitMs = Math.Min(StopIdleProbeMs, RemainingShutdownFlushMs(drainDeadlineTick, Environment.TickCount64));
+            idle = disk == null || disk.WaitForIdle(idleProbeWaitMs);
             bool sourceFaulted = disk?.WritesBlocked == true;
             bool journalReplayed = disk?.JournalNeedsDirtyLedger == true || _journalDirtyLedgerRequired;
             LedgerCommit commit = CloneVolumeStopGate.DecideStoppedLedger(
                 forceDirtyLedger, cache != null, idle, sourceFaulted, journalReplayed);
             DrainResult? drainResult = null;
+            bool flushThreadStuck = false;
+
+            DrainResult? RunStopDrain()
+            {
+                int timeoutOverrideMs = -1;
+                int joinTimeoutMs = FlusherJoinTimeoutMs;
+                if (drainDeadlineTick > 0)
+                {
+                    int remaining = RemainingShutdownFlushMs(drainDeadlineTick, Environment.TickCount64);
+                    timeoutOverrideMs = remaining;
+                    joinTimeoutMs = Math.Max(1, Math.Min(FlusherJoinTimeoutMs, remaining));
+                }
+                return DrainWritesWithPromptCore(disk, drainPrompt,
+                    abandonWithoutDrain: abandonWritesWithoutDrain,
+                    drainTimeoutOverrideMs: timeoutOverrideMs,
+                    flusherJoinTimeoutMs: joinTimeoutMs,
+                    shutdownOwnedDeadline: drainDeadlineTick > 0);
+            }
 
             // 写回（干净路径）：target 已停、在途命令已退出，先把脏块刷到源盘，再冻结 L2 / 落账本。
             // 这样账本包含最后一批 UpdateBlock，容器与索引仍一致；失败会保留脏块重试，绝不带脏块退出。
             if (idle)
             {
-                drainResult = DrainWritesWithPrompt(disk, drainPrompt);
+                drainResult = RunStopDrain();
                 if (drainResult != null && drainResult.DroppedBlocks > 0)
                     commit = LedgerCommit.Dirty;
+                if (drainResult?.FlushThreadStuck == true)
+                {
+                    commit = LedgerCommit.Dirty;
+                    flushThreadStuck = true;
+                }
             }
             LastLedgerCommit = commit;
 
@@ -1415,6 +1463,8 @@ namespace FlyDisk.Engine
                         ? "停止：双写守卫已冻结写路径，本次账本标记为脏（下次启动要求校验）"
                         : journalReplayed
                             ? "停止：本次启动重放过写回日志，账本标记为脏（下次启动要求校验）"
+                            : drainResult?.FlushThreadStuck == true
+                                ? "停止：写回线程未在硬上限内退出，账本按脏提交并保留待收尾现场（下次启动要求校验）"
                             : drainResult != null && drainResult.DroppedBlocks > 0
                                 ? drainResult.JournalRecoveryPending
                                     ? "停止：drain 未完成，已确认写保留在写回日志待下次启动按 T6 重放，本次账本标记为脏（下次启动要求校验）"
@@ -1439,29 +1489,55 @@ namespace FlyDisk.Engine
             }
             ledgerCommitted = true;
 
+            if (flushThreadStuck)
+            {
+                LogService.DebugFile("停止：写回线程到达硬上限仍在运行；已提交脏账本但不释放缓存/源盘（_cleanupPending=1），避免后台线程访问已释放对象");
+                retainPendingForShutdown = true;
+                return drainResult;
+            }
+
             // ③ 继续（内联）：④b / ⑤ 必须等真正空闲。
             // FD-048：没有关机信号时仍是无限等待；收到关机信号后只再给 ShutdownIdleGraceMs，
             // 到点仍有在途 IO 就不释放缓存/句柄（否则在途命令会访问已释放对象），按脏账本保留现场并有界返回。
             if (!idle && disk != null)
             {
-                bool idleAfterWait = _shutdownStop.WaitForIdle(disk.WaitForIdle, ShutdownIdleSliceMs,
-                    ShutdownIdleGraceMs, IdleLogIntervalMs,
+                int waitSlice = ShutdownIdleSliceMs;
+                int waitGrace = ShutdownIdleGraceMs;
+                if (drainDeadlineTick > 0)
+                {
+                    int remaining = RemainingShutdownFlushMs(drainDeadlineTick, Environment.TickCount64);
+                    waitSlice = Math.Max(1, Math.Min(waitSlice, remaining));
+                    waitGrace = Math.Min(waitGrace, remaining);
+                }
+                bool idleAfterWait = _shutdownStop.WaitForIdle(disk.WaitForIdle, waitSlice,
+                    waitGrace, IdleLogIntervalMs,
                     waited => LogService.DebugFile($"停止：仍在等待在途命令退出（已 {waited / 1000} 秒）"),
                     out long waitedMs, out bool shutdownInterrupted);
                 if (!idleAfterWait && shutdownInterrupted)
                 {
                     LogService.DebugFile(
-                        $"停止：关机收尾等待在途命令超过 {ShutdownIdleGraceMs} 毫秒仍未退出；账本已按脏提交，" +
-                        "保留缓存与源盘句柄（_cleanupPending=1）后按关机时限有界返回，不再释放可能仍在使用的资源");
+                        $"停止：等待在途命令超过宽限 {waitGrace} 毫秒仍未退出；账本已按脏提交，" +
+                        "保留缓存与源盘句柄（_cleanupPending=1）后有时限地返回，不再释放可能仍在使用的资源");
                     retainPendingForShutdown = true;
                     return drainResult;
                 }
-                LogService.DebugFile($"停止：在途命令已退出（共等待约 {waitedMs / 1000} 秒），继续释放资源");
-                if (idleAfterWait) idle = true;
+                LogService.DebugFile($"停止：在途命令已退出（共等待约 {waitedMs / 1000} 秒），继续收尾");
+                // FD-010：必须用 drainResult==null 判断是否补刷；FD-067 曾在此置 idle=true 后跳过唯一写回（已修）。
+                if (drainResult == null)
+                {
+                    drainResult = RunStopDrain();
+                    if (drainResult?.FlushThreadStuck == true)
+                    {
+                        LogService.DebugFile("停止：补刷阶段写回线程到达硬上限仍在运行；已提交脏账本，保留缓存/源盘（_cleanupPending=1）");
+                        retainPendingForShutdown = true;
+                        return drainResult;
+                    }
+                }
             }
-
-            // 写回（脏路径）：账本已按脏提交，等所有在途命令真正退出后再刷；源盘数据仍必须写完。
-            if (!idle) drainResult = DrainWritesWithPrompt(disk, drainPrompt);
+            else if (!idle && disk == null && drainResult == null)
+            {
+                drainResult = RunStopDrain();
+            }
 
             // ④b 释放：关容器、清索引、归还 Slab
             try
@@ -1533,22 +1609,43 @@ namespace FlyDisk.Engine
         /// </summary>
         private DrainResult? DrainWritesWithPrompt(CachedPhysicalDisk? disk,
             Func<DrainResult, int>? drainPrompt)
+            => DrainWritesWithPromptCore(disk, drainPrompt, abandonWithoutDrain: false,
+                drainTimeoutOverrideMs: -1, flusherJoinTimeoutMs: Timeout.Infinite, shutdownOwnedDeadline: false);
+
+        /// <summary>
+        /// FD-010：正常 Stop 可交互等待；ForceStop/启动清理不发起任何写回批次；关机/跳过在每批之间可中止，
+        /// 且所有写回线程 Join 都有界。Join 超时只返回 FlushThreadStuck，由 StopCore 保留待收尾现场，绝不 UAF。
+        /// </summary>
+        private DrainResult? DrainWritesWithPromptCore(CachedPhysicalDisk? disk,
+            Func<DrainResult, int>? drainPrompt, bool abandonWithoutDrain,
+            int drainTimeoutOverrideMs, int flusherJoinTimeoutMs, bool shutdownOwnedDeadline)
         {
             if (disk == null) return null;
-            // FD-064：若用户在进入 drain 或两次重试之间已经确认跳过本轮，不再启动下一轮正常写回；
-            // 走 FD-043 的撤销内存缓冲并保留可恢复日志路径（账本由 DroppedBlocks 标脏）。
-            if (_skipStopRequested)
+            bool ExternalAbort() => _skipStopRequested || (!shutdownOwnedDeadline && _shutdownStop.IsShutdownRequested);
+            if (abandonWithoutDrain || ExternalAbort())
             {
-                LogService.DebugFile("写回 drain：用户已跳过本轮，撤销内存缓冲（保留可恢复的写回日志，落脏账本）");
-                return disk.AbandonPendingWrites("用户选择跳过本轮（撤销内存缓冲，保留可恢复的写回日志）");
+                string reason = abandonWithoutDrain
+                    ? "强制停止/启动清理：不等待写回 drain，直接撤销内存缓冲（保留可恢复的写回日志）"
+                    : _skipStopRequested ? "用户选择跳过本轮（撤销内存缓冲，保留可恢复的写回日志）"
+                    : "关机收尾中止写回（撤销内存缓冲，保留可恢复的写回日志）";
+                LogService.DebugFile($"写回 drain：{reason}");
+                return disk.AbandonPendingWrites(reason, flusherJoinTimeoutMs);
             }
-            DrainResult result = disk.DrainWrites();
+            DrainResult result = disk.DrainWrites(() => _skipStopRequested || (!shutdownOwnedDeadline && _shutdownStop.IsShutdownRequested),
+                drainTimeoutOverrideMs, flusherJoinTimeoutMs);
             while (result.Incomplete)
             {
-                if (_skipStopRequested)
+                if (result.FlushThreadStuck) break;   // 线程仍卡在源写：不撤缓冲、不释放，交回 StopCore 保留待收尾现场
+                bool skip = _skipStopRequested;
+                bool shutdownAbort = !shutdownOwnedDeadline && _shutdownStop.IsShutdownRequested;
+                if (skip || shutdownAbort)
                 {
-                    LogService.DebugFile("写回 drain：本轮写回未完成且用户已跳过，撤销剩余内存缓冲（保留可恢复的写回日志，落脏账本）");
-                    result = disk.AbandonPendingWrites("用户选择跳过本轮（撤销内存缓冲，保留可恢复的写回日志）");
+                    LogService.DebugFile(shutdownAbort
+                        ? "写回 drain：本轮因关机中止，撤销剩余内存缓冲（保留可恢复写回日志，落脏账本）"
+                        : "写回 drain：本轮写回未完成且用户已跳过，撤销剩余内存缓冲（保留可恢复的写回日志，落脏账本）");
+                    result = disk.AbandonPendingWrites(shutdownAbort
+                        ? "关机收尾中止写回（撤销内存缓冲，保留可恢复的写回日志）"
+                        : "用户选择跳过本轮（撤销内存缓冲，保留可恢复的写回日志）", flusherJoinTimeoutMs);
                     break;
                 }
                 if (drainPrompt == null)
@@ -1556,7 +1653,7 @@ namespace FlyDisk.Engine
                     LogService.DebugFile(
                         $"写回 drain 未完成（剩余 {result.RemainingBlocks} 块 / {result.RemainingBytes} 字节），" +
                         "无可交互界面，按强制停止撤销内存缓冲（非空写回日志保留待下次 T6 重放；落脏账本）");
-                    result = disk.AbandonPendingWrites("drain 超时且无界面确认");
+                    result = disk.AbandonPendingWrites("drain 超时且无界面确认", flusherJoinTimeoutMs);
                     break;
                 }
 
@@ -1565,17 +1662,20 @@ namespace FlyDisk.Engine
                 int choice = _shutdownStop.AwaitPrompt(() => drainPrompt(result), skipRequested: () => _skipStopRequested);
                 if (choice == 1)
                 {
-                    bool shutdownAbort = _shutdownStop.IsShutdownRequested;
-                    result = disk.AbandonPendingWrites(shutdownAbort
+                    bool shutdownAbort2 = !shutdownOwnedDeadline && _shutdownStop.IsShutdownRequested;
+                    bool skip2 = _skipStopRequested;
+                    result = disk.AbandonPendingWrites(shutdownAbort2
                         ? "关机收尾取消 drain 询问（撤销内存缓冲，保留可恢复的写回日志）"
-                        : "用户选择强制停止（撤销内存缓冲，保留可恢复的写回日志）");
+                        : "用户选择强制停止（撤销内存缓冲，保留可恢复的写回日志）", flusherJoinTimeoutMs);
+                    LogService.DebugFile(skip2 ? "写回 drain：跳过本轮经过确认，停止等待并保留可恢复日志" : "写回 drain：强制停止/关机，停止等待并保留可恢复日志");
                     break;
                 }
-                // 0 = 继续等待；2 = 取消停止：target 已停无法恢复，按继续等待处理，绝不悄悄丢数据
+                // 0 = 继续等待；2 = 继续等待（不丢数据）：target 已停无法恢复运行，绝不能谎称“取消停止”。
                 LogService.DebugFile(choice == 2
-                    ? "写回 drain 未完成：用户选择取消停止（保持不丢数据，继续等待下一轮）"
+                    ? "写回 drain 未完成：用户选择继续等待（不丢数据、不再显示为可取消停止）"
                     : "写回 drain 未完成：用户选择继续等待下一轮");
-                result = disk.DrainWrites();
+                result = disk.DrainWrites(() => _skipStopRequested || (!shutdownOwnedDeadline && _shutdownStop.IsShutdownRequested),
+                    drainTimeoutOverrideMs, flusherJoinTimeoutMs);
             }
             return result;
         }

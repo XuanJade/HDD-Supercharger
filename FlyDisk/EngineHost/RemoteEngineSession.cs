@@ -198,9 +198,14 @@ namespace FlyDisk.EngineIpc
                     new SessionIdRequest { SessionId = sessionId });
                 if (!env.Ok) return false;
                 bool ok = EngineHostProtocol.FromElement<bool>(env.Result);
-                _isRunning = false;
-                EngineHostClient.UnregisterProxy(sessionId, this);
-                _sessionId = null;
+                // FD-010：ok=false 说明宿主侧没有确认收尾完成（可能仍在运行/待收尾）；
+                // 不能提前把代理解绑并清空 sessionId，否则 UI 永远失去这个会话的追踪与重试入口。
+                if (ok)
+                {
+                    _isRunning = false;
+                    EngineHostClient.UnregisterProxy(sessionId, this);
+                    _sessionId = null;
+                }
                 return ok;
             }
             catch

@@ -42,6 +42,8 @@ namespace FlyDisk.Engine
         /// 只有 <see cref="GuardFrozen"/> 分支的日志才被有意作废。
         /// </summary>
         public bool JournalRecoveryPending { get; init; }
+        /// <summary>FD-010：写回搬运线程在有界 Join 内仍未退出；此轮没有撤缓冲、没有释放资源，调用方必须保留待收尾态。</summary>
+        public bool FlushThreadStuck { get; init; }
     }
 
     /// <summary>
@@ -340,7 +342,8 @@ namespace FlyDisk.Engine
         /// 单轮超时默认 60 s（可配置）/ 连续失败 3 次 ⇒ 返回 Incomplete（保留缓冲与日志，可再次调用继续等待）。
         /// 双写守卫冻结 ⇒ 放弃剩余脏块（GuardFrozen=true，不写回可能已联机的源盘）。
         /// </summary>
-        public DrainResult DrainWrites()
+        public DrainResult DrainWrites(Func<bool>? abort = null, int drainTimeoutOverrideMs = -1,
+            int flusherJoinTimeoutMs = Timeout.Infinite)
         {
             WriteBackBuffer? buffer = _writeBack;
             if (buffer == null) return new DrainResult();
@@ -348,8 +351,22 @@ namespace FlyDisk.Engine
             _flushSignal?.Set();
             if (!_flusherJoined)
             {
-                try { _flusher?.Join(); }
-                catch (Exception ex) { LogService.DebugFile($"写回线程退出等待失败（继续同步刷）：{ex.Message}"); }
+                // FD-010：Join 不再无界。线程还在源写里时绝不能撤缓冲/释放资源；只返回“线程仍卡住”的待收尾结果。
+                bool joined = true;
+                try { joined = _flusher == null || _flusher.Join(flusherJoinTimeoutMs); }
+                catch (Exception ex) { LogService.DebugFile($"写回线程退出等待失败（继续同步刷）：{ex.Message}"); joined = false; }
+                if (!joined)
+                {
+                    LogService.DebugFile(
+                        $"写回 drain：写回线程在 {flusherJoinTimeoutMs} ms 内未退出；本次不撤缓冲、不释放资源，保留待收尾");
+                    return new DrainResult
+                    {
+                        Incomplete = true,
+                        FlushThreadStuck = true,
+                        RemainingBlocks = buffer.Count,
+                        RemainingBytes = buffer.Bytes,
+                    };
+                }
                 _flusherJoined = true;
             }
             PulseSpace();
@@ -372,16 +389,30 @@ namespace FlyDisk.Engine
             int failures = 0;
             int flushed = 0;
             const int MaxConsecutiveFailures = 3;
+            int drainTimeoutMs = drainTimeoutOverrideMs >= 0 ? drainTimeoutOverrideMs : _drainTimeoutMs;
             var sw = Stopwatch.StartNew();
             while (buffer.Count > 0)
             {
-                if (sw.ElapsedMilliseconds >= _drainTimeoutMs || failures >= MaxConsecutiveFailures)
+                // FD-010：跳过本轮 / 关机信号可在单轮 drain 的批次边界打断；只返回 Incomplete，
+                // 不在这里 Drop 或 Dispose，让 DWWP 走既有 AbandonPendingWrites（保留可恢复日志）。
+                if (abort?.Invoke() == true)
+                {
+                    LogService.DebugFile($"写回 drain：收到本轮中止信号（已用 {sw.ElapsedMilliseconds} ms，剩余 {buffer.Count} 块），不丢缓冲");
+                    return new DrainResult
+                    {
+                        FlushedBlocks = flushed,
+                        Incomplete = true,
+                        RemainingBlocks = buffer.Count,
+                        RemainingBytes = buffer.Bytes,
+                    };
+                }
+                if (sw.ElapsedMilliseconds >= drainTimeoutMs || failures >= MaxConsecutiveFailures)
                 {
                     int remaining = buffer.Count;
                     long remainingBytes = buffer.Bytes;
                     LogService.DebugFile(
                         $"写回 drain 未完成（剩余 {remaining} 块 / {remainingBytes} 字节；已用 {sw.ElapsedMilliseconds} ms，" +
-                        $"限制 {_drainTimeoutMs} ms，连续失败 {failures}）");
+                        $"限制 {drainTimeoutMs} ms，连续失败 {failures}）");
                     return new DrainResult
                     {
                         FlushedBlocks = flushed,
@@ -438,8 +469,12 @@ namespace FlyDisk.Engine
 
                     failures++;
                     LogService.DebugFile($"写回 drain 第 {failures} 次失败（仍剩 {buffer.Count} 块）：{ex.Message}");
-                    long remainingMs = _drainTimeoutMs - sw.ElapsedMilliseconds;
-                    if (remainingMs > 0) Thread.Sleep((int)Math.Min(1000, remainingMs));
+                    long remainingMs = drainTimeoutMs - sw.ElapsedMilliseconds;
+                    for (long slept = 0; slept < Math.Min(1000, Math.Max(0, remainingMs)); slept += 25)
+                    {
+                        if (abort?.Invoke() == true) break;
+                        Thread.Sleep((int)Math.Min(25, Math.Min(1000, Math.Max(0, remainingMs)) - slept));
+                    }
                 }
             }
 
@@ -464,7 +499,7 @@ namespace FlyDisk.Engine
         /// FD-043：源盘 I/O 失败 / drain 超时不是放弃已确认写的理由——只撤内存缓冲并关闭日志句柄，
         /// 已验证的日志原样保留，下次启动按 T6 重放。只有双写守卫分支（<see cref="DiscardJournalOnGuardDrop"/>）可作废日志。
         /// </summary>
-        public DrainResult AbandonPendingWrites(string reason)
+        public DrainResult AbandonPendingWrites(string reason, int flusherJoinTimeoutMs = Timeout.Infinite)
         {
             WriteBackBuffer? buffer = _writeBack;
             if (buffer == null) return new DrainResult();
@@ -472,8 +507,20 @@ namespace FlyDisk.Engine
             _flushSignal?.Set();
             if (!_flusherJoined)
             {
-                try { _flusher?.Join(); }
-                catch (Exception ex) { LogService.DebugFile($"写回线程退出等待失败（继续放弃）：{ex.Message}"); }
+                bool joined = true;
+                try { joined = _flusher == null || _flusher.Join(flusherJoinTimeoutMs); }
+                catch (Exception ex) { LogService.DebugFile($"写回线程退出等待失败（继续放弃）：{ex.Message}"); joined = false; }
+                if (!joined)
+                {
+                    LogService.DebugFile($"写回 drain：写回线程在 {flusherJoinTimeoutMs} ms 内未退出；不能安全撤缓冲，保留全部待收尾块");
+                    return new DrainResult
+                    {
+                        Incomplete = true,
+                        FlushThreadStuck = true,
+                        RemainingBlocks = buffer.Count,
+                        RemainingBytes = buffer.Bytes,
+                    };
+                }
                 _flusherJoined = true;
             }
             DropAllPending(buffer, out int dropped, out long bytes);

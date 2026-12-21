@@ -96,6 +96,8 @@ namespace FlyDisk
         private StopPhase _stopPhase;
         private int _stopRound;
         private int _stopRoundCount;
+        private int _stopSessionIndex;      // FD-010：多盘停止时当前第 i 块（1 起）
+        private int _stopSessionCount;      // 本轮选中的会话总数
         private long _stopProgressStartMs;
 
         /// <summary>上一次成功读到的引擎快照：读失败时用它继续刷新，避免按钮/菜单/状态栏整块停更。</summary>
@@ -1489,15 +1491,19 @@ namespace FlyDisk
         /// <summary>W8.2-4（C-6）：停止进度文案（阶段 + 轮次；在停止线程/UI 线程都会被读，只写简单字段）。</summary>
         private string BuildStopPhaseText()
         {
-            switch (_stopPhase)
+            string phase = _stopPhase switch
             {
-                case StopPhase.LockingVolumes: return Locale.T("stop.phase.lockingVolumes");
-                case StopPhase.OffliningClone: return Locale.T("stop.phase.offliningClone");
-                case StopPhase.LoggingOut: return Locale.T("stop.phase.loggingOut");
-                case StopPhase.WaitingForIdle: return Locale.T("stop.phase.waitingForIdle");
-                case StopPhase.Draining: return Locale.T("stop.phase.draining");
-                default: return Locale.T("stop.phase.preparing");
-            }
+                StopPhase.LockingVolumes => Locale.T("stop.phase.lockingVolumes"),
+                StopPhase.OffliningClone => Locale.T("stop.phase.offliningClone"),
+                StopPhase.LoggingOut => Locale.T("stop.phase.loggingOut"),
+                StopPhase.WaitingForIdle => Locale.T("stop.phase.waitingForIdle"),
+                StopPhase.Draining => Locale.T("stop.phase.draining"),
+                _ => Locale.T("stop.phase.preparing"),
+            };
+            // FD-010：多盘停止在阶段前显示“第 i/N 块”，单盘文案保持原样。
+            return _stopSessionCount > 1 && _stopSessionIndex > 0
+                ? Locale.T("main.status.stopProgressDisk", _stopSessionIndex, _stopSessionCount, phase)
+                : phase;
         }
 
         internal enum StopSkipSessionAction { ResetEngine, RequestEngine }
@@ -1637,9 +1643,7 @@ namespace FlyDisk
                     return;
                 }
 
-                // **整批成功之后**才把会话登记进列表：失败路径不能留下半套会话。
-                _sessions.AddRange(started);
-
+                // FD-010：成功启动的会话已在 StartAllAsync 中逐块登记；这里不再重复 AddRange。
                 Log(Locale.T("main.log.multiDiskSummary", picked.Count));
             }
             finally
@@ -2150,6 +2154,9 @@ namespace FlyDisk
                 LogAutoMountResult(session.Engine, isPrimary: index == 0);
 
                 started.Add(session);
+                // FD-010：每块盘一成功就放入 _sessions，启动中即可被停止/跳过/关机追踪；
+                // 若随后预检取消或别的盘失败，StopStartedAsync 成功后逐块移除，清理失败的继续保留给用户处理。
+                if (!_sessions.Contains(session)) _sessions.Add(session);
             }
 
             return StartFailKind.None;
@@ -2189,13 +2196,24 @@ namespace FlyDisk
         {
             foreach (Session session in started)
             {
-                (bool ok, string error) = await StopEngineWithRetryAsync(session.Engine, verifyVolumes: false);
-                if (ok) continue;
+                (bool ok, string error, EngineResult? result) =
+                    await StopEngineWithRetryAsync(session.Engine, verifyVolumes: false);
+                // FD-010：启动清理也是停止路径，放弃的脏块必须经过既有 ReportDrainResult 写审计/告知，
+                // 不能因调用方只看 ok/error 而把 EngineResult.Drain 丢掉。
+                if (result?.Drain != null)
+                    ReportDrainResult(session, result.Drain, "startup-cleanup");
+                bool fullyStopped = ok && !session.Engine.IsStopping;
+                if (fullyStopped)
+                {
+                    _sessions.Remove(session);
+                    continue;
+                }
 
-                // 这块盘已经在启动流程里被脱机，停止失败时它仍是脱机的
-                // 这块盘已经在启动流程里被脱机，停止失败时它仍是脱机的
+                // 清理成功过的盘已从 _sessions 移除；停不下来的盘仍保留在 _sessions 中，
+                // 这样退出启动 pending 后它仍是可见的运行/待收尾会话，主按钮/关机仍能追踪并重试。
+                string reason = ok ? Locale.T("engine.stop.pending") : error;
                 string text = Locale.T("main.log.stopFailedWithDisk",
-                    DiskText.Full(session.Disk, forceOffline: true), error);
+                    DiskText.Full(session.Disk, forceOffline: true), reason);
                 Log(text);
                 failures.Add(text);
             }
@@ -2845,33 +2863,43 @@ namespace FlyDisk
         /// 是否跑 W8.0 的"克隆卷写空确认"。**启动失败清理传 false**：那时用户还没开始用这块盘，
         /// 清理不能被"卷上还在写"挡住（否则"全成或全不成"会退化成"停不下来"）。
         /// </param>
-        /// <returns>停下来了返回 (true, 空串)；否则 (false, 最后一次错误)</returns>
-        private async Task<(bool ok, string error)> StopEngineWithRetryAsync(IEngineSession engine,
+        /// <returns>停下来了返回 (true, 空串, 最后结果)；否则 (false, 最后一次错误, 最后结果)。FD-010：Drain 不得丢失。</returns>
+        private async Task<(bool ok, string error, EngineResult? result)> StopEngineWithRetryAsync(IEngineSession engine,
             bool verifyVolumes = true)
         {
             string error = string.Empty;
+            EngineResult? last = null;
             for (int attempt = 1; attempt <= CloneRetryStopAttempts; attempt++)
             {
                 EngineResult stopped = await Task.Run(() => engine.Stop(verifyVolumes));
-                if (stopped.Ok) return (true, string.Empty);
+                last = stopped;
+                if (stopped.Ok) return (true, string.Empty, last);
 
                 error = stopped.Message;   // 被拒（例如会话还没登出去）⇒ 等一拍再来
                 LogService.DebugFile($"停止加速第 {attempt}/{CloneRetryStopAttempts} 次失败：{error}");
                 if (attempt < CloneRetryStopAttempts) await Task.Delay(CloneRetryDelayMs);
             }
-            return (false, error);
+            return (false, error, last);
         }
 
         /// <summary>
         /// FD-068：逐个执行停止收尾。某一块盘抛异常只交给 onError 并继续其余盘；
         /// 回调本身出错也不得打断后续盘。保持当前 SynchronizationContext（UI 续体仍在 UI 线程）。
         /// </summary>
-        internal static async Task StopSessionsIsolatedAsync<T>(
+        internal static Task StopSessionsIsolatedAsync<T>(
             IReadOnlyList<T> sessions, Func<T, Task> stopOne, Action<T, Exception> onError, Func<bool>? shouldStop = null)
+            => StopSessionsIsolatedWithProgressAsync(sessions, stopOne, onError, shouldStop, onBegin: null);
+
+        /// <summary>FD-010：在 FD-068 的隔离入口上增加“第 i/N 块”的同步通知；原 4 参数入口保持原签名。</summary>
+        internal static async Task StopSessionsIsolatedWithProgressAsync<T>(
+            IReadOnlyList<T> sessions, Func<T, Task> stopOne, Action<T, Exception> onError, Func<bool>? shouldStop = null,
+            Action<int, int>? onBegin = null)
         {
-            foreach (T session in sessions)
+            for (int i = 0; i < sessions.Count; i++)
             {
                 if (shouldStop != null && shouldStop()) break;
+                T session = sessions[i];
+                try { onBegin?.Invoke(i + 1, sessions.Count); } catch { /* 进度显示不能影响停止 */ }
                 try
                 {
                     await stopOne(session);
@@ -2896,6 +2924,8 @@ namespace FlyDisk
             _stopPhase = StopPhase.LockingVolumes;
             _stopRound = 0;
             _stopRoundCount = 0;
+            _stopSessionIndex = 0;
+            _stopSessionCount = 0;
             _stopProgressStartMs = Environment.TickCount64;
             RefreshStatus();
 
@@ -2908,7 +2938,7 @@ namespace FlyDisk
 
                 // FD-068：一个盘的收尾异常只记录并提示，不能让其余盘留在加速中。
                 var sessionErrors = new List<string>();
-                await StopSessionsIsolatedAsync(_sessions.ToArray(), async session =>
+                await StopSessionsIsolatedWithProgressAsync(_sessions.ToArray(), async session =>
                 {
                     if (_shutdownClosing) return;
                     if (!session.Engine.IsRunning) return;
@@ -2982,6 +3012,12 @@ namespace FlyDisk
                                     Dialogs.Body(forcedResult.Message, Locale.T("stop.force.failed")));
                                 return;
                             }
+                            if (session.Engine.IsStopping)
+                            {
+                                Log(Locale.T("main.log.stopCleanupPending", DiskText.Full(session.Disk, forceOffline: true)));
+                                anyLeftOffline = true;
+                                return;
+                            }
                             _sessions.Remove(session);
                             ReportDrainResult(session, forcedResult.Drain);
                             Log(Locale.T("main.log.stopForced", DiskText.Full(session.Disk, forceOffline: true),
@@ -3016,6 +3052,14 @@ namespace FlyDisk
                             try { Dialogs.Notice(this, Locale.T("stop.postLogoutDirty.title"), stopped.Message); }
                             catch (Exception ex) { LogService.DebugFile($"停止后强制收尾提示失败：{ex.Message}"); }
                         }
+                    }
+                    if (session.Engine.IsStopping)
+                    {
+                        // FD-010：写回线程/在途 IO 到达硬上限仍未退出时引擎保留 _cleanupPending；
+                        // 会话不能在此时移出 _sessions 或写成“已停止”，否则用户既看不到也无法重试。
+                        Log(Locale.T("main.log.stopCleanupPending", DiskText.Full(session.Disk, forceOffline: true)));
+                        anyLeftOffline = true;
+                        return;
                     }
                     stoppedCount++;
                     _sessions.Remove(session);
@@ -3074,7 +3118,14 @@ namespace FlyDisk
                     try { diskText = DiskText.Full(session.Disk, forceOffline: true); } catch { }
                     sessionErrors.Add(diskText + "：" + ex.Message);
                     try { LogService.DebugFile($"停止加速：{diskText} 收尾异常，继续处理其余盘：{ex}"); } catch { }
-                }, () => _shutdownClosing);
+                }, () => _shutdownClosing, (index, total) =>
+                {
+                    // FD-010：进度条显示本轮第 i/N 块（onBegin 在停止回调前同步触发）。
+                    _stopSessionIndex = index;
+                    _stopSessionCount = total;
+                    _stopProgressStartMs = Environment.TickCount64;
+                    RefreshStatus();
+                });
 
                 if (sessionErrors.Count > 0 && !_shutdownClosing)
                 {
@@ -3108,6 +3159,8 @@ namespace FlyDisk
                 _stopPhase = StopPhase.LockingVolumes;
                 _stopRound = 0;
                 _stopRoundCount = 0;
+                _stopSessionIndex = 0;
+                _stopSessionCount = 0;
                 _targetOperationPending = false;
                 RefreshStatus();
             }
@@ -3172,6 +3225,11 @@ namespace FlyDisk
                 return false;
             }
 
+            if (session.Engine.IsStopping)
+            {
+                Log(Locale.T("main.log.stopCleanupPending", DiskText.Full(session.Disk, forceOffline: true)));
+                return false;
+            }
             _sessions.Remove(session);
             ReportDrainResult(session, forced.Drain);
             Log(Locale.T("main.log.stopForced", DiskText.Full(session.Disk, forceOffline: true),
@@ -3183,48 +3241,58 @@ namespace FlyDisk
         /// W8.2-6（A-4）：停止/强制停止后如果放弃了已确认写（双写冻结或 drain 超时强制停止），
         /// 主界面明确告知 + 写 state.json 审计字段（不静默丢数据）。
         /// </summary>
-        private void ReportDrainResult(Session session, DrainResult? drain)
+        /// <summary>FD-010：把 DrainResult 的审计字段写入 state 的纯逻辑（不弹窗），供启动清理/正常停止共用与单测。
+        internal static void ApplyDrainAudit(AppState state, DrainResult drain, string reason)
+        {
+            string utc = DateTime.UtcNow.ToString("O");
+            if (drain.JournalRecoveryPending && !drain.GuardFrozen)
+            {
+                state.LastJournalRecoveryBlocks = drain.DroppedBlocks;
+                state.LastJournalRecoveryBytes = drain.DroppedBytes;
+                state.LastJournalRecoveryUtc = utc;
+                state.LastJournalRecoveryReason = reason + "-journal-retained";
+                return;
+            }
+            state.LastDroppedBlocks = drain.DroppedBlocks;
+            state.LastDroppedBytes = drain.DroppedBytes;
+            state.LastDroppedUtc = utc;
+            state.LastDroppedReason = drain.GuardFrozen ? "guard-frozen" : reason;
+        }
+
+        private void ReportDrainResult(Session session, DrainResult? drain,
+            string auditReason = "drain-timeout-or-user-force")
         {
             if (drain == null || drain.DroppedBlocks <= 0) return;
             string diskText = DiskText.Full(session.Disk, forceOffline: true);
             string bytesText = ServiceConstants.FormatBytes(drain.DroppedBytes);
+            ApplyDrainAudit(_state, drain, auditReason);
+            StateService.Save(_state, out string auditError);
             if (drain.JournalRecoveryPending && !drain.GuardFrozen)
             {
-                _state.LastJournalRecoveryBlocks = drain.DroppedBlocks;
-                _state.LastJournalRecoveryBytes = drain.DroppedBytes;
-                _state.LastJournalRecoveryUtc = DateTime.UtcNow.ToString("O");
-                _state.LastJournalRecoveryReason = "drain-timeout-or-user-force-journal-retained";
-                StateService.Save(_state, out string recoveryAuditError);
                 Log(Locale.T("main.log.drainRecoveryPending", diskText, drain.DroppedBlocks, bytesText));
                 LogService.DebugFile(
                     $"写回待恢复审计：disk={diskText} retainedBlocks={drain.DroppedBlocks} retainedBytes={drain.DroppedBytes} " +
-                    $"journalRecoveryPending={drain.JournalRecoveryPending} guardFrozen={drain.GuardFrozen} utc={_state.LastJournalRecoveryUtc}" +
-                    (recoveryAuditError.Length > 0 ? $"（state.json 保存失败：{recoveryAuditError}）" : ""));
+                    $"journalRecoveryPending={drain.JournalRecoveryPending} guardFrozen={drain.GuardFrozen} utc={_state.LastJournalRecoveryUtc} " +
+                    $"reason={_state.LastJournalRecoveryReason}" +
+                    (auditError.Length > 0 ? $"（state.json 保存失败：{auditError}）" : ""));
                 if (!_shutdownClosing)
                     Dialogs.Notice(this, Locale.T("dialog.drainRecoveryPending"),
                         Locale.T("main.msg.drainRecoveryPending", diskText, drain.DroppedBlocks, bytesText,
                             Locale.T("main.msg.drainRecoveryPendingAdvice")));
                 return;
             }
-            _state.LastDroppedBlocks = drain.DroppedBlocks;
-            _state.LastDroppedBytes = drain.DroppedBytes;
-            _state.LastDroppedUtc = DateTime.UtcNow.ToString("O");
-            _state.LastDroppedReason = drain.GuardFrozen ? "guard-frozen" : "drain-timeout-or-user-force";
-            StateService.Save(_state, out string auditError);
-
-            string bytes = bytesText;
             string message = Locale.T(drain.GuardFrozen
                     ? "main.log.drainDroppedGuard" : "main.log.drainDroppedForced",
-                diskText, drain.DroppedBlocks, bytes);
+                diskText, drain.DroppedBlocks, bytesText);
             Log(message);
             LogService.DebugFile(
                 $"写回丢弃审计：disk={diskText} droppedBlocks={drain.DroppedBlocks} droppedBytes={drain.DroppedBytes} " +
-                $"guardFrozen={drain.GuardFrozen} utc={_state.LastDroppedUtc}" +
+                $"guardFrozen={drain.GuardFrozen} utc={_state.LastDroppedUtc} reason={_state.LastDroppedReason}" +
                 (auditError.Length > 0 ? $"（state.json 保存失败：{auditError}）" : ""));
             if (!_shutdownClosing)
                 Dialogs.Notice(this, Locale.T(drain.GuardFrozen
                         ? "dialog.drainDroppedGuard" : "dialog.drainDroppedForced"),
-                    Locale.T("main.msg.drainDropped", diskText, drain.DroppedBlocks, bytes,
+                    Locale.T("main.msg.drainDropped", diskText, drain.DroppedBlocks, bytesText,
                         Locale.T("main.msg.drainDroppedAdvice")));
         }
 
@@ -3757,6 +3825,10 @@ namespace FlyDisk
         /// 再把每会话的 TryStopForShutdown 放到独立任务（先置信号再取锁）；UI 线程只在总时限内
         /// 等这些任务，不会像旧同步调用那样把消息循环永远钉住。到时限仍未完成就记录并继续关机。
         /// </summary>
+        /// <summary>FD-010：TryStopForShutdown 返回成功后仍需确认引擎不再运行/待收尾，才可从 _sessions 移除。</summary>
+        internal static bool ShouldRemoveSessionAfterShutdown(bool reportedComplete, bool isRunning, bool isStopping)
+            => reportedComplete && !isRunning && !isStopping;
+
         private void StopSessionsForWindowsShutdown()
         {
             _shutdownClosing = true;
@@ -3782,20 +3854,21 @@ namespace FlyDisk
             // 所有任务一启动就各自先置引擎的关机信号（TryStopForShutdown 的第一步），
             // 因此正常 Stop 的 drain 询问 / 在途等待能在 UI 线程等待期间被唤醒。
             bool allCompleted = Task.WaitAll(tasks, ShutdownStopWaitMs);
-            if (allCompleted)
+            // FD-010：按结果逐会话清状态。返回 false、超时未完成、或 IsRunning/IsStopping 仍未退场的
+            // 会话必须继续留在 _sessions 中，不能无条件 Clear 后把它们当成已正常停止。
+            int removed = 0, kept = 0;
+            for (int i = 0; i < sessions.Length; i++)
             {
-                int clean = tasks.Count(t => t.Status == TaskStatus.RanToCompletion && t.Result);
-                if (clean != tasks.Length)
-                    LogService.DebugFile($"Windows 关机：{tasks.Length - clean} 个会话的收尾未完整报告完成（详见引擎日志），按关机继续退出");
+                bool reported = tasks[i].Status == TaskStatus.RanToCompletion && tasks[i].Result;
+                bool canForget = ShouldRemoveSessionAfterShutdown(reported,
+                    sessions[i].Engine.IsRunning, sessions[i].Engine.IsStopping);
+                if (canForget && _sessions.Remove(sessions[i])) removed++;
+                else kept++;
             }
-            else
-            {
-                LogService.DebugFile($"Windows 关机：等待 {ShutdownStopWaitMs} ms 后仍有 " +
-                    $"{tasks.Count(t => !t.IsCompleted)} 个会话停止收尾未完成；关机信号已发出，继续关机而不无限等待");
-            }
-            _sessions.Clear();
+            if (!allCompleted || kept > 0)
+                LogService.DebugFile($"Windows 关机：{removed} 个会话已确认收尾并移出跟踪，{kept} 个仍运行/待收尾/未完成而保留状态；" +
+                    $"allCompleted={allCompleted}，详见引擎日志；按关机流程继续退出而不无限等待");
         }
-
         /// <summary>
         /// 隐藏/最小化时停掉 UI 轮询定时器，恢复显示后继续；加速逻辑仍由引擎自己的线程负责。
         /// 退出关闭时 _timersStoppedForExit 置位，防止 VisibleChanged 又把它启动回来。
