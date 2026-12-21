@@ -2011,7 +2011,10 @@ namespace FlyDisk.Engine
             {
                 LogService.DebugFile(
                     $"SSD 二级缓存账本提交失败（本次运行不会被下次开机认可，缓存数据本身不受影响）：{ex.Message}");
-                if (_log != null && _log.Faulted) MarkLogFault(ex);
+                // FD-099：补救分支可能已把 _log 置 null 或未置 Faulted（例如 log-reset 阶段抛错），
+                // 不能再用 "_log != null && _log.Faulted" 作为唯一条件。提交失败即按元数据日志故障处理：
+                // 停用 L2 并旋转容器戳，让下次启动明确要求校验/清空，而不是只靠间接代次不符。
+                MarkLogFault(ex);
             }
         }
 
