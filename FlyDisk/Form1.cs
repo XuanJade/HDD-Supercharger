@@ -2355,15 +2355,22 @@ namespace FlyDisk
         {
             if (config.EnableSsdCache) return true;   // 本次用 L2，账本归引擎自己管
 
-            List<L2CacheInfo> owned = new();
+            string ownerText = DiskText.Full(target);
+            List<L2CacheInfo> owned;
             try
             {
                 owned = SsdCacheService.FindCacheDirectoriesForDisk(
                     _config, BlockSourceInfo.FromDisk(target, target.IsOnline));
             }
-            catch
+            catch (Exception ex)
             {
-                return true;   // 看一眼失败一律当作"没有可用的 L2"，不拦启动
+                // FD-086：只 L1 时旧账本的失效是安全动作。连“有没有旧账本”都查不出来时不能当作没有：
+                // 无法证明继续 L1 不会留下会被下次误信的陈旧账本 ⇒ fail-closed 中止启动。
+                LogService.DebugFile($"仅 L1 启动前扫描 {ownerText} 的 L2 账本失败（按 fail-closed 中止）：{ex.Message}");
+                Log(Locale.T("main.log.l2UnusedLedgerScanFailed", ownerText, ex.Message));
+                Dialogs.Fail(this, Locale.T("dialog.l2UnusedLedger"),
+                    Locale.T("main.msg.l2UnusedLedgerScanFailed", ownerText, ex.Message));
+                return false;
             }
 
             if (owned.Count == 0) return true;
@@ -2379,7 +2386,7 @@ namespace FlyDisk
             }
 
             int unusedChoice = Dialogs.Choose(this, Locale.T("dialog.l2UnusedLedger"),
-                Locale.T("main.msg.l2UnusedLedger", DiskText.Full(target)),
+                Locale.T("main.msg.l2UnusedLedger", ownerText),
                 Locale.T("l2.choose.continue"), Locale.T("l2.choose.abort"));
 
             if (unusedChoice != 0)
@@ -2388,15 +2395,36 @@ namespace FlyDisk
                 return false;
             }
 
-            // 让账本失效：只改容器头的身份戳，索引原样不动 ⇒ 下次启用 L2 时判"需要校验"。
-            // 同一块盘理论上只有一份新结构目录；逐份处理以防历史残留。
-            bool invalidated = false;
+            // 让账本失效：只改索引头状态/戳，索引正文原样不动 ⇒ 下次启用 L2 时判"需要校验"。
+            // FD-086：失效是安全动作，必须每一份都成功才能放行；逐份处理以防历史残留。
+            List<string> failures;
+            if (!TryInvalidateAllUnusedLedgers(trusted, out failures))
+            {
+                string paths = string.Join(Environment.NewLine, failures);
+                Log(Locale.T("main.log.l2UnusedLedgerInvalidateFailed", failures.Count, paths));
+                LogService.DebugFile(
+                    $"仅 L1 启动前 {failures.Count}/{trusted.Count} 份旧 L2 账本标记失效失败（按 fail-closed 中止）：{paths}");
+                Dialogs.Fail(this, Locale.T("dialog.l2UnusedLedger"),
+                    Locale.T("main.msg.l2UnusedLedgerInvalidateFailed", ownerText, paths));
+                return false;
+            }
+            Log(Locale.T("main.log.l2UnusedLedgerInvalidated"));
+            return true;
+        }
+
+        /// <summary>
+        /// FD-086：把本次仅 L1 需要作废的旧 L2 账本逐份失效；逐盘看返回值而不是“有任意一份成功”。
+        /// 返回 false 时 failures 列出未能标记的目录（调用方必须 fail-closed 中止启动）。
+        /// </summary>
+        internal static bool TryInvalidateAllUnusedLedgers(IReadOnlyList<L2CacheInfo> trusted, out List<string> failures)
+        {
+            failures = new List<string>();
+            if (trusted == null) return true;
             foreach (L2CacheInfo cache in trusted)
             {
-                if (SsdCacheService.InvalidateLedgerAt(cache.Directory)) invalidated = true;
+                if (!SsdCacheService.InvalidateLedgerAt(cache.Directory)) failures.Add(cache.Directory);
             }
-            if (invalidated) Log(Locale.T("main.log.l2UnusedLedgerInvalidated"));
-            return true;
+            return failures.Count == 0;
         }
 
         /// <summary>
