@@ -654,7 +654,7 @@
     <li><strong>L2 所在卷</strong>：要把 L2 缓存文件放到哪个快盘，会实际占用你所选卷的部分空间，所选卷越快加速效果越好。</li>
     <li><strong>上限</strong>：这个 L2 缓存文件最多可以扩展到多大，占用多大快盘空间。</li>
     <li><strong>实占</strong>：这个 L2 缓存文件目前占用了多少空间。</li>
-    <li><strong>启用</strong>：临时关闭这块盘的 L2（只跑 L1）。缓存文件会保留；若账本仍有效，下次启动这块盘时会先询问（继续会把它标记为待校验）；已经失效的账本不会再提示。重新启用时可能需要校验。</li>
+    <li><strong>启用</strong>：临时关闭这块盘的 L2。缓存文件会保留；L1 默认关闭，只有已启用 L1 时才仍有 L1 读缓存；若 L1 也未启用，启动前会明确提示“无读缓存（直通）”并要求确认。若账本仍有效，下次启动这块盘时会先询问（继续会把它标记为待校验）；已经失效的账本不会再提示。重新启用时可能需要校验。</li>
     <li><strong>已初始化</strong>（缓存文件已建立）的行，<strong>要加速的盘</strong>与 <strong>L2 所在卷</strong>会显示为文字、不能修改；需要改的话先「清空缓存内容」或删除该行。</li>
     <li><strong>状态</strong>：指示出这个 L2 缓存文件是否能够正常运行；「待校验」表示账本已失效，下次启用需要校验。</li>
     <li><strong>索引内存预算</strong>：启动前会按“槽数 × 58 B + ghost × 40 B”估算常驻内存；超过物理内存的 10% 会拒绝启动，并提示你把块大小调大或降低 L2 上限。这是为了避免极端配置在启动时分配几十 GB 数组。</li>
@@ -1097,7 +1097,7 @@
     <li><strong>L2 volume</strong>: which fast disk to place the L2 cache file on. It actually occupies part of the selected volume; the faster the volume, the better the acceleration.</li>
     <li><strong>Limit</strong>: the maximum size this L2 cache file may grow to, i.e. how much space it may occupy on the fast disk.</li>
     <li><strong>Used</strong>: how much space this L2 cache file currently occupies.</li>
-    <li><strong>On</strong>: temporarily turn L2 off for this disk (L1 only). The cache file is kept; if the ledger is still valid, starting this disk asks first (continuing marks it as needing verification), while an already-invalid ledger is not prompted again. Re-enabling may require verification.</li>
+    <li><strong>On</strong>: temporarily turn L2 off for this disk. The cache file is kept; L1 is off by default, so an L1 read cache remains only if L1 was enabled. If L1 is also off, startup explicitly warns “no read cache (passthrough)” and asks for confirmation. If the ledger is still valid, starting this disk asks first (continuing marks it as needing verification), while an already-invalid ledger is not prompted again. Re-enabling may require verification.</li>
     <li>Once a cache is <strong>initialized</strong> (the cache file has been created), <strong>Disk to accelerate</strong> and <strong>L2 volume</strong> are shown as plain text and cannot be changed; to change them, clear the cache content first or delete the row.</li>
     <li><strong>Status</strong>: indicates whether this L2 cache file can work normally; "Needs verification" means the ledger is already invalid and must be verified before L2 is enabled again.</li>
     <li><strong>Index memory budget</strong>: before startup the program estimates resident memory as "slots × 58 B + ghost × 40 B"; above 10% of physical RAM it refuses to start and suggests a larger block size or a lower L2 limit. This prevents extreme configurations from allocating tens of GB of arrays at startup.</li>

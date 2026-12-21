@@ -132,7 +132,7 @@ For the lite package, install the runtime from Microsoft's official page: [dotne
 1. Open [Releases](https://github.com/XuanJade/HDD-Supercharger/releases) and download the package you chose above.
 2. Extract it anywhere and run `FlyDisk.exe` **as administrator**.
 3. Click **Start acceleration**, select the HDD and confirm the occupancy/risk prompts.
-4. Optionally add an **L2 cache** on an SSD; L1 works without it.
+4. Optionally add an **L2 cache** on an SSD. The L1 memory cache is off by default; if neither L1 nor a usable L2 is enabled, startup explicitly warns and asks you to confirm a passthrough start with no read cache.
 5. When the button reads **Stop acceleration**, open This PC and confirm the original drive letters are back.
 6. To stop, click **Stop acceleration**. If files on the disk are still open, FlyDisk refuses to stop and lists the holders; close them, or force stop (which discards unflushed writes and marks the ledger dirty).
 7. Disks using L2 stay offline after stopping **by design**; use the **Re-online disks** page, or enable auto-reonline after stop.

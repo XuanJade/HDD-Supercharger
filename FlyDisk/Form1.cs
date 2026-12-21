@@ -1070,7 +1070,9 @@ namespace FlyDisk
                 SetForeColorIfChanged(card.Temperature, ThemeManager.Palette.TextSecondary);
             }
 
-            SetTextIfChanged(card.Mode, Locale.T("home.card.mode") + " " + BuildModeText(stats));
+            // FD-014：模式与读缓存生效状态分开显示（写回模式不等于读缓存；L1 关闭时不能只写“安全/极速”）。
+            string readCacheText = ReadCacheStatus.DescribeStats(stats);
+            SetTextIfChanged(card.Mode, Locale.T("home.card.mode") + " " + BuildModeText(stats) + " · " + readCacheText);
 
             bool guard = stats?.SourceGuardFaulted == true;
             bool workerFault = stats?.ParallelWorkersFaulted == true;
@@ -1803,8 +1805,8 @@ namespace FlyDisk
             public required PhysicalDiskInfo Disk { get; init; }
             public required int Index { get; init; }
             public required DiskConfig Config { get; init; }
-            public required bool AllowOnlineLedger { get; init; }
-            public required bool LedgerTrustConfirmed { get; init; }
+            public bool AllowOnlineLedger { get; set; }
+            public bool LedgerTrustConfirmed { get; set; }
         }
 
         /// <summary>
@@ -2079,27 +2081,59 @@ namespace FlyDisk
         private StartFailKind PrepareStarts(IReadOnlyList<PhysicalDiskInfo> picked, List<PreparedStart> prepared,
             List<string> failures)
         {
+            // FD-014：先为所有选中盘完成配置派生（ResolveL2 后才知道“有效 L2”），再做一次只读判断/确认，
+            // 这一步先于任何 Journal/L2 预检与 L2Verify，因此用户取消时不会已有盘因校验被脱机。
             for (int index = 0; index < picked.Count; index++)
             {
                 PhysicalDiskInfo disk = picked[index];
                 try
                 {
                     DiskConfig config = BuildSessionConfig(disk, index);
-                    if (!JournalUi.PrepareBeforeStart(this, config, disk, Log))
+                    prepared.Add(new PreparedStart { Disk = disk, Index = index, Config = config });
+                }
+                catch (Exception ex)
+                {
+                    Log(Locale.T("main.log.startFailed", ex.Message));
+                    failures.Add(Locale.T("main.log.startAttemptFailed", DiskText.Full(disk), ex.Message));
+                    return StartFailKind.Other;
+                }
+            }
+
+            List<PreparedStart> noReadCache = prepared.Where(p =>
+                ReadCacheStatus.NeedsNoReadCacheConfirmation(p.Config.EnableMemoryCache, p.Config.EnableSsdCache)).ToList();
+            if (noReadCache.Count > 0)
+            {
+                string disks = string.Join(Environment.NewLine, noReadCache.Select(p => DiskText.Full(p.Disk)));
+                int choice = Dialogs.Choose(this, Locale.T("dialog.noReadCache.title"),
+                    Locale.T("main.msg.noReadCache", disks),
+                    Locale.T("readcache.choose.continue"), Locale.T("readcache.choose.cancel"));
+                if (choice != 0)
+                {
+                    Log(Locale.T("main.log.noReadCacheCancelled", disks));
+                    return StartFailKind.Cancelled;
+                }
+                Log(Locale.T("main.log.noReadCacheConfirmed", disks));
+                LogService.DebugFile($"FD-014 用户确认以无读缓存直通模式启动：{disks.Replace(Environment.NewLine, "; ")}");
+            }
+
+            // 全部盘均已拍板（日志 T6/L2 可信/校验/清空/缩放/容量）才返回计划；此阶段绝不调用 StartTargetCore。
+            foreach (PreparedStart plan in prepared)
+            {
+                PhysicalDiskInfo disk = plan.Disk;
+                try
+                {
+                    if (!JournalUi.PrepareBeforeStart(this, plan.Config, disk, Log))
                     {
                         Log(Locale.T("main.log.startCancelledAtJournal", DiskText.Full(disk)));
                         return StartFailKind.Cancelled;
                     }
-                    if (!RunL2Preflight(config, disk, out bool allowOnlineLedger, out bool ledgerTrustConfirmed))
+                    if (!RunL2Preflight(plan.Config, disk, out bool allowOnlineLedger, out bool ledgerTrustConfirmed))
                     {
                         Log(Locale.T("main.log.startCancelledAtL2", DiskText.Full(disk)));
                         return StartFailKind.Cancelled;
                     }
-                    prepared.Add(new PreparedStart
-                    {
-                        Disk = disk, Index = index, Config = config,
-                        AllowOnlineLedger = allowOnlineLedger, LedgerTrustConfirmed = ledgerTrustConfirmed,
-                    });
+                    plan.AllowOnlineLedger = allowOnlineLedger;
+                    plan.LedgerTrustConfirmed = ledgerTrustConfirmed;
                 }
                 catch (Exception ex)
                 {
@@ -3583,6 +3617,9 @@ namespace FlyDisk
             // 再往后拼 Preheat/待写回 会把已不存在的状态挂在「未加速」后面（§27 观察）。
             if (safe + speed + speedProtected == 0) return Locale.T("mode.status.none");
             string text = Locale.T("mode.status.running3", safe, speed, speedProtected);
+            // FD-014：状态栏始终带出每盘实际读缓存状态；多盘混合时分别列出，不让写模式掩盖“无读缓存”。
+            var readConfigs = _sessions.Select(s => (s.Config.EnableMemoryCache, s.Config.EnableSsdCache)).ToList();
+            text += Locale.T("mode.status.readCache", ReadCacheStatus.DescribeConfigurations(readConfigs));
 
             CacheStats? stats = _lastStats;
             if (stats?.PreheatActive == true && stats.PreheatTotalBlocks > 0)
