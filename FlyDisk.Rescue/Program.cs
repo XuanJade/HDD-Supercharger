@@ -195,6 +195,15 @@ namespace FlyDisk.Rescue
                   "FD-022/FD-126 guard probes process, Global mutex, service and EngineHost pipe");
             RescueGuardReport guardReport = RescueGuard.Inspect();
             Check(!guardReport.Safe || !guardReport.Unknown, "FD-022/FD-126 guard inspect never treats unknown as safe");
+            RescueDisk MakeSelftestDisk(int n, string sn) => new RescueDisk { Number = n, VendorId = "V", ProductId = "P", SerialNumber = sn, OnlineKnown = true, IsOnline = false };
+                        RescueDisk original7 = MakeSelftestDisk(7, "FD118-SN");
+                        RescueDisk clone9 = MakeSelftestDisk(9, "FD118-SN");
+                        RescueDisk clone10 = MakeSelftestDisk(10, "FD118-SN");
+                        Check(ReferenceEquals(SelectRestoreTarget(new List<RescueDisk> { original7 }, original7, out _), original7), "FD-118 同身份唯一候选按原盘返回");
+                        Check(SelectRestoreTarget(new List<RescueDisk> { clone9, original7 }, original7, out _)?.Number == 7, "FD-118 同身份源盘+克隆盘并存时选原盘号，不取 FirstOrDefault(9)");
+                        Check(SelectRestoreTarget(new List<RescueDisk> { clone9, clone10 }, original7, out string ambiguousIssue) == null && ambiguousIssue.Contains("不能唯一"), "FD-118 同身份多候选且无原盘号唯一命中 → 拒绝联机（fail-closed）");
+                        Check(SelectRestoreTarget(new List<RescueDisk>(), original7, out string missingIssue) == null && missingIssue.Contains("未找到"), "FD-118 清理后无同身份盘 → 不联机并报告未找到");
+            
             Check(IscsiRescue.IsKnownTargetName(iqn, iqn), "IQN base match");
             Check(IscsiRescue.IsKnownTargetName(iqn + "-2", iqn), "IQN -2 match");
             Check(IscsiRescue.IsKnownTargetName(iqn + "-3", iqn), "IQN -3 match");
@@ -695,19 +704,33 @@ namespace FlyDisk.Rescue
             bool failed = false;
             if (offlineTargets.Count > 0)
             {
-                disks = RescueDiskAccess.Enumerate();
+                // FD-118：iSCSI 设备移除是异步的，且源盘与同名同序列号的克隆盘身份完全相同。
+                // 清理后先等会话/同身份多余盘退出，再按原盘号+身份唯一匹配，不再 blindly FirstOrDefault。
+                string settleError = WaitForRestoreTargetsSettled(settings.TargetIqn, offlineTargets, out List<RescueDisk> settledDisks);
+                if (settleError.Length > 0)
+                {
+                    Console.Error.WriteLine($"! {settleError}；未执行联机。");
+                    RescueLog.Write($"restore: settle check failed: {settleError}");
+                    return 1;
+                }
                 foreach (RescueDisk target in offlineTargets)
                 {
-                    RescueDisk? current = disks.FirstOrDefault(d => d.Identity == target.Identity);
+                    RescueDisk? current = SelectRestoreTarget(settledDisks, target, out string selectionIssue);
                     if (current == null)
                     {
-                        Console.WriteLine($"! 目标盘 {target.Identity} 在清理后未找到，跳过联机。");
+                        Console.WriteLine($"! {selectionIssue}");
                         failed = true;
                         continue;
                     }
-                    if (current.OnlineKnown && current.IsOnline)
+                    if (!current.OnlineKnown)
                     {
-                        Console.WriteLine($"磁盘 {current.Number} 已在线，跳过联机。");
+                        Console.WriteLine($"! 磁盘 {current.Number} 的在线状态未知，跳过联机（与 --online 同一 fail-closed 口径）。");
+                        failed = true;
+                        continue;
+                    }
+                    if (current.IsOnline)
+                    {
+                        Console.WriteLine($"磁盘 {current.Number} 已在线（已按原盘号+身份复核），无需联机。");
                         continue;
                     }
                     if (IsProtectedSystemOrProgramDisk(current.Number))
@@ -744,6 +767,55 @@ namespace FlyDisk.Rescue
             return failed ? 1 : 0;
         }
 
+        /// <summary>FD-118：清理后等待 iSCSI 异步移除完成，并要求每个待联机目标按身份只剩唯一候选（或原盘号唯一命中）。</summary>
+        private static string WaitForRestoreTargetsSettled(string iqn, List<RescueDisk> offlineTargets, out List<RescueDisk> settledDisks)
+        {
+            var sw = Stopwatch.StartNew();
+            settledDisks = new List<RescueDisk>();
+            string lastProblem = "等待 iSCSI 残留/克隆盘退出超时";
+            while (sw.ElapsedMilliseconds < 10000)
+            {
+                List<RescueIscsiSession> remaining = IscsiRescue.EnumerateMatchingSessions(iqn, out string enumError);
+                if (enumError.Length > 0) return "清理后会话枚举失败：" + enumError;
+                settledDisks = RescueDiskAccess.Enumerate();
+                if (remaining.Count == 0)
+                {
+                    bool everyTargetResolvable = true;
+                    foreach (RescueDisk target in offlineTargets)
+                    {
+                        RescueDisk? match = SelectRestoreTarget(settledDisks, target, out string issue);
+                        if (match == null) { everyTargetResolvable = false; lastProblem = issue; break; }
+                    }
+                    if (everyTargetResolvable) return string.Empty;
+                }
+                else
+                {
+                    lastProblem = $"仍有 {remaining.Count} 条 FlyDisk iSCSI 残留会话未退出";
+                }
+                Thread.Sleep(250);
+            }
+            return lastProblem + $"（已等待 {sw.ElapsedMilliseconds} ms）";
+        }
+
+        /// <summary>
+        /// FD-118：按身份选盘不再取第一块。身份相同者可能同时有源盘与 iSCSI 克隆盘；
+        /// 同身份多候选时只接受**原盘号相同**的那块，仍不唯一则返回 null 让调用方 fail-closed。
+        /// </summary>
+        private static RescueDisk? SelectRestoreTarget(List<RescueDisk> disks, RescueDisk original, out string issue)
+        {
+            issue = string.Empty;
+            List<RescueDisk> sameIdentity = disks.Where(d => d.Identity.Length > 0 && d.Identity == original.Identity).ToList();
+            if (sameIdentity.Count == 0)
+            {
+                issue = $"目标盘 {original.Identity} 在清理后未找到";
+                return null;
+            }
+            if (sameIdentity.Count == 1) return sameIdentity[0];
+            List<RescueDisk> sameNumber = sameIdentity.Where(d => d.Number == original.Number).ToList();
+            if (sameNumber.Count == 1) return sameNumber[0];
+            issue = $"同身份 {original.Identity} 有 {sameIdentity.Count} 块盘（盘号 {string.Join(",", sameIdentity.Select(d => d.Number))}），不能唯一确定原盘号 {original.Number}，拒绝联机";
+            return null;
+        }
         private static int CmdCleanup(bool assumeYes)
         {
             if (!EnsureNoFlyDiskRunning()) return 3;
