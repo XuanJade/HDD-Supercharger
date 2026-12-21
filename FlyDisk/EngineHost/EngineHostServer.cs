@@ -293,6 +293,14 @@ namespace FlyDisk.EngineIpc
                             ?? throw new InvalidOperationException("invalid startSession payload");
                         if (string.IsNullOrWhiteSpace(req.SessionId))
                             req.SessionId = Guid.NewGuid().ToString("N");
+                        bool duplicateId;
+                        lock (_gate) duplicateId = _sessions.ContainsKey(req.SessionId);
+                        if (duplicateId)
+                        {
+                            await conn.SendErrorAsync(env.Id, new EngineHostException(
+                                "duplicate session id: " + req.SessionId, "DuplicateSessionId")).ConfigureAwait(false);
+                            return;
+                        }
                         DiskConfig config = req.Config.ToDiskConfig();
                         PhysicalDiskInfo disk = req.Disk.ToPhysicalDiskInfo();
                         if (!string.IsNullOrWhiteSpace(config.Language))
@@ -316,11 +324,19 @@ namespace FlyDisk.EngineIpc
 
                         if (result.Ok)
                         {
+                            bool conflict = false;
                             lock (_gate)
                             {
-                                if (_sessions.ContainsKey(req.SessionId))
-                                    _sessions.Remove(req.SessionId);
-                                _sessions[req.SessionId] = hostSession;
+                                if (_sessions.ContainsKey(req.SessionId)) conflict = true;
+                                else _sessions[req.SessionId] = hostSession;
+                            }
+                            if (conflict)
+                            {
+                                // FD-020：并发的同 SessionId 启动只能有一个生效，后到者回滚自己已启动的引擎并报错。
+                                try { engine.Stop(verifyVolumes: false); } catch { }
+                                await conn.SendErrorAsync(env.Id, new EngineHostException(
+                                    "duplicate session id: " + req.SessionId, "DuplicateSessionId")).ConfigureAwait(false);
+                                return;
                             }
                         }
 
@@ -340,12 +356,9 @@ namespace FlyDisk.EngineIpc
                         HostSession? session = FindSession(req.SessionId);
                         if (session == null)
                         {
-                            var success = new SessionCommandResponse
-                            {
-                                Result = EngineResultWire.From(EngineResult.Success),
-                                State = null,
-                            };
-                            await conn.SendResponseAsync(env.Id, EngineHostProtocol.ToElement(success)).ConfigureAwait(false);
+                            // FD-020：未知会话不得伪装成功（否则 UI 会清掉 sessionId，假称已停止）。
+                            await conn.SendErrorAsync(env.Id, new EngineHostException(
+                                "unknown session: " + req.SessionId, "UnknownSession")).ConfigureAwait(false);
                             return;
                         }
 
@@ -386,12 +399,8 @@ namespace FlyDisk.EngineIpc
                         HostSession? session = FindSession(req.SessionId);
                         if (session == null)
                         {
-                            var none = new SessionCommandResponse
-                            {
-                                Result = EngineResultWire.From(EngineResult.Success),
-                                State = null,
-                            };
-                            await conn.SendResponseAsync(env.Id, EngineHostProtocol.ToElement(none)).ConfigureAwait(false);
+                            await conn.SendErrorAsync(env.Id, new EngineHostException(
+                                "unknown session: " + req.SessionId, "UnknownSession")).ConfigureAwait(false);
                             return;
                         }
 
@@ -501,7 +510,7 @@ namespace FlyDisk.EngineIpc
                         SessionIdRequest req = EngineHostProtocol.FromElement<SessionIdRequest>(env.Payload)
                             ?? throw new InvalidOperationException("invalid tryStopForShutdown payload");
                         HostSession? session = FindSession(req.SessionId);
-                        bool ok = true;
+                        bool ok = false; // FD-020：未知会话按未确认收尾返回 false，不能当成已停
                         if (session != null)
                         {
                             try { ok = session.Engine.TryStopForShutdown(); }
@@ -698,20 +707,21 @@ namespace FlyDisk.EngineIpc
                 }
                 if (tcs != null)
                 {
-                    int choice = response?.Choice ?? 1;
-                    if (choice < 0 || choice > 2) choice = 1;
+                    // FD-020：缺失/非法 choice 一律按继续等待（0），禁止静默强制丢写。
+                    int choice = response?.Choice ?? 0;
+                    if (choice < 0 || choice > 2) choice = 0;
                     tcs.TrySetResult(choice);
                 }
             }
 
             public async Task<int> RequestDrainPromptAsync(DrainResult result, string sessionId)
             {
-                if (_closed) return 1;
+                if (_closed) return 0;
                 long id = Interlocked.Increment(ref _nextPromptId);
                 var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
                 lock (_gate)
                 {
-                    if (_closed) return 1;
+                    if (_closed) return 0;
                     _pendingPrompts[id] = tcs;
                 }
 
@@ -727,11 +737,12 @@ namespace FlyDisk.EngineIpc
                 if (!sent)
                 {
                     lock (_gate) _pendingPrompts.Remove(id);
-                    return 1;
+                    return 0;
                 }
 
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                using var reg = timeout.Token.Register(() => tcs.TrySetResult(1));
+                // FD-020：30 秒无应答不再等同“强制停止”；默认继续等待由 TargetService 再发提示。
+                using var reg = timeout.Token.Register(() => tcs.TrySetResult(0));
                 int choice = await tcs.Task.ConfigureAwait(false);
                 lock (_gate) _pendingPrompts.Remove(id);
                 return choice;
@@ -776,6 +787,11 @@ namespace FlyDisk.EngineIpc
                 {
                     env.ErrorKind = "IscsiAutoLoginException";
                 }
+                else if (ex is EngineHostException hostEx && !string.IsNullOrEmpty(hostEx.ErrorKind))
+                {
+                    // FD-020：保留 UnknownSession / DuplicateSessionId 等明确错误类型，供远端识别。
+                    env.ErrorKind = hostEx.ErrorKind;
+                }
                 else
                 {
                     env.ErrorKind = "Exception";
@@ -814,7 +830,7 @@ namespace FlyDisk.EngineIpc
                 lock (_gate)
                 {
                     foreach (TaskCompletionSource<int> tcs in _pendingPrompts.Values)
-                        tcs.TrySetResult(1);
+                        tcs.TrySetResult(0);
                     _pendingPrompts.Clear();
                 }
                 try { _reader.Dispose(); } catch { }

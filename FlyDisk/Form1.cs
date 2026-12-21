@@ -102,6 +102,8 @@ namespace FlyDisk
 
         /// <summary>上一次成功读到的引擎快照：读失败时用它继续刷新，避免按钮/菜单/状态栏整块停更。</summary>
         private CacheStats? _lastStats;
+        /// <summary>FD-020：后台快照请求单飞标志（1=正在取，0=空闲），避免每秒心跳在 UI 线程等 EngineHost RPC。</summary>
+        private int _snapshotRefreshBusy;
 
         /// <summary>**任意**会话正在运行</summary>
         private bool IsAnyTargetRunning => _sessions.Exists(s => s.Engine.IsRunning);
@@ -3454,19 +3456,38 @@ namespace FlyDisk
         /// </summary>
         private void RefreshStatus()
         {
-            CacheStats? stats;
-            try
-            {
-                stats = PrimarySession?.Engine.CreateSnapshot();
-                if (stats != null) _lastStats = stats;
-            }
-            catch
-            {
-                // 读快照失败：用上一次成功的快照继续刷新（否则按钮文案、菜单置灰、多盘计数会整块停更）。
-                // 连一次都没成功过就保持 null —— 下面仍用聚合判据刷按钮与菜单，状态栏保持不动。
-                stats = _lastStats;
-            }
+            // FD-020：状态快照在后台线程取，UI 线程只渲染最近一次成功结果；宿主失联时也不会卡住心跳。
+            KickBackgroundSnapshotRefresh();
+            RefreshStatusView(_lastStats);
+        }
 
+        private void KickBackgroundSnapshotRefresh()
+        {
+            if (Interlocked.CompareExchange(ref _snapshotRefreshBusy, 1, 0) != 0) return;
+            IEngineSession? engine = PrimarySession?.Engine;
+            if (engine == null) { Volatile.Write(ref _snapshotRefreshBusy, 0); return; }
+            Task.Run(() =>
+            {
+                CacheStats? next = null;
+                try { next = engine.CreateSnapshot(); }
+                catch { }
+                if (next == null) { Volatile.Write(ref _snapshotRefreshBusy, 0); return; }
+                try
+                {
+                    if (IsDisposed || !IsHandleCreated) { Volatile.Write(ref _snapshotRefreshBusy, 0); return; }
+                    BeginInvoke(new Action(() =>
+                    {
+                        _lastStats = next;
+                        Volatile.Write(ref _snapshotRefreshBusy, 0);
+                        if (!_timersStoppedForExit && !IsDisposed && IsHandleCreated) RefreshStatusView(_lastStats);
+                    }));
+                }
+                catch { Volatile.Write(ref _snapshotRefreshBusy, 0); }
+            });
+        }
+
+        private void RefreshStatusView(CacheStats? stats)
+        {
             // 主页右列：硬盘状态卡片（需求 4：温度 / 状态 / 模式 / 命中 / 读速）
             UpdateSessionCards(stats);
 

@@ -148,7 +148,7 @@ namespace FlyDisk.EngineIpc
             RemoteEngineSession? proxy = FindProxy(sessionId);
             if (proxy == null) return 1;
             try { return proxy.InvokeDrainPrompt(result); }
-            catch { return 1; }
+            catch { return 0; }
         }
 
         private static void DispatchEvent(HostEventPayload payload)
@@ -552,7 +552,8 @@ namespace FlyDisk.EngineIpc
 
         private async Task HandlePromptAsync(IpcEnvelope env)
         {
-            int choice = 1;
+            // FD-020：断连/无法询问时默认“继续等待”，不再把 30 秒无响应等同强制丢写。
+            int choice = 0;
             try
             {
                 PromptPayload? prompt = EngineHostProtocol.FromElement<PromptPayload>(env.Payload);
@@ -561,7 +562,7 @@ namespace FlyDisk.EngineIpc
             }
             catch
             {
-                choice = 1;
+                choice = 0;
             }
 
             try

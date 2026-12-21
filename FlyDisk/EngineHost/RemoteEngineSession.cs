@@ -141,7 +141,7 @@ namespace FlyDisk.EngineIpc
                     VerifyVolumes = verifyVolumes,
                     Interactive = drainPrompt != null,
                 };
-                IpcEnvelope env = EngineHostClient.RequestSync("stopSession", request);
+                IpcEnvelope env = EngineHostClient.RequestSync("stopSession", request, allowStartHost: false);
                 if (!env.Ok) ThrowFromEnvelope(env);
                 SessionCommandResponse? response = EngineHostProtocol.FromElement<SessionCommandResponse>(env.Result);
                 if (response == null) throw new EngineHostException("invalid stopSession response");
@@ -173,7 +173,7 @@ namespace FlyDisk.EngineIpc
                 return EngineResult.Success;
             }
 
-            IpcEnvelope env = EngineHostClient.RequestSync("forceStopSession", new SessionIdRequest { SessionId = sessionId });
+            IpcEnvelope env = EngineHostClient.RequestSync("forceStopSession", new SessionIdRequest { SessionId = sessionId }, allowStartHost: false);
             if (!env.Ok) ThrowFromEnvelope(env);
             SessionCommandResponse? response = EngineHostProtocol.FromElement<SessionCommandResponse>(env.Result);
             if (response == null) throw new EngineHostException("invalid forceStopSession response");
@@ -195,7 +195,7 @@ namespace FlyDisk.EngineIpc
             try
             {
                 IpcEnvelope env = EngineHostClient.RequestSync("tryStopForShutdown",
-                    new SessionIdRequest { SessionId = sessionId });
+                    new SessionIdRequest { SessionId = sessionId }, allowStartHost: false);
                 if (!env.Ok) return false;
                 bool ok = EngineHostProtocol.FromElement<bool>(env.Result);
                 // FD-010：ok=false 说明宿主侧没有确认收尾完成（可能仍在运行/待收尾）；
@@ -218,7 +218,7 @@ namespace FlyDisk.EngineIpc
         {
             string? sessionId = _sessionId;
             if (sessionId == null) return;
-            try { EngineHostClient.RequestSync("requestSkipStop", new SessionIdRequest { SessionId = sessionId }, 1500); }
+            try { EngineHostClient.RequestSync("requestSkipStop", new SessionIdRequest { SessionId = sessionId }, 1500, allowStartHost: false); }
             catch { }
         }
 
@@ -226,7 +226,7 @@ namespace FlyDisk.EngineIpc
         {
             string? sessionId = _sessionId;
             if (sessionId == null) return;
-            try { EngineHostClient.RequestSync("resetSkipStop", new SessionIdRequest { SessionId = sessionId }, 1500); }
+            try { EngineHostClient.RequestSync("resetSkipStop", new SessionIdRequest { SessionId = sessionId }, 1500, allowStartHost: false); }
             catch { }
         }
 
@@ -238,7 +238,7 @@ namespace FlyDisk.EngineIpc
             try
             {
                 IpcEnvelope env = EngineHostClient.RequestSync("tryReadSmartPage",
-                    new SessionIdRequest { SessionId = sessionId }, 10000);
+                    new SessionIdRequest { SessionId = sessionId }, 10000, allowStartHost: false);
                 if (!env.Ok) return false;
                 SmartPageResponse? response = EngineHostProtocol.FromElement<SmartPageResponse>(env.Result);
                 if (response == null) return false;
@@ -278,7 +278,7 @@ namespace FlyDisk.EngineIpc
             try
             {
                 IpcEnvelope env = EngineHostClient.RequestSync("createSnapshot",
-                    new SessionIdRequest { SessionId = sessionId }, 500);
+                    new SessionIdRequest { SessionId = sessionId }, 500, allowStartHost: false);
                 if (!env.Ok) return _lastSnapshot ?? CreateIdleSnapshot();
                 CacheStats? stats = EngineHostProtocol.FromElement<CacheStats>(env.Result);
                 if (stats == null) return _lastSnapshot ?? CreateIdleSnapshot();
@@ -295,7 +295,7 @@ namespace FlyDisk.EngineIpc
         {
             string? sessionId = _sessionId;
             if (sessionId == null) return;
-            try { EngineHostClient.RequestSync("cancelPreheat", new SessionIdRequest { SessionId = sessionId }, 1500); }
+            try { EngineHostClient.RequestSync("cancelPreheat", new SessionIdRequest { SessionId = sessionId }, 1500, allowStartHost: false); }
             catch { }
         }
 
@@ -306,7 +306,7 @@ namespace FlyDisk.EngineIpc
             try
             {
                 IpcEnvelope env = EngineHostClient.RequestSync("getActiveConnections",
-                    new SessionIdRequest { SessionId = sessionId }, 1500);
+                    new SessionIdRequest { SessionId = sessionId }, 1500, allowStartHost: false);
                 if (!env.Ok) return -1;
                 return EngineHostProtocol.FromElement<int>(env.Result);
             }
@@ -319,7 +319,8 @@ namespace FlyDisk.EngineIpc
         internal int InvokeDrainPrompt(DrainResult result)
         {
             Func<DrainResult, int>? callback = _drainPromptHandler;
-            return callback != null ? callback(result) : 1;
+            // FD-020：没有可用的 UI 回调时默认“继续等待”，只有用户显式选择强制停止才丢写。
+            return callback != null ? callback(result) : 0;
         }
 
         internal void HandleHostEvent(HostEventPayload payload)
