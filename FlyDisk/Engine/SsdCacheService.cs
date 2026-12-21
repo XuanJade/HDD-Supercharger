@@ -229,6 +229,12 @@ namespace FlyDisk.Engine
 
         /// <summary>停服序列一旦置位，本层不再准入 / 不再失效（保证账本是一致快照，见 <see cref="Freeze"/>）</summary>
         private volatile bool _frozen;
+        // FD-096：Freeze 必须等在途变更退场（而不是只置一个 volatile 旗标）；超时则本次不写快照（fail-closed）。
+        private readonly object _freezeSync = new object();
+        private int _activeMutations;
+        private bool _freezing;
+        private bool _freezeTimedOut;
+        [ThreadStatic] private static int t_mutationDepth;
         private volatile bool _failed;            // 运行期 IO 故障后停用整层，避免读取部分写入的数据
         private bool _persistLedger = true;
         public bool IsEnabled => _container != null && !_failed;
@@ -1380,6 +1386,14 @@ namespace FlyDisk.Engine
         public void Insert(long blockIndex, byte[] buffer, int offset)
         {
             if (_frozen || !IsEnabled) return;
+            if (!TryEnterMutation()) return;
+            try { InsertCore(blockIndex, buffer, offset); }
+            finally { ExitMutation(); }
+        }
+
+        private void InsertCore(long blockIndex, byte[] buffer, int offset)
+        {
+            if (_frozen || !IsEnabled) return;
 
             bool inL2 = TryFindInL2(blockIndex, out int slot);
 
@@ -1542,6 +1556,14 @@ namespace FlyDisk.Engine
         public void UpdateExisting(long blockIndex, byte[] buffer, int offset)
         {
             if (_frozen) return;
+            if (!TryEnterMutation()) return;
+            try { UpdateExistingCore(blockIndex, buffer, offset); }
+            finally { ExitMutation(); }
+        }
+
+        private void UpdateExistingCore(long blockIndex, byte[] buffer, int offset)
+        {
+            if (_frozen) return;
             if (!TryFindInL2(blockIndex, out int slot)) return;
 
             if (!WriteSlotFrom(slot, buffer, offset))
@@ -1565,13 +1587,66 @@ namespace FlyDisk.Engine
         /// ② 不会再发生新的失效（否则账本里可能留下"已被写覆盖"的陈旧块映射 ⇒ 下次载入返回旧数据）。
         /// 冻结期间读照旧命中（<see cref="TryRead"/> 不受影响），只是不再回填。
         /// </summary>
-        public void Freeze() => _frozen = true;
+        public bool Freeze(int timeoutMs = 5000)
+        {
+            lock (_freezeSync)
+            {
+                if (_frozen) return !_freezeTimedOut;
+                _freezing = true;
+                long deadline = Environment.TickCount64 + Math.Max(0, timeoutMs);
+                while (_activeMutations > 0)
+                {
+                    long remaining = deadline - Environment.TickCount64;
+                    if (remaining <= 0) break;
+                    Monitor.Wait(_freezeSync, (int)Math.Min(remaining, int.MaxValue));
+                }
+                _freezeTimedOut = _activeMutations > 0;
+                _frozen = true;   // 不再接收新的变更；成功时 activeMutations==0 才可安全序列化
+                if (_freezeTimedOut)
+                {
+                    LogService.DebugFile(
+                        $"W9 冻结未取得一致快照：仍有 {_activeMutations} 个在途 L2 变更（等待 {timeoutMs}ms），本次跳过账本提交（fail-closed）");
+                }
+                return !_freezeTimedOut;
+            }
+        }
+
+        /// <summary>FD-096：变更入口的在途计数闸（同线程嵌套调用直接放行；冻结开始后新入口拒绝）。</summary>
+        private bool TryEnterMutation()
+        {
+            if (t_mutationDepth > 0) { t_mutationDepth++; return true; }
+            lock (_freezeSync)
+            {
+                if (_frozen || _freezing) return false;
+                _activeMutations++;
+            }
+            t_mutationDepth = 1;
+            return true;
+        }
+
+        private void ExitMutation()
+        {
+            if (t_mutationDepth > 1) { t_mutationDepth--; return; }
+            t_mutationDepth = 0;
+            lock (_freezeSync)
+            {
+                if (--_activeMutations <= 0) Monitor.PulseAll(_freezeSync);
+            }
+        }
 
         /// <summary>
         /// 使一段块区间在 L2 里的全部块失效（槽位标空洞，等 FIFO 环弹到它时回收）。
         /// 由写透传调用：被写覆盖的块必须立刻从缓存里消失，否则后续读会拿到写前的旧数据。
         /// </summary>
         public void InvalidateRange(long firstBlock, long blockCount)
+        {
+            if (_frozen) return;
+            if (!TryEnterMutation()) return;
+            try { InvalidateRangeCore(firstBlock, blockCount); }
+            finally { ExitMutation(); }
+        }
+
+        private void InvalidateRangeCore(long firstBlock, long blockCount)
         {
             if (_frozen) return;
             for (long offset = 0; offset < blockCount; offset++)
@@ -2004,6 +2079,15 @@ namespace FlyDisk.Engine
         {
             if (kind == LedgerCommit.None) return;
             if (_container == null || !_persistLedger) return;
+            if (_freezeTimedOut)
+            {
+                // FD-096：Freeze 超时说明仍有变更在改 _blocksByIndex/_mRing/_log；不能序列化撕裂快照。
+                // 不写检查点/不追加日志，直接停用本次账本（下次启动按旧日志/未 Clean 状态走校验）。
+                _persistLedger = false;
+                _failed = true;
+                LogService.DebugFile("W9：Freeze 未等在途变更退场，拒绝写账本快照（fail-closed，不落撕裂状态）");
+                return;
+            }
 
             long t0 = Environment.TickCount64;
             bool dirty = kind == LedgerCommit.Dirty;
