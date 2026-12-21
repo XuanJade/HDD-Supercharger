@@ -609,6 +609,9 @@ namespace FlyDisk.Engine
             bool writeBack = _config.RuntimePolicy?.Write == WritePolicy.Deferred;
             VirtualSCSITarget virtualTarget = new VirtualSCSITarget(new List<Disk> { _disk });
             virtualTarget.WriteCacheEnabled = writeBack;
+            // FD-023：0xB1 转速来自源盘属性；0xB0 的 optimal/granularity 来自本次缓存块几何。
+            virtualTarget.MediumRotationRate = info.MediumRotationRate;
+            virtualTarget.CacheBlockSizeBytes = geometry.BlockSize;
             _virtualTarget = virtualTarget;
 
             // W8.1：并行外壳默认关闭。P0 阶段它与库的 SCSITarget 同构（单 worker、严格 FIFO），
@@ -653,6 +656,7 @@ namespace FlyDisk.Engine
 
             target.OnStandardInquiry += Target_OnStandardInquiry;
             target.OnUnitSerialNumberInquiry += Target_OnUnitSerialNumberInquiry;
+            target.OnDeviceIdentificationInquiry += Target_OnDeviceIdentificationInquiry;
             target.OnAuthorizationRequest += Target_OnAuthorizationRequest;
             target.OnSessionTermination += Target_OnSessionTermination;
 
@@ -2594,6 +2598,19 @@ namespace FlyDisk.Engine
             {
                 LogService.DebugFile($"INQUIRY 产品串超出 16 字符已截断：“{info.ProductId}” → “{Truncate(info.ProductId, 16)}”");
             }
+        }
+
+        /// <summary>FD-023：VPD 0x83 每盘唯一且重连稳定的 NAA6（身份+target IQN 派生；不再所有盘共用 OUI5/LUN0）。</summary>
+        private void Target_OnDeviceIdentificationInquiry(object? sender, DeviceIdentificationInquiryEventArgs args)
+        {
+            BlockSourceInfo? info = _sourceInfo;
+            if (info == null) return;
+            byte[] naa = ScsiNaa.FromIdentity(_config.TargetIqn, info);
+            foreach (IdentificationDescriptor existing in args.Page.IdentificationDescriptorList)
+            {
+                if (existing.IdentifierType == IdentifierTypeName.NAA && existing.Identifier.AsSpan().SequenceEqual(naa)) return;
+            }
+            args.Page.IdentificationDescriptorList.Add(new IdentificationDescriptor(IdentifierTypeName.NAA, naa));
         }
 
         /// <summary>VPD 页 0x80：上报底层盘的真实序列号（库默认给的是 "00000000"）</summary>

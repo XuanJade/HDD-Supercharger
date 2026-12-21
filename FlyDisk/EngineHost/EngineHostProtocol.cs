@@ -135,6 +135,8 @@ namespace FlyDisk.EngineIpc
         public string FirmwareRevision { get; set; } = string.Empty;
         public long SizeBytes { get; set; }
         public int BytesPerSector { get; set; }
+        /// <summary>FD-023：0xB1 MediumRotationRate 源盘属性（0=未报告，1=非旋转，>1=RPM）。</summary>
+        public ushort MediumRotationRate { get; set; }
         public bool WasOnline { get; set; }
         public bool IsRemovableDevice { get; set; }
         public bool IsHotPlugDisk { get; set; }
@@ -150,6 +152,7 @@ namespace FlyDisk.EngineIpc
             FirmwareRevision = info.FirmwareRevision,
             SizeBytes = info.SizeBytes,
             BytesPerSector = info.BytesPerSector,
+            MediumRotationRate = info.MediumRotationRate,
             WasOnline = info.WasOnline,
             IsRemovableDevice = info.IsRemovableDevice,
             IsHotPlugDisk = info.IsHotPlugDisk,
@@ -166,6 +169,7 @@ namespace FlyDisk.EngineIpc
             FirmwareRevision = FirmwareRevision,
             SizeBytes = SizeBytes,
             BytesPerSector = BytesPerSector,
+            MediumRotationRate = MediumRotationRate,
             WasOnline = WasOnline,
             IsRemovableDevice = IsRemovableDevice,
             IsHotPlugDisk = IsHotPlugDisk,

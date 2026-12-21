@@ -90,6 +90,9 @@ namespace FlyDisk.Engine
         /// <summary>搜寻惩罚属性是否查询成功（查不到时按"未知"处理，不做机械盘判断，见 TargetService 的校验）</summary>
         public bool SeekPenaltyKnown { get; set; }
 
+        /// <summary>FD-023：来自源盘 SeekPenalty 属性的 MediumRotationRate。非旋转介质(SSD)报告1；机械盘未单独采集到 RPM 时保持0(不报告)，不猜测7200。</summary>
+        public ushort MediumRotationRate { get; set; }
+
         /// <summary>
         /// 该盘当前挂载的卷盘符（如 <c>"C:"</c>、<c>"D:"</c>），按字母升序；无卷（未格式化 / 已脱机）时为空。
         /// **只在"盘还能被系统看到"时采集得到**（整盘脱机后卷消失），故由 <see cref="PhysicalDiskHandle.Enumerate"/>
@@ -335,6 +338,8 @@ namespace FlyDisk.Engine
 
             FillDeviceIdentity(probe, info);
             TryQuerySeekPenalty(probe, info);
+            // FD-023：只有设备明确告知“无搜寻惩罚”(非旋转介质)才报 1；其它保持 0=未报告（不把未知 HDD RPM 硬编码成某个值）。
+            info.MediumRotationRate = info.SeekPenaltyKnown && !info.IncursSeekPenalty ? (ushort)1 : (ushort)0;
             TryQueryHotplugInfo(probe, info);
             // 设备类型决定 L2 账本的启动前预检口径（可移动设备必须校验 / 热插拔盘可无视风险），出问题时这行是唯一线索。
             // 运行期守卫会 2 秒扫一次盘号，那时必须关掉这条日志，否则诊断日志会被刷爆。

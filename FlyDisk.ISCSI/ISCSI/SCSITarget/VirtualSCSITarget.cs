@@ -31,6 +31,12 @@ namespace SCSI
         /// </summary>
         public bool ReadCacheDisabled { get; set; } = true;
 
+        /// <summary>FD-023：源盘提供的转速属性（0=未报告/未知，1=非旋转介质，>1=RPM）；0xB1 按原值上报。</summary>
+        public ushort MediumRotationRate { get; set; }
+
+        /// <summary>FD-023：本次会话的缓存块字节数（用于 BlockLimits 的 Optimal Transfer Length/Granularity 推导；0=按一个逻辑扇区处理）。</summary>
+        public int CacheBlockSizeBytes { get; set; }
+
         public VirtualSCSITarget(List<Disk> disks)
         {
             m_disks = disks;
@@ -191,6 +197,8 @@ namespace SCSI
                             page.SupportedPageList.Add((byte)VitalProductDataPageName.SupportedVPDPages);
                             page.SupportedPageList.Add((byte)VitalProductDataPageName.UnitSerialNumber);
                             page.SupportedPageList.Add((byte)VitalProductDataPageName.DeviceIdentification);
+                            page.SupportedPageList.Add((byte)VitalProductDataPageName.BlockLimits);
+                            page.SupportedPageList.Add((byte)VitalProductDataPageName.BlockDeviceCharacteristics);
                             response = page.GetBytes();
                             break;
                         }
@@ -208,8 +216,8 @@ namespace SCSI
                     case VitalProductDataPageName.DeviceIdentification:
                         {
                             DeviceIdentificationVPDPage page = new DeviceIdentificationVPDPage();
-                            // NAA identifier is needed to prevent 0xF4 BSOD during Windows setup
-                            page.IdentificationDescriptorList.Add(IdentificationDescriptor.GetNAAExtendedIdentifier(5, lun));
+                            // FD-023：默认不再塞所有盘相同的 NAA(类型2, OUI 5, LUN0)；由 TargetService 订阅
+                            // OnDeviceIdentificationInquiry 后按源盘身份+target IQN 添加每盘不同的 NAA6（保持原有事件扩展点）。
                             NotifyDeviceIdentificationInquiry(this, new DeviceIdentificationInquiryEventArgs(lun, page));
                             response = page.GetBytes();
                             break;
@@ -218,9 +226,16 @@ namespace SCSI
                         {
                             /* Provide only when requeste explicitly */
                             BlockLimitsVPDPage page = new BlockLimitsVPDPage();
-                            page.OptimalTransferLengthGranularity = 128;
-                            page.MaximumTransferLength = (uint)DiskAccessLibrary.Settings.MaximumTransferSizeLBA;
-                            page.OptimalTransferLength = 128;
+                            // FD-023：按实际逻辑扇区/缓存块大小算（BlockLimits 字段均以逻辑块为单位）。
+                            // 16 MiB 上限按扇区换算为逻辑块；旧代码固定 32768 在 4Kn 上相当于 128 MiB。
+                            int sector = Math.Max(1, m_disks[lun].BytesPerSector);
+                            int blockBytes = CacheBlockSizeBytes > 0 ? CacheBlockSizeBytes : sector;
+                            uint optimal = (uint)Math.Max(1, blockBytes / sector);
+                            uint maxBlocks = Math.Max(1u, (uint)((Settings.MaximumTransferSizeLBA * 512L) / sector));
+                            if (maxBlocks < optimal) maxBlocks = optimal;
+                            page.OptimalTransferLengthGranularity = (ushort)Math.Min((uint)ushort.MaxValue, optimal);
+                            page.MaximumTransferLength = maxBlocks;
+                            page.OptimalTransferLength = Math.Min(maxBlocks, optimal);
                             response = page.GetBytes();
                             break;
                         }
@@ -228,7 +243,7 @@ namespace SCSI
                         {
                             /* Provide only when requeste explicitly */
                             BlockDeviceCharacteristicsVPDPage page = new BlockDeviceCharacteristicsVPDPage();
-                            page.MediumRotationRate = 0; // Not reported
+                            page.MediumRotationRate = MediumRotationRate; // FD-023：来自源盘属性，不再硬编码 0（0 仅表示未报告）
                             response = page.GetBytes();
                             break;
                         }

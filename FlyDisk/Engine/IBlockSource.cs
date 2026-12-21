@@ -83,6 +83,9 @@ namespace FlyDisk.Engine
         /// <summary>逻辑扇区大小</summary>
         public int BytesPerSector { get; init; }
 
+        /// <summary>FD-023：0xB1 的 MediumRotationRate（1=非旋转介质，>1=rpm，0=未报告/未知）。来自源盘属性，由 TargetService 透传给 SCSI target；不臆造 RPM。</summary>
+        public ushort MediumRotationRate { get; init; }
+
         /// <summary>
         /// **我们打开它之前**，它是否处于"对别的程序可见/可写"的状态。
         /// 这是"上次留下的 L2 账本是否可信"的判据：**为假才敢采信账本**（见 SsdCacheService 类注释）。
@@ -130,6 +133,7 @@ namespace FlyDisk.Engine
             WasOnline = wasOnline,
             IsRemovableDevice = info.IsRemovableDevice,
             IsHotPlugDisk = info.IsHotPlugDisk,
+            MediumRotationRate = info.MediumRotationRate,
             AllowOnlineLedger = allowOnlineLedger,
             LedgerTrustEstablished = ledgerTrustEstablished
         };
