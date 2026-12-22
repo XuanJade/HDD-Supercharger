@@ -22,13 +22,18 @@ using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 Console.OutputEncoding = Encoding.UTF8;
+if (args.Contains("--self-test"))
+{
+    Environment.ExitCode = SmartProbe.RunSelfTest() ? 0 : 1;
+    return;
+}
 Console.WriteLine("=== FlyDisk SMART 读取复现工具 ===");
 Console.WriteLine();
 
 var disks = new System.Collections.Generic.List<(int Number, string Text)>();
 for (int n = 0; n < 32; n++)
 {
-    using SafeFileHandle handle = Native.OpenDisk(n, write: false);
+    using SafeFileHandle handle = Native.OpenDisk(n);
     if (handle.IsInvalid) continue;
 
     long length = Native.GetDiskLength(handle);
@@ -57,31 +62,17 @@ if (!int.TryParse(input, out int diskNumber))
 Console.WriteLine();
 Console.WriteLine($"--- 读取 \\\\.\\PhysicalDrive{diskNumber} ---");
 
-// 与 FlyDisk 一致：先试只读探针句柄；不行再用读写句柄重试
-bool succeeded = false;
-using (SafeFileHandle readOnly = Native.OpenDisk(diskNumber, write: false))
+// FD-163：标称只读的工具绝不回落 GENERIC_WRITE；只读打不开就如实失败。
+// SMART READ DATA 与 IOCTL_STORAGE_PREDICT_FAILURE 不需要写权限。
+using (SafeFileHandle readOnly = Native.OpenDisk(diskNumber))
 {
-    if (!readOnly.IsInvalid)
+    if (readOnly.IsInvalid)
     {
-        Console.WriteLine("（只读句柄）");
-        succeeded = SmartProbe.Run(readOnly);
-    }
-    else
-    {
-        Console.WriteLine($"只读打开失败，Win32 错误 {Marshal.GetLastWin32Error()}。");
-    }
-}
-
-if (!succeeded)
-{
-    using SafeFileHandle readWrite = Native.OpenDisk(diskNumber, write: true);
-    if (readWrite.IsInvalid)
-    {
-        Console.WriteLine($"读写打开也失败，Win32 错误 {Marshal.GetLastWin32Error()}。");
+        Console.WriteLine($"只读打开失败，Win32 错误 {Marshal.GetLastWin32Error()}；不会尝试读写句柄。" );
         return;
     }
-    Console.WriteLine("（读写句柄重试）");
-    SmartProbe.Run(readWrite);
+    Console.WriteLine("（只读句柄；不会请求 GENERIC_WRITE）");
+    SmartProbe.Run(readOnly);
 }
 
 Console.WriteLine();
@@ -124,8 +115,12 @@ internal static class SmartProbe
 
     private const byte AtaCommandSmart = 0xB0;
     private const byte SmartFeaturesReadData = 0xD0;
-    private const byte SmartLbaLow = 0x4F;
-    private const byte SmartLbaMid = 0xC2;
+    private const byte SmartSectorCount = 0x01;
+    private const byte SmartLbaLow = 0x01;
+    private const byte SmartLbaMid = 0x4F;
+    private const byte SmartLbaHigh = 0xC2;
+    private const byte SmartDevice = 0xA0;
+    private const byte SmartCdbFlags = 0x0E;
 
     public static bool Run(SafeFileHandle handle)
     {
@@ -220,6 +215,50 @@ internal static class SmartProbe
         }
     }
 
+    internal static byte[] BuildAtaTaskFile() => new[]
+    {
+        SmartFeaturesReadData, SmartSectorCount, SmartLbaLow, SmartLbaMid,
+        SmartLbaHigh, SmartDevice, AtaCommandSmart, (byte)0x00
+    };
+
+    internal static byte[] BuildAtaPassThroughCdb(bool cdb16)
+    {
+        if (!cdb16)
+            return new byte[] { 0xA1, 0x08, SmartCdbFlags, SmartFeaturesReadData, SmartSectorCount,
+                SmartLbaLow, SmartLbaMid, SmartLbaHigh, SmartDevice, AtaCommandSmart, 0x00, 0x00 };
+        return new byte[] { 0x85, 0x08, SmartCdbFlags, 0x00, SmartFeaturesReadData, 0x00, SmartSectorCount,
+            0x00, SmartLbaLow, 0x00, SmartLbaMid, 0x00, SmartLbaHigh, SmartDevice, AtaCommandSmart, 0x00 };
+    }
+
+    internal static (byte SenseKey, byte Asc, byte AscQ) DecodeAtaSense(byte[] sense)
+    {
+        if (sense == null || sense.Length == 0) return (0, 0, 0);
+        if ((sense[0] & 0x7F) == 0x72 && sense.Length >= 4)
+            return ((byte)(sense[1] & 0x0F), sense[2], sense[3]);
+        if (sense.Length >= 14) return ((byte)(sense[2] & 0x0F), sense[12], sense[13]);
+        return (0, 0, 0);
+    }
+
+    public static bool RunSelfTest()
+    {
+        byte[] t = BuildAtaTaskFile();
+        bool task = t.Length == 8 && t[0] == 0xD0 && t[1] == 0x01 && t[2] == 0x01 && t[3] == 0x4F &&
+                    t[4] == 0xC2 && t[5] == 0xA0 && t[6] == 0xB0 && t[7] == 0;
+        byte[] c12 = BuildAtaPassThroughCdb(false);
+        bool cdb12 = c12.Length == 12 && c12[0] == 0xA1 && c12[1] == 0x08 && c12[2] == 0x0E &&
+                     c12[3] == 0xD0 && c12[4] == 0x01 && c12[5] == 0x01 && c12[6] == 0x4F &&
+                     c12[7] == 0xC2 && c12[8] == 0xA0 && c12[9] == 0xB0 && c12[10] == 0 && c12[11] == 0;
+        byte[] c16 = BuildAtaPassThroughCdb(true);
+        bool cdb16 = c16.Length == 16 && c16[0] == 0x85 && c16[1] == 0x08 && c16[2] == 0x0E &&
+                     c16[3] == 0 && c16[4] == 0xD0 && c16[5] == 0 && c16[6] == 0x01 && c16[7] == 0 &&
+                     c16[8] == 0x01 && c16[9] == 0 && c16[10] == 0x4F && c16[11] == 0 &&
+                     c16[12] == 0xC2 && c16[13] == 0xA0 && c16[14] == 0xB0 && c16[15] == 0;
+        var fixedSense = new byte[14]; fixedSense[2] = 0x72; fixedSense[12] = 0x11; fixedSense[13] = 0x22;
+        bool sense = DecodeAtaSense(fixedSense) == (0x02, 0x11, 0x22);
+        Console.WriteLine("smart_probe self-test: " + (task && cdb12 && cdb16 && sense ? "passed (4 checks)" : "FAIL"));
+        return task && cdb12 && cdb16 && sense;
+    }
+
     private static bool LooksLikeSmartTable(byte[] data)
     {
         if (data.Length < 14) return false;
@@ -255,13 +294,7 @@ internal static class SmartProbe
                 PreviousTaskFile = new byte[8],
                 CurrentTaskFile = new byte[8]
             };
-            request.CurrentTaskFile[0] = SmartFeaturesReadData;
-            request.CurrentTaskFile[1] = 0x01;
-            request.CurrentTaskFile[2] = SmartLbaLow;
-            request.CurrentTaskFile[3] = SmartLbaMid;
-            request.CurrentTaskFile[4] = 0x00;
-            request.CurrentTaskFile[5] = 0xA0;
-            request.CurrentTaskFile[6] = AtaCommandSmart;
+            request.CurrentTaskFile = BuildAtaTaskFile();
 
             Marshal.StructureToPtr(request, buffer, false);
 
@@ -323,37 +356,9 @@ internal static class SmartProbe
                 Cdb = new byte[16]
             };
 
-            request.Cdb[0] = cdb16 ? (byte)0x85 : (byte)0xA1;
-            request.Cdb[1] = 0x08;
-            request.Cdb[2] = 0x90;
-            if (cdb16)
-            {
-                request.Cdb[3] = 0x00;
-                request.Cdb[4] = SmartFeaturesReadData;
-                request.Cdb[5] = 0x00;
-                request.Cdb[6] = 0x01;
-                request.Cdb[7] = 0x00;
-                request.Cdb[8] = SmartLbaLow;
-                request.Cdb[9] = 0x00;
-                request.Cdb[10] = SmartLbaMid;
-                request.Cdb[11] = 0x00;
-                request.Cdb[12] = 0x00;
-                request.Cdb[13] = 0xA0;
-                request.Cdb[14] = AtaCommandSmart;
-                request.Cdb[15] = 0x00;
-            }
-            else
-            {
-                request.Cdb[3] = SmartFeaturesReadData;
-                request.Cdb[4] = 0x01;
-                request.Cdb[5] = SmartLbaLow;
-                request.Cdb[6] = SmartLbaMid;
-                request.Cdb[7] = 0x00;
-                request.Cdb[8] = 0xA0;
-                request.Cdb[9] = AtaCommandSmart;
-                request.Cdb[10] = 0x00;
-                request.Cdb[11] = 0x00;
-            }
+            byte[] cdb = BuildAtaPassThroughCdb(cdb16);
+            request.CdbLength = (byte)cdb.Length;
+            Array.Copy(cdb, 0, request.Cdb, 0, cdb.Length);
 
             Marshal.StructureToPtr(request, requestBuffer, false);
 
@@ -369,9 +374,10 @@ internal static class SmartProbe
             var after = Marshal.PtrToStructure<Native.SCSI_PASS_THROUGH_DIRECT>(requestBuffer);
             byte[] sense = new byte[SenseBytes];
             Marshal.Copy(IntPtr.Add(requestBuffer, structSize), sense, 0, SenseBytes);
-            byte senseKey = (byte)(sense[2] & 0x0F);
-            byte asc = sense[12];
-            byte ascq = sense[13];
+            var decoded = DecodeAtaSense(sense);
+            byte senseKey = decoded.SenseKey;
+            byte asc = decoded.Asc;
+            byte ascq = decoded.AscQ;
 
             if (after.ScsiStatus != 0)
             {
@@ -466,7 +472,6 @@ internal static class Native
     private const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;
 
     private const uint GENERIC_READ = 0x80000000;
-    private const uint GENERIC_WRITE = 0x40000000;
     private const uint FILE_SHARE_READ = 0x00000001;
     private const uint FILE_SHARE_WRITE = 0x00000002;
     private const uint FILE_SHARE_DELETE = 0x00000004;
@@ -475,13 +480,12 @@ internal static class Native
     public const ushort ATA_FLAGS_DRDY_REQUIRED = 0x01;
     public const ushort ATA_FLAGS_DATA_IN = 0x02;
 
-    public static SafeFileHandle OpenDisk(int diskNumber, bool write)
+    /// <summary>FD-163：只请求 GENERIC_READ；工具没有任何读写句柄入口。</summary>
+    public static SafeFileHandle OpenDisk(int diskNumber)
     {
-        SafeFileHandle handle = CreateFileW($@"\\.\PhysicalDrive{diskNumber}",
-            write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
+        return CreateFileW($@"\\.\PhysicalDrive{diskNumber}", GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-        return handle;
     }
 
     public static long GetDiskLength(SafeFileHandle handle)
