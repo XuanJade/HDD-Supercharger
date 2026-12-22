@@ -557,6 +557,10 @@
         background: #fff;
         box-shadow: 0 8px 20px rgba(23, 32, 51, .14);
     }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }
+    }
 </style>
 </head>
 <body>
@@ -754,7 +758,7 @@
         <div class="note note-disk" id="noteDisk">反复寻道</div>
 
         <!-- 页脚 -->
-        <div class="hint">左键 = 请求一号文件 · 右键 = 请求二号文件 · 右上角 = 切换状态</div>
+        <div class="hint">左键 = 请求一号文件 · 右键 = 请求二号文件 · 右上角 = 切换状态 · 键盘：Tab 聚焦链接/右上角控件，Enter 或空格触发</div>
         <div class="watermark">FlyDisk</div>
     </div>
 </div>

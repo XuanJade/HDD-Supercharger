@@ -281,6 +281,10 @@
     @media (prefers-reduced-motion: reduce) {
         .packet, .mode-tab, #runBtn, .box { transition: none; }
     }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }
+    }
 </style>
 </head>
 <body>
@@ -293,6 +297,8 @@
             <a href="原理演示.html">← 读缓存演示</a> · <a href="README.md">回 README</a> · <a href="docs/教程_5分钟上手.md">5 分钟上手</a>
         </p>
     </header>
+
+    <p class="lead">键盘可操作：Tab 聚焦模式标签与按钮，Enter 或空格触发；若系统开启「减少动态效果」，本页动画与平滑滚动会自动关闭。</p>
 
     <div class="mode-tabs" role="tablist" aria-label="写入模式">
         <button class="mode-tab active" type="button" data-mode="safe">安全模式</button>
@@ -361,7 +367,7 @@
 
     <p class="note">
         说明：本页是简化示意，动画里的“2 秒窗口”在演示中缩短了。<strong>安全</strong>档的写直接到源盘；<strong>极速</strong>档把写先放进内存缓冲、默认 2 秒后按 LBA 合并落盘，<strong>极速·断电保护</strong>档则在确认前把写追加到 L2 的
-        <code>wb.journal</code> 并 fsync，下次启动时非空日志一律走强警告三选（重放 / 忽略 / 先终止）。写日志目前是每条记录一次 fsync，4K 小块写的极限性能受它限制，<strong>组提交（W8.3）仍在开发中</strong>。
+        <code>wb.journal</code> 并 fsync，下次启动时非空日志一律走强警告三选（重放 / 忽略 / 先终止）。<strong>组提交（W8.3）已实现</strong>：写队列成组（最多 64 条 / 2 MiB）整组 fsync 后一次确认（单条写回退原路径，FUA 边界保持严格）。
     </p>
     <p class="note">
         想动手试？先读 <a href="docs/教程_5分钟上手.md">5 分钟上手教程</a>；要选模式，记住：<strong>最稳选安全，最快选极速，既要快又怕丢写先配 L2 再选极速·断电保护</strong>。
