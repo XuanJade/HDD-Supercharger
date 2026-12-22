@@ -40,8 +40,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z]$')][string]$Drive,
-    [int]$SizeMB = 64,
-    [int]$Seconds = 30,
+    [ValidateRange(1, 4194304)][int]$SizeMB = 64,
+    [ValidateRange(1, 86400)][int]$Seconds = 30,
     [int[]]$Qd = @(1, 2, 4, 8, 16, 32, 64),
     [int]$WarmupSec = 2,
     # 正式测之前的预热：用 diskspd 自己**顺序读**整个文件（-Sh 绕过 Windows 文件缓存），把工作集灌进 L1。
@@ -52,7 +52,7 @@ param(
     # 顺序读为什么可以：L2 的顺序流采样（1/16）只挡 L2，**L1 是全收的**，而命中路径主要看 L1。
     # 预热秒数。**不要设 0**：QD1 下 10 秒只能读约 9 MB，16 MiB 工作集根本热不起来，
     # 测出来的就是冷读盘（4K 约 4.3 ms/次 ≈ 231 IOPS），曾把它误判成代码回归。
-    [int]$WarmSeconds = 3,
+    [ValidateRange(1, 3600)][int]$WarmSeconds = 3,
     # 单次 I/O 大小（KiB）。4 = 看 IOPS 上限；64 = 看"每命令固定开销"是不是瓶颈（IOPS 不变、MB/s 翻倍）
     [int]$BlockKb = 4,
     # 顺序读（不加 -r）。测大块顺序吞吐时用。
@@ -71,6 +71,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
 $repoRoot = $PSScriptRoot
 # diskspd 在仓库里或仓库上一级（本工作区就是 ..\diskspd\amd64\diskspd.exe）
 $diskspdCandidates = @(
@@ -94,22 +95,49 @@ if ($TestDir) {
 }
 $sizeBytes = [int64]$SizeMB * 1MB
 
+# FD-161：破坏性/耗时基准的目标保护。先于创建/写入任何文件执行。
+$volumeRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($volume + '\'))
+$systemRoot = [IO.Path]::GetPathRoot([Environment]::GetFolderPath('System'))
+$repoDrive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($repoRoot))
+if ([string]::Equals($volumeRoot, $systemRoot, [StringComparison]::OrdinalIgnoreCase))
+    { throw "拒绝在系统盘运行基准：$volumeRoot（请指向已加速的非系统测试卷）" }
+if ([string]::Equals($volumeRoot, $repoDrive, [StringComparison]::OrdinalIgnoreCase))
+    { throw "拒绝在程序/仓库所在盘运行测试写入：$volumeRoot" }
+$pageFiles = @(Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+foreach ($pf in $pageFiles) {
+    if ($pf -and [string]::Equals([IO.Path]::GetPathRoot($pf), $volumeRoot, [StringComparison]::OrdinalIgnoreCase))
+        { throw "拒绝在含分页文件的卷运行基准：$volumeRoot ($pf)" }
+}
+$di = [IO.DriveInfo]::new($volumeRoot)
+if (-not $di.IsReady) { throw "目标卷未就绪：$volumeRoot" }
+if ($TestDir) {
+    $fullTestDir = [IO.Path]::GetFullPath($TestDir)
+    if (-not [string]::Equals([IO.Path]::GetPathRoot($fullTestDir), $volumeRoot, [StringComparison]::OrdinalIgnoreCase))
+        { throw "-TestDir 必须位于目标卷 $volumeRoot 上：$fullTestDir" }
+}
+$reserveBytes = [int64]([Math]::Ceiling($sizeBytes * 1.2) + (64MB))
+if (-not $ReuseFile -and $di.AvailableFreeSpace -lt $reserveBytes)
+    { throw ("目标卷剩余空间不足：需要约 {0:N0} 字节（文件+20%+64MiB 余量），可用 {1:N0}" -f $reserveBytes, $di.AvailableFreeSpace) }
+
 # 自己预建测试文件，**不用 diskspd 的 -c**：它的创建路径在部分卷（实测 F: 便携机械盘）
 # 会返回 error 5，而预建好的文件它能正常读写。
 # ⚠ 必须**真的写一遍**：只 SetLength 的话文件有效数据长度仍是 0，NTFS 对未写过的地方直接补零返回，
 #   配上 -Su/-Sh 就成了"内存速度"的假数据（实测 4K QD1 报出 17.6 万 IOPS / 690 MB/s）。
 $needCreate = $true
-if ($ReuseFile -and (Test-Path $testFile)) {
-    $len = (Get-Item $testFile).Length
-    if ($len -eq $sizeBytes) {
-        $needCreate = $false
-        Write-Host ("复用测试文件 {0}（{1} MiB）" -f $testFile, $SizeMB)
-    }
+if ($ReuseFile) {
+    if (-not (Test-Path -LiteralPath $testFile)) { throw "-ReuseFile 要求测试文件已存在：$testFile" }
+    $len = (Get-Item -LiteralPath $testFile).Length
+    if ($len -ne $sizeBytes) { throw "-ReuseFile 文件大小 {0} 与 -SizeMB {1} 不符（{2} 字节）" -f $testFile, $SizeMB, $len }
+    $needCreate = $false
+    Write-Host ("复用测试文件 {0}（{1} MiB）" -f $testFile, $SizeMB)
 }
 
+$createdOrOwnedFile = $false
+try {
 if (-not $needCreate) { $SettleSeconds = 0 }
 else {
 Write-Host ("准备测试文件 {0} ({1} MiB，这一步会真的写到盘上)…" -f $testFile, $SizeMB)
+$createdOrOwnedFile = $true
 $stream = [System.IO.File]::Open($testFile, [System.IO.FileMode]::Create,
                                  [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
 try
@@ -141,6 +169,8 @@ if ($WarmSeconds -gt 0) {
     $warmArgs = @("-b64K", "-o8", "-t1", "-d$WarmSeconds", "-w0", "-Sh", "$testFile")
     # 预热固定用 64K 顺序读：与测量的块大小无关，只负责把工作集读进 L1
     $warmOut = & $diskspd @warmArgs 2>&1 | Out-String
+    $warmExit = $LASTEXITCODE
+    if ($warmExit -ne 0) { throw "diskspd 预热失败，退出码 $warmExit" }
     $warmIops = '?'
     foreach ($line in ($warmOut -split "\r?\n")) {
         if ($line -match '^\s*total:\s*(.*)$') {
@@ -168,7 +198,9 @@ foreach ($depth in $Qd) {
 
     Write-Host ("  跑 QD={0} ..." -f $depth) -NoNewline
     $out = & $diskspd @diskspdArgs 2>&1 | Out-String
+    $diskExit = $LASTEXITCODE
     Set-Content -Path $raw -Value $out -Encoding UTF8
+    if ($diskExit -ne 0) { throw "diskspd QD=$depth 失败，退出码 $diskExit（原始输出已保存：$raw）" }
 
     $mbps = $null; $iops = $null; $avgLat = $null; $p99 = $null
     # diskspd 会打三张表（Total / Read / Write），每张都以 total: 结尾。
@@ -194,7 +226,7 @@ foreach ($depth in $Qd) {
     }
 
     if ($null -eq $mbps) {
-        Write-Host ' 解析失败（原始输出已保存）' -ForegroundColor Yellow
+        throw "diskspd QD=$depth 输出无法解析（原始输出已保存：$raw）"
     } else {
         Write-Host (" {0,8:F1} MB/s  {1,10:F0} IOPS  avg {2:F3} ms" -f $mbps, $iops, $avgLat)
     }
@@ -235,7 +267,12 @@ if (Test-Path $log) {
 
 if ($ReuseFile) {
     Write-Host ("保留测试文件（-ReuseFile）：{0}" -f $testFile)
-} else {
-    Remove-Item -Path $testFile -ErrorAction SilentlyContinue
-    Write-Host ("删除测试文件：{0}" -f $testFile)
+}
+}
+finally {
+    # FD-161：失败、Ctrl+C、异常也都清理本轮创建的测试文件。
+    if (-not $ReuseFile -and $createdOrOwnedFile -and (Test-Path -LiteralPath $testFile)) {
+        Remove-Item -LiteralPath $testFile -ErrorAction SilentlyContinue
+        Write-Host ("删除测试文件：{0}" -f $testFile)
+    }
 }
