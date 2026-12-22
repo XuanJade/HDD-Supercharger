@@ -28,7 +28,8 @@ namespace FlyDisk.Models
     /// **程序本地状态**持久化：`%ProgramData%\FlyDisk\state.json`。
     ///
     /// 文件顶部固定放多行 `//` 注释（说明"程序维护、请勿手改"），读取时跳过开头的空行 / 注释行。
-    /// 文件缺失 / 损坏 / 版本不符 ⇒ 重置为默认状态（重新确认一次知悉、忘记上次选择），不拦启动。
+    /// 文件缺失 / 内容损坏 / 版本不符 ⇒ 重置为默认状态（重新确认一次知悉、忘记上次选择），不拦启动。
+    /// **读取失败（被占用 / 无权限等）不是损坏**：不改名、不覆盖旧备份，也不允许本次进程 Save 覆盖原文件。
     /// </summary>
     public static class StateService
     {
@@ -46,14 +47,34 @@ namespace FlyDisk.Models
         /// <summary>最近一次"状态重置"的原因（供启动流程落诊断日志；空 = 没有重置）</summary>
         public static string LastResetReason { get; private set; } = string.Empty;
 
+        /// <summary>最近一次读取 state.json 失败的原因（IO/权限；空 = 读取正常）。</summary>
+        public static string LastLoadError { get; private set; } = string.Empty;
+
+        /// <summary>测试钩子：把读写目标指向临时文件（生产不设置）。</summary>
+        internal static string? PathOverrideForTests { get; set; }
+
+        private static string CurrentPath => string.IsNullOrEmpty(PathOverrideForTests) ? StatePath : PathOverrideForTests!;
+
         public static AppState Load()
         {
             LastResetReason = string.Empty;
+            LastLoadError = string.Empty;
+            string path = CurrentPath;
+            if (!File.Exists(path)) return NewDefault();
+
+            string json;
             try
             {
-                if (!File.Exists(StatePath)) return NewDefault();
+                json = StripLeadingComments(File.ReadAllText(path));
+            }
+            catch (Exception ex)
+            {
+                LastLoadError = ex.Message;
+                return NewDefault();
+            }
 
-                string json = StripLeadingComments(File.ReadAllText(StatePath));
+            try
+            {
                 AppState? state = JsonSerializer.Deserialize<AppState>(json);
                 if (state == null)
                 {
@@ -76,7 +97,12 @@ namespace FlyDisk.Models
         public static bool Save(AppState state, out string error)
         {
             error = string.Empty;
-            string tempPath = StatePath + ".tmp";
+            if (LastLoadError.Length > 0)
+            {
+                error = "上次读取 state.json 失败，尚未确认原文件内容；为保护原状态，本次不写入该文件（" + LastLoadError + "）";
+                return false;
+            }
+            string tempPath = CurrentPath + ".tmp";
             try
             {
                 Directory.CreateDirectory(ServiceConstants.DataDirectory);
@@ -84,8 +110,9 @@ namespace FlyDisk.Models
 
                 string json = JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true });
                 File.WriteAllText(tempPath, CommentHeader + json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-                if (File.Exists(StatePath)) File.Replace(tempPath, StatePath, null);
-                else File.Move(tempPath, StatePath);
+                string path = CurrentPath;
+                if (File.Exists(path)) File.Replace(tempPath, path, null);
+                else File.Move(tempPath, path);
                 return true;
             }
             catch (Exception ex)
@@ -199,11 +226,12 @@ namespace FlyDisk.Models
             LastResetReason = reason;
             try
             {
-                if (File.Exists(StatePath)) File.Move(StatePath, StatePath + ".old", overwrite: true);
+                string path = CurrentPath;
+                if (File.Exists(path)) File.Move(path, ConfigService.PickBackupPath(path), overwrite: false);
             }
             catch
             {
-                // 改名失败也不拦启动：状态本来就可以用默认值继续
+                // 改名失败也不拦启动：状态本来就可以用默认值继续。
             }
             return NewDefault();
         }

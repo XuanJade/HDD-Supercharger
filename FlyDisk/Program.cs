@@ -148,6 +148,20 @@ namespace FlyDisk
             // 必须赶在任何窗体构造之前定下来——窗体是在构造时取词的。
             DiskConfig config = ConfigService.Load();
             AppState state = StateService.Load();
+            if (ConfigService.LastLoadError.Length > 0)
+            {
+                // FD-127：读不到 ≠ 文件损坏。不能用默认值继续，更不能让后续保存把原配置覆盖。
+                LogService.DebugFile($"config.json 读取失败（不重置、本次不写入）：{ConfigService.LastLoadError}");
+                Dialogs.Fail(null, Locale.T("dialog.fail.configRead"),
+                    Locale.T("main.msg.configReadFailed", ConfigService.LastLoadError));
+                return;
+            }
+            if (StateService.LastLoadError.Length > 0)
+            {
+                LogService.DebugFile($"state.json 读取失败（不重置、本次不写入）：{StateService.LastLoadError}");
+                Dialogs.Notice(null, Locale.T("dialog.notice.stateReadFailed"),
+                    Locale.T("main.msg.stateReadFailed", StateService.LastLoadError));
+            }
             StateService.ApplySnapshots(config, state);
             JournalLocator.PopulateRuntimeVolumes(config, state);
             if (ConfigService.LastResetReason.Length > 0)
@@ -197,8 +211,16 @@ namespace FlyDisk
             else if (ConfigService.LastMigrationNotice.Length > 0)
             {
                 LogService.DebugFile(ConfigService.LastMigrationNotice);
-                Dialogs.Notice(null, Locale.T("dialog.configUpgraded"),
-                    Locale.T("main.msg.configUpgraded"));
+                if (ConfigService.LastMigrationSaveFailed)
+                {
+                    Dialogs.Fail(null, Locale.T("dialog.fail.configUpgradeSave"),
+                        Locale.T("main.msg.configUpgradeSaveFailed", ConfigService.LastMigrationNotice));
+                }
+                else
+                {
+                    Dialogs.Notice(null, Locale.T("dialog.configUpgraded"),
+                        Locale.T("main.msg.configUpgraded"));
+                }
             }
 
             // 首次打开：使用前风险确认。只有「同意并继续」才进入主界面；

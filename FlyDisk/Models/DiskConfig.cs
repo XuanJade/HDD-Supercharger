@@ -109,8 +109,20 @@ namespace FlyDisk.Models
         /// <summary>配置格式版本；缺失 / 不符 ⇒ 出厂重置（见 <see cref="ConfigService"/>）</summary>
         public int SchemaVersion { get; set; }
 
-        /// <summary>浅拷贝（字符串 / 值类型安全；列表按引用共享）。会话副本与 L2 校验都用它。</summary>
-        public DiskConfig Clone() => (DiskConfig)MemberwiseClone();
+        /// <summary>
+        /// 深拷贝：值类型直接复制，<see cref="DiskModes"/> / <see cref="L2Disks"/> 逐项 Clone，
+        /// 运行期卷/目录列表也各建一份。会话副本与 L2 校验都用它——调用方随后改列表不会回写全局配置。
+        /// </summary>
+        public DiskConfig Clone()
+        {
+            DiskConfig copy = (DiskConfig)MemberwiseClone();
+            copy.DiskModes = DiskModes == null ? new List<DiskModeConfig>() : DiskModes.Select(m => m.Clone()).ToList();
+            copy.L2Disks = L2Disks == null ? new List<L2DiskConfig>() : L2Disks.Select(e => e.Clone()).ToList();
+            copy.RuntimeJournalVolumes = RuntimeJournalVolumes == null ? new List<string>() : new List<string>(RuntimeJournalVolumes);
+            copy.RuntimeJournalCacheDirectories = RuntimeJournalCacheDirectories == null
+                ? new List<string>() : new List<string>(RuntimeJournalCacheDirectories);
+            return copy;
+        }
 
         // ===== 运行期（不落盘）=====
 
