@@ -529,7 +529,7 @@
   "settings.l1NoCap": "按水位（不限）",
   "settings.preheat": "启动后预热（仅极速盘，只读 L2）",
   "settings.preheatNeedsL1": "启动后预热（需先启用 L1 缓存）",
-  "settings.speedFixedSuffix": "（极速模式固定值）",
+  "settings.speedFixedSuffix": "（极速固定）",
   "settings.save": "确定并保存",
   "settings.docs": "帮助文档",
   "settings.groupDisk": "iSCSI 端点",

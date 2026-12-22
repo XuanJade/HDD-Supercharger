@@ -379,7 +379,8 @@ namespace FlyDisk
             lblEviction.Text = Locale.T("settings.eviction") + suffix;
             lblStop.Text = Locale.T("settings.stop") + suffix;
             lblSsdConservative.Text = Locale.T("settings.ssdConservative") + suffix;
-            lblGhostFraction.Text = Locale.T("settings.ghostFraction") + suffix;
+            // ghost 标签只有 150px 宽：不加后缀（会换行压到输入框），原文案/tooltip 已有说明。
+            lblGhostFraction.Text = Locale.T("settings.ghostFraction");
         }
 
         /// <summary>FD-138：引擎对窗口/宽限的夹取规则与设置界面同一套（窗口 [2,86400]、宽限 [1,窗口-1]）。</summary>

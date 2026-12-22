@@ -529,7 +529,7 @@
   "settings.l1NoCap": "Watermark only",
   "settings.preheat": "Preheat after start (Speed disks; L2 reads only)",
   "settings.preheatNeedsL1": "Preheat after start (requires L1 cache)",
-  "settings.speedFixedSuffix": " (fixed in Speed mode)",
+  "settings.speedFixedSuffix": " (Speed)",
   "settings.save": "OK and Save",
   "settings.docs": "Help",
   "settings.groupDisk": "iSCSI endpoint",
