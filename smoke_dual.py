@@ -177,6 +177,7 @@ def startup(ctx):
             note = f"{c['label']} 盘 {c['root']} 的总线类型是 {names}，这块测的是原盘。"
             print(f"注意：{note}")
         ctx["bus_notes"].append(note)
+        c["buses"] = buses
 
     size = prompt_size()
     for c in ctxs:
@@ -190,6 +191,8 @@ def startup(ctx):
                 f"当前 {ss.human(avail)}；请调小测试文件大小")
         c["dir"] = os.path.join(c["root"], DIR_NAME)
         c["path"] = os.path.join(c["dir"], FILE_NAME)
+        # FD-162：逐盘强制二次确认；未知总线或非 iSCSI 不再只警告后直接覆盖写入。
+        ss.confirm_write_target(c["root"], c["buses"], os.path.exists(c["path"]), f"{c['label']} 盘")
         try:
             os.makedirs(c["dir"], exist_ok=True)
         except OSError as ex:

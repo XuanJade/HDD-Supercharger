@@ -42,6 +42,7 @@
 import argparse
 import ctypes
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -135,6 +136,71 @@ kernel32.FindFirstChangeNotificationW.restype = wintypes.HANDLE
 kernel32.FindCloseChangeNotification.argtypes = [wintypes.HANDLE]
 kernel32.FindCloseChangeNotification.restype = wintypes.BOOL
 
+kernel32.GetVolumeNameForVolumeMountPointW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+kernel32.GetVolumeNameForVolumeMountPointW.restype = wintypes.BOOL
+kernel32.GetSystemWindowsDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+kernel32.GetSystemWindowsDirectoryW.restype = wintypes.UINT
+kernel32.GetWindowsDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+kernel32.GetWindowsDirectoryW.restype = wintypes.UINT
+kernel32.GetSystemDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+kernel32.GetSystemDirectoryW.restype = wintypes.UINT
+
+
+def _windows_dir(api):
+    buf = ctypes.create_unicode_buffer(520)
+    n = api(buf, len(buf))
+    return buf.value if n else ""
+
+
+def _drive_root(path):
+    drive, _ = os.path.splitdrive(os.path.abspath(path))
+    return (drive + os.sep) if drive else ""
+
+
+def _volume_guid(root):
+    buf = ctypes.create_unicode_buffer(256)
+    if not kernel32.GetVolumeNameForVolumeMountPointW(root, buf, len(buf)):
+        return None
+    return buf.value.rstrip("\\").upper()
+
+
+def protected_volume_roots():
+    """FD-165: boot/Windows directories (even mounted under another letter) and every pagefile volume."""
+    roots = set()
+    for key in ("SystemDrive", "SystemRoot"):
+        value = os.environ.get(key, "")
+        if value:
+            roots.add(_drive_root(value if key == "SystemRoot" else value + os.sep))
+    for api in (kernel32.GetSystemWindowsDirectoryW, kernel32.GetWindowsDirectoryW, kernel32.GetSystemDirectoryW):
+        value = _windows_dir(api)
+        if value:
+            roots.add(_drive_root(value))
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management") as key:
+            pages, _ = winreg.QueryValueEx(key, "PagingFiles")
+            for entry in pages:
+                first = str(entry).strip().split(None, 1)
+                if first:
+                    roots.add(_drive_root(first[0]))
+    except OSError:
+        pass
+    return {root for root in roots if root}
+
+
+def protected_volume_reason(letter, roots=None, guid_fn=_volume_guid):
+    """Return a reason when letter is the boot/Windows/pagefile volume, including alias drive letters."""
+    target = os.path.abspath(letter.rstrip(":\\") + ":\\")
+    target_guid = guid_fn(target)
+    for root in (protected_volume_roots() if roots is None else roots):
+        if os.path.normcase(os.path.abspath(root)) == os.path.normcase(target):
+            return f"启动/系统/分页文件所在卷 {root}"
+        root_guid = guid_fn(root)
+        if target_guid and root_guid and target_guid == root_guid:
+            return f"与受保护卷 {root} 是同一卷（盘符别名挂载）"
+    return ""
+
 
 def last_error_text(code=None):
     code = ctypes.get_last_error() if code is None else code
@@ -202,6 +268,16 @@ def poke_volume(letter):
         pass
 
 
+_last_unlocked_at = 0.0
+
+
+def is_transient_remount_error(err, now=None):
+    """FD-165: only NOT_READY(21), or ACCESS_DENIED(5) inside the short post-unlock remount window, is retryable."""
+    if err == 21:
+        return True
+    return err == 5 and ((time.monotonic() if now is None else now) - _last_unlocked_at) < 1.0
+
+
 def lock_cycle(letter, timeout=5.0):
     """一次完整的“锁定 + 解锁”，**每次都新开卷句柄**。
 
@@ -226,8 +302,10 @@ def lock_cycle(letter, timeout=5.0):
         try:
             ok, err = lock_volume(handle)
             if ok:
+                global _last_unlocked_at
                 unlock_volume(handle)
                 time.sleep(0.05)      # 给 NTFS 一点时间从"已卸载"状态回来
+                _last_unlocked_at = time.monotonic()
                 return True, ERROR_SUCCESS
             last_err = err
         finally:
@@ -256,9 +334,12 @@ def test_lock(letter, label, retries=5, delay=0.25):
             print(f"    {label:<52} 锁: 成功{note}")
             return True
         last_err = err
-        if attempt < retries:
+        # FD-165：只对短瞬态（重新挂载 21；上次解锁后 1s 内的 5）重试，其他错误立即判失败。
+        if attempt < retries and is_transient_remount_error(err):
             poke_volume(letter)
             time.sleep(delay)
+        elif attempt < retries:
+            break
 
     print(f"    {label:<52} 锁: 失败，错误码 {last_err} "
           f"({ctypes.FormatError(last_err).strip()})，已重试 {retries} 次")
@@ -273,8 +354,11 @@ def attempt_lock(letter, retries, label):
             suffix = "" if attempt == 1 else f"（第 {attempt} 次才成功）"
             print(f"    {label:<52} 锁: 成功{suffix}")
             return True
-        if attempt < retries:
+        if attempt < retries and is_transient_remount_error(err):
+            poke_volume(letter)
             time.sleep(0.2)
+        elif attempt < retries:
+            break
         else:
             print(f"    {label:<52} 锁: 失败，错误码 {err} "
                   f"({ctypes.FormatError(err).strip()})")
@@ -418,6 +502,7 @@ def main():
     parser.add_argument("--baseline-only", action="store_true", help="只重复测无人工句柄时的基线落锁（测误拒频率）")
     parser.add_argument("--baseline-repeat", type=int, default=10, help="--baseline-only 的重复次数（默认 10）")
     parser.add_argument("--hold-lock", type=int, default=0, help="锁住卷并保持 N 秒，观察锁住期间 IO 与解锁后卷状态")
+    parser.add_argument("--confirm", default="", help="非交互确认：必须精确填写 LOCK-VOLUME-PROBE；否则脚本要求终端输入")
     # 内部用：由子进程持有句柄，供"跨进程"用例使用
     parser.add_argument("--hold", help=argparse.SUPPRESS)
     parser.add_argument("--hold-access", default="0x80", help=argparse.SUPPRESS)
@@ -443,18 +528,33 @@ def main():
         print(f"盘符格式不对：{args.volume}")
         return 1
 
-    system_drive = os.environ.get("SystemDrive", "C:").rstrip(":")
-    if letter.upper() == system_drive.upper():
-        print("拒绝在系统盘上做这个实验。")
+    # FD-165：不只比较 SystemDrive 字母。启动卷挂在别的盘符、Windows 目录所在卷、分页文件卷都按卷 GUID 识别。
+    reason = protected_volume_reason(letter)
+    if reason:
+        print(f"拒绝在系统/启动/分页文件卷上做锁卷实验：{reason}")
         return 1
+
+    # FSCTL_LOCK_VOLUME 成功会让 NTFS 把普通卷当作已卸载，必须有明确的二次确认（选择盘符之后再来一次）。
+    token = "LOCK-VOLUME-PROBE"
+    if args.confirm != token:
+        print(f"警告：本实验会锁卷并触发 NTFS 卸载/重新挂载；请确保 {letter}: 是可丢弃数据的测试卷。")
+        try:
+            answer = input(f"确认请准确输入 {token} 继续（其他输入中止）：").strip()
+        except EOFError:
+            raise KeyboardInterrupt
+        if answer != token:
+            print("未确认，已中止；未创建或修改任何探测对象。")
+            return 1
 
     retries = 1 if args.strict else max(1, args.retries)
     root = f"{letter}:\\"
 
     created_file = False
     created_dir = False
-    probe_file = args.path or os.path.join(root, "flydisk_lock_probe.bin")
-    probe_dir = os.path.join(root, "flydisk_lock_probe_dir")
+    nonce = f"{os.getpid()}-{secrets.token_hex(4)}"
+    # FD-165：不再使用卷根固定文件名，避免覆盖/随后删除用户原有同名文件。
+    probe_file = args.path or os.path.join(root, f"flydisk_lock_probe.{nonce}.bin")
+    probe_dir = os.path.join(root, f"flydisk_lock_probe.{nonce}.d")
 
     results = []
 
@@ -465,13 +565,13 @@ def main():
 
         print("\n== 准备探测对象 ==")
         if not args.path:
-            with open(probe_file, "wb") as f:      # 写完就关，不保留句柄
+            with open(probe_file, "xb") as f:      # 独占新建；写完就关，不保留句柄
                 f.write(b"flydisk lock probe\n")
             created_file = True
         print(f"文件：{probe_file}")
 
         try:
-            os.makedirs(probe_dir, exist_ok=True)
+            os.mkdir(probe_dir)   # 独占新建，绝不接管/删除既有目录
             created_dir = True
             print(f"目录：{probe_dir}")
         except OSError as ex:
@@ -509,9 +609,9 @@ def main():
                     print(f"锁住期间列目录: 成功 {len(items)} 项")
                 except OSError as ex:
                     print(f"锁住期间列目录: 失败 {ex}")
-                test_write = os.path.join(root, "flydisk_lock_hold_test.bin")
+                test_write = os.path.join(root, f"flydisk_lock_hold_test.{nonce}.bin")
                 try:
-                    with open(test_write, "wb") as f:
+                    with open(test_write, "xb") as f:
                         f.write(b"x")
                     print("锁住期间写文件: 成功")
                     try:

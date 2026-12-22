@@ -242,6 +242,10 @@ class VerifyStats:
         elif len(self.problems) == self.MAX_PROBLEMS:
             self.problems.append("……（后续同类问题不再逐条列出）")
 
+    def record_read_error(self, path, error):
+        """FD-160: an OSError aborted this pass; count it as a failed verification, never as success."""
+        self._record(f"{path} 读取失败（OSError）：{error}")
+
     def verify_read(self, path, got, offset, length, seed):
         """把读到的字节与期望值比对。返回是否通过（不抛异常，问题记在 stats 里）。"""
         if len(got) != length:
@@ -658,6 +662,9 @@ def main():
                     run_once(tag, path, plan, direct, max_len, seed, verifies[label]))
             except OSError as ex:
                 print(f"  {tag:<16} 失败：{ex}")
+                # FD-160：读失败不是合法性能样本，也不能让 bad/checked 保持 0 后被报成“逐一相符”。
+                if verify and verifies.get(label) is not None:
+                    verifies[label].record_read_error(tag, ex)
                 results.setdefault(tag, []).append(float('nan'))
 
     print("\n=== 汇总（MiB/s） ===")

@@ -178,6 +178,53 @@ BUS_NAMES = {
 }
 
 
+def is_protected_write_volume(root):
+    """FD-162: never let destructive smoke tools touch the OS/program drive."""
+    target = os.path.normcase(os.path.abspath(root.rstrip("\\/") + os.sep))
+    for key in ("SystemDrive", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        value = os.environ.get(key, "")
+        if not value:
+            continue
+        drive, _ = os.path.splitdrive(os.path.abspath(value))
+        if drive and target == os.path.normcase(drive + os.sep):
+            return True
+    return False
+
+
+def required_write_confirmation(buses, will_overwrite):
+    """FD-162: exact token depends on risk; unknown bus is never treated as safe."""
+    if not buses:
+        raise PreconditionError("无法确定目标卷的总线类型，拒绝破坏性写入（不会把未知当作 iSCSI）")
+    non_iscsi = BUS_ISCSI not in buses
+    if non_iscsi and will_overwrite:
+        return "OVERWRITE-NON-ISCSI-DISK"
+    if non_iscsi:
+        return "WRITE-TO-NON-ISCSI-DISK"
+    if will_overwrite:
+        return "OVERWRITE-TEST-FILE"
+    return "WRITE-SMOKE-TEST-FILE"
+
+
+def confirm_write_target(root, buses, will_overwrite, label="", reader=input):
+    """FD-162: require an explicit typed confirmation for every destructive target."""
+    if is_protected_write_volume(root):
+        raise PreconditionError(f"{root} 是系统/程序所在卷，禁止运行破坏性冒烟测试")
+    token = required_write_confirmation(buses, will_overwrite)
+    names = "/".join(BUS_NAMES.get(b, str(b)) for b in buses) or "未知"
+    print()
+    print(f"!! {label} {root} 总线类型：{names}")
+    print("!! 接下来会在该卷创建并覆盖 FlyDisk 测试文件（test.bin），可能写满大量剩余空间。")
+    if BUS_ISCSI not in buses:
+        print("!! 这不是 iSCSI 加速盘：继续测的是原盘，且会真实覆盖写入该卷。")
+    prompt = (f"确认请准确输入 {token}（其他任何输入都中止，不会写入）：")
+    try:
+        answer = reader(prompt)
+    except EOFError:
+        raise KeyboardInterrupt
+    if answer.strip() != token:
+        raise PreconditionError("未完成破坏性写入二次确认；未创建/覆盖任何测试文件")
+
+
 class RawFile:
     """NO_BUFFERING 的原始文件句柄。
 
@@ -739,6 +786,44 @@ def phase_sequential(ctx, tag):
     ctx["phases"].append({"name": tag, "line": line, "mibs": mibs, "p50": p50, "p95": p95})
 
 
+def write_span_for_kind(kind, rnd, blk, block, align):
+    """FD-159: pure geometry for one write op; tests use it to prove partial/cross cases exist."""
+    if align <= 0 or align >= block or block % align != 0:
+        raise ValueError("write alignment must be a positive divisor smaller than block")
+    if kind == 0:          # 整块
+        return blk * block, block
+    if kind == 1:          # 块内部分覆盖（不按块对齐）
+        return blk * block + rnd.randrange(0, block // align) * align, align
+    if kind == 2:          # 骑块边界（尾扇区 + 下一块头扇区）
+        return (blk + 1) * block - align, 2 * align
+    raise ValueError("write kind out of range")
+
+
+def write_geometry(sector, minimum_block=ALIGN):
+    """FD-159: sector is the unbuffered-write granularity; keep it strictly smaller than a block (even for 4Kn)."""
+    sector = int(sector)
+    if sector <= 0:
+        raise ValueError("sector size must be positive")
+    return max(minimum_block, sector * 2), sector
+
+
+def self_test_write_geometry():
+    """FD-159 offline regression: block-aligned writes alone are not coverage."""
+    for sector in (512, 1024, 4096):
+        block, align = write_geometry(sector)
+        assert align < block and block % align == 0
+        partial = write_span_for_kind(1, random.Random(123), 7, block, align)
+        cross = write_span_for_kind(2, random.Random(123), 7, block, align)
+        assert partial[0] % block + partial[1] <= block and partial[1] == align and partial[1] < block, partial
+        assert 0 <= partial[0] % block < block, partial
+        assert cross[0] % block != 0 and cross[0] // block != (cross[0] + cross[1] - 1) // block, cross
+        assert cross[1] == 2 * align, cross
+        # kind 1 must be capable of every in-block sector offset, including the last one
+        offsets = {write_span_for_kind(1, random.Random(i), 3, block, align)[0] % block for i in range(256)}
+        assert any(o > 0 for o in offsets), offsets
+    return True
+
+
 def phase_write(ctx, args):
     block = ctx["block"]
     align = ctx["align"]
@@ -759,14 +844,7 @@ def phase_write(ctx, args):
             while ops < args.write_ops:
                 kind = rnd.randrange(3)
                 blk = rnd.randrange(0, nblocks - 1)
-                if kind == 0:          # 整块
-                    start, length = blk * block, block
-                elif kind == 1:        # 块内部分覆盖
-                    start = blk * block + rnd.randrange(0, block // align) * align
-                    length = align
-                else:                  # 骑块边界
-                    start = (blk + 1) * block - align
-                    length = 2 * align
+                start, length = write_span_for_kind(kind, rnd, blk, block, align)
                 if start + length > size:
                     continue
 
@@ -989,10 +1067,23 @@ def run_guarded(jobs, stop):
             stop.set()
 
     threads = [threading.Thread(target=runner, args=(job,), daemon=True) for job in jobs]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    started = []
+    try:
+        for t in threads:
+            t.start()
+            started.append(t)
+        for t in threads:
+            t.join()
+    except BaseException:
+        # FD-164：Ctrl+C/异常时先广播停止并等所有 worker 退出，绝不把仍在写盘的线程留给 teardown。
+        stop.set()
+        for t in started:
+            while t.is_alive():
+                try:
+                    t.join()
+                except KeyboardInterrupt:
+                    stop.set()
+        raise
     if errors:
         raise errors[0]
 
@@ -1085,9 +1176,11 @@ def phase_soak(ctx, args):
     workers = [threading.Thread(target=runner, args=(job,), daemon=True) for job in jobs]
     bar = Bar(args.seconds, "soak", unit="s")
     t0 = time.perf_counter()
-    for t in workers:
-        t.start()
+    started = []
     try:
+        for t in workers:
+            t.start()
+            started.append(t)
         while any(t.is_alive() for t in workers):
             elapsed = min(time.perf_counter() - t0, float(args.seconds))
             if elapsed > bar.n:
@@ -1096,9 +1189,15 @@ def phase_soak(ctx, args):
         if bar.n < args.seconds:
             bar.update(args.seconds - bar.n)
     finally:
+        # FD-164：Ctrl+C 在 sleep/进度条/join 任一点到达，都先 stop 并 join 全部已启动 worker，再关进度条/退出。
+        stop.set()
+        for t in started:
+            while t.is_alive():
+                try:
+                    t.join()
+                except KeyboardInterrupt:
+                    stop.set()
         bar.close()
-    for t in workers:
-        t.join()
     if errors:
         raise errors[0]
 
@@ -1275,7 +1374,9 @@ def startup(ctx):
 
     # 块大小 / 对齐只取该卷的扇区大小，不再依赖 L2 配置
     sector = volume_sector_size(ctx["root"])
-    block = ALIGN if sector <= ALIGN else sector
+    # FD-159：写粒度取物理/逻辑扇区，不再等于块大小；4Kn 盘也把测试块提升到 2×sector，
+    # 否则 kind 1/2 会退化成整块/两块整写。
+    block, align = write_geometry(sector)
     l1_bytes = int(max(0.0, threshold - baseline) * total)
     print(f"L1 估算（参考）：{human(l1_bytes)}  "
           f"= max(0, {threshold:.2f} − {baseline:.0%}) × {human(total)}")
@@ -1283,11 +1384,14 @@ def startup(ctx):
     ctx.update({
         "sector": sector,
         "block": block,
-        "align": block,
+        "align": align,
         "l1_bytes": l1_bytes,
         "size": size,
         "nblocks": size // block,
     })
+
+    # FD-162：在 os.makedirs/创建覆盖 test.bin 之前做强制风险确认；非 iSCSI 与覆盖分别用更严格口令。
+    confirm_write_target(ctx["root"], buses, os.path.exists(ctx["path"]), "被测盘")
 
     try:
         os.makedirs(ctx["dir"], exist_ok=True)
