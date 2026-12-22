@@ -348,6 +348,13 @@ namespace FlyDisk.Theming
         {
             button.Radius = DpiScale.S(button, ControlRadius);
             button.BorderWidth = nav ? 0f : 1f;
+            if (ThemeManager.IsHighContrast && button.Type == AntdUI.TTypeMini.Primary)
+            {
+                // 高对比度下主按钮仍保留 Primary 类型（AntdUI 以此用 BackColor/ForeColor 绘制），
+                // 但颜色改用系统 Highlight/HighlightText；改成 Default 会变成深底深字（2026-12-22 真机）。
+                button.BackColor = SystemColors.Highlight;
+                button.ForeColor = SystemColors.HighlightText;
+            }
             button.Font = hero ? UiFont(26f, FontStyle.Bold)
                 : nav || tool ? UiFont(12f)
                 : UiFont(11f);
