@@ -502,6 +502,13 @@ namespace FlyDisk.EngineIpc
                         SessionIdRequest req = EngineHostProtocol.FromElement<SessionIdRequest>(env.Payload)
                             ?? throw new InvalidOperationException("invalid tryReadSmartPage payload");
                         HostSession? session = FindSession(req.SessionId);
+                        // FD-020：失联对账/重连后，未知会话的读 RPC 也不得返回默认成功形状（否则 UI 会误清 host-lost）。
+                        if (session == null)
+                        {
+                            await conn.SendErrorAsync(env.Id, new EngineHostException(
+                                "unknown session: " + req.SessionId, "UnknownSession")).ConfigureAwait(false);
+                            return;
+                        }
                         bool ok = false;
                         byte[] page = Array.Empty<byte>();
                         if (session != null)
@@ -519,6 +526,13 @@ namespace FlyDisk.EngineIpc
                         SessionIdRequest req = EngineHostProtocol.FromElement<SessionIdRequest>(env.Payload)
                             ?? throw new InvalidOperationException("invalid createSnapshot payload");
                         HostSession? session = FindSession(req.SessionId);
+                        // FD-020：失联对账/重连后，未知会话的读 RPC 也不得返回默认成功形状（否则 UI 会误清 host-lost）。
+                        if (session == null)
+                        {
+                            await conn.SendErrorAsync(env.Id, new EngineHostException(
+                                "unknown session: " + req.SessionId, "UnknownSession")).ConfigureAwait(false);
+                            return;
+                        }
                         CacheStats stats;
                         if (session == null)
                         {
@@ -537,6 +551,13 @@ namespace FlyDisk.EngineIpc
                         SessionIdRequest req = EngineHostProtocol.FromElement<SessionIdRequest>(env.Payload)
                             ?? throw new InvalidOperationException("invalid getActiveConnections payload");
                         HostSession? session = FindSession(req.SessionId);
+                        // FD-020：失联对账/重连后，未知会话的读 RPC 也不得返回默认成功形状（否则 UI 会误清 host-lost）。
+                        if (session == null)
+                        {
+                            await conn.SendErrorAsync(env.Id, new EngineHostException(
+                                "unknown session: " + req.SessionId, "UnknownSession")).ConfigureAwait(false);
+                            return;
+                        }
                         int count = 0;
                         if (session != null)
                         {
