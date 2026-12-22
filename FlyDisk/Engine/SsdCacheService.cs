@@ -267,6 +267,8 @@ namespace FlyDisk.Engine
 
         /// <summary>FD-028：L2 账本/日志降级（本次不再持久化账本）。</summary>
         public bool LedgerPersistenceDegraded => _container != null && !_persistLedger;
+        /// <summary>FD-036：最近一次 CommitLedger 未能持久化账本的原因（空=成功）。</summary>
+        public string LedgerCommitError { get; private set; } = string.Empty;
 
         // ===== 计数（供每秒统计快照跨线程读取：只读计数器，不遍历集合）=====
         private long _usedSlots;
@@ -2169,15 +2171,23 @@ namespace FlyDisk.Engine
         public void CommitLedger(LedgerCommit kind, L2SourceState? sourceState = null)
         {
             if (kind == LedgerCommit.None) return;
+            LedgerCommitError = string.Empty;
             // FD-091：停止/提交前先让后台检查点退出（CancelAsyncCheckpointAndWait 会唤醒暂停等待并 Join）。
             CancelAsyncCheckpointAndWait();
-            if (_container == null || !_persistLedger) return;
+            if (_container == null) return;
+            if (!_persistLedger)
+            {
+                // FD-036：L2 日志/账本故障后本次停止不会再写新账本，必须让主界面可见，不能只等下轮 T6 才发现。
+                LedgerCommitError = Locale.T("engine.l2.commitLedgerUnavailable");
+                return;
+            }
             if (_freezeTimedOut)
             {
                 // FD-096：Freeze 超时说明仍有变更在改 _blocksByIndex/_mRing/_log；不能序列化撕裂快照。
                 // 不写检查点/不追加日志，直接停用本次账本（下次启动按旧日志/未 Clean 状态走校验）。
                 _persistLedger = false;
                 _failed = true;
+                LedgerCommitError = Locale.T("engine.l2.commitLedgerFreezeTimeout");
                 LogService.DebugFile("W9：Freeze 未等在途变更退场，拒绝写账本快照（fail-closed，不落撕裂状态）");
                 return;
             }
@@ -2220,6 +2230,7 @@ namespace FlyDisk.Engine
             }
             catch (Exception ex)
             {
+                LedgerCommitError = ex.Message;
                 LogService.DebugFile(
                     $"SSD 二级缓存账本提交失败（本次运行不会被下次开机认可，缓存数据本身不受影响）：{ex.Message}");
                 // FD-099：补救分支可能已把 _log 置 null 或未置 Faulted（例如 log-reset 阶段抛错），

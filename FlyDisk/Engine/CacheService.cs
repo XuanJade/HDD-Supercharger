@@ -110,6 +110,8 @@ namespace FlyDisk.Engine
         private long _releasedSlabs;                      // 累计归还给系统的 Slab 数
         private long _watermarkEvictions;                 // 水位（主动）淘汰触发的次数
         private Timer? _levelTimer;                       // 水位节拍：越过 EvictionThreshold 就主动淘汰 + 归还空闲 Slab
+        /// <summary>FD-036：最近一次 CommitLedger 的账本持久化失败原因；空=成功/不适用。</summary>
+        public string LastLedgerCommitError { get; private set; } = string.Empty;
         // 水位越线、而这一拍**一块都淘汰不掉** ⇒ L1 里已没有"可回收的冷块"（空、或只剩刚访问过的热块），
         // 越线是别的进程造成的。此时临时关上 L1 的接纳，直到水位回落到淘汰线以下（见 CanCache）。
         private volatile bool _l1Suspended;
@@ -419,22 +421,32 @@ namespace FlyDisk.Engine
         public void CommitLedger(LedgerCommit kind, L2SourceState? sourceState = null)
         {
             if (Interlocked.Exchange(ref _shutdown, 1) != 0) return;
+            LastLedgerCommitError = string.Empty;
 
-            // 节拍会改内存索引，必须在序列化之前完全退出
+            // 节拍会改内存索引，必须在序列化之前完全退出（并等待正在执行的回调结束）
+            StopLevelTimer();
+
+            try
+            {
+                _ssd?.CommitLedger(kind, sourceState);
+                if (!string.IsNullOrEmpty(_ssd?.LedgerCommitError))
+                    LastLedgerCommitError = _ssd!.LedgerCommitError;
+            }
+            catch (Exception ex)
+            {
+                LastLedgerCommitError = ex.Message;
+                LogService.DebugFile($"提交 L2 账本时出错：{ex.Message}");
+            }
+        }
+
+        /// <summary>停水位节拍并等待已经在跑的 Tick 退出；可重复调用。</summary>
+        private void StopLevelTimer()
+        {
             Timer? timer = Interlocked.Exchange(ref _levelTimer, null);
             if (timer != null)
             {
                 using var done = new ManualResetEvent(false);
                 if (timer.Dispose(done)) done.WaitOne();
-            }
-
-            try
-            {
-                _ssd?.CommitLedger(kind, sourceState);
-            }
-            catch (Exception ex)
-            {
-                LogService.DebugFile($"提交 L2 账本时出错：{ex.Message}");
             }
         }
 
@@ -447,6 +459,10 @@ namespace FlyDisk.Engine
         /// </summary>
         public void Release()
         {
+            // FD-036：Release 可能由异常/启动清理单独到达（未必先走 CommitLedger）；
+            // 必须先置 shutdown 并等水位 Timer 的回调退出，再释放 Slab，禁止回调触碰已释放内存。
+            Interlocked.Exchange(ref _shutdown, 1);
+            StopLevelTimer();
             try { _ssd?.Release(); }
             catch (Exception ex)
             {

@@ -3134,6 +3134,7 @@ namespace FlyDisk
                                 return;
                             }
                             _sessions.Remove(session);
+                            ReportLedgerCommitWarning(session, forcedResult);
                             ReportDrainResult(session, forcedResult.Drain);
                             Log(Locale.T("main.log.stopForced", DiskText.Full(session.Disk, forceOffline: true),
                                 LedgerText(session.Engine.LastLedgerCommit)));
@@ -3168,6 +3169,7 @@ namespace FlyDisk
                             catch (Exception ex) { LogService.DebugFile($"停止后强制收尾提示失败：{ex.Message}"); }
                         }
                     }
+                    ReportLedgerCommitWarning(session, stopped);
                     if (session.Engine.IsStopping)
                     {
                         // FD-010：写回线程/在途 IO 到达硬上限仍未退出时引擎保留 _cleanupPending；
@@ -3340,6 +3342,7 @@ namespace FlyDisk
                 return false;
             }
 
+            ReportLedgerCommitWarning(session, forced);
             if (session.Engine.IsStopping)
             {
                 Log(Locale.T("main.log.stopCleanupPending", DiskText.Full(session.Disk, forceOffline: true)));
@@ -3372,6 +3375,21 @@ namespace FlyDisk
             state.LastDroppedBytes = drain.DroppedBytes;
             state.LastDroppedUtc = utc;
             state.LastDroppedReason = drain.GuardFrozen ? "guard-frozen" : reason;
+        }
+
+        /// <summary>FD-036：L2 账本提交失败不再只进诊断日志；正常停止后主界面必须可见。关闭应用途中不阻塞。</summary>
+        private void ReportLedgerCommitWarning(Session session, EngineResult result)
+        {
+            if (string.IsNullOrEmpty(result.LedgerCommitWarning)) return;
+            string diskText = DiskText.Full(session.Disk, forceOffline: true);
+            Log(Locale.T("main.log.ledgerCommitWarning", diskText, result.LedgerCommitWarning));
+            if (_shutdownClosing) return;
+            try
+            {
+                Dialogs.Notice(this, Locale.T("stop.ledgerCommitWarning.title"),
+                    Locale.T("stop.ledgerCommitWarning.body", diskText, result.LedgerCommitWarning));
+            }
+            catch (Exception ex) { LogService.DebugFile($"停止后 L2 账本告警提示失败：{ex.Message}"); }
         }
 
         private void ReportDrainResult(Session session, DrainResult? drain,

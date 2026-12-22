@@ -447,6 +447,7 @@ namespace FlyDisk.EngineIpc
         public uint LogoutRc { get; set; }
         public DrainResult? Drain { get; set; }
         public bool PostLogoutForcedDirty { get; set; }
+        public string LedgerCommitWarning { get; set; } = string.Empty;
 
         public static EngineResultWire From(EngineResult result) => new()
         {
@@ -457,10 +458,12 @@ namespace FlyDisk.EngineIpc
             LogoutRc = result.LogoutRc,
             Drain = result.Drain,
             PostLogoutForcedDirty = result.PostLogoutForcedDirty,
+            LedgerCommitWarning = result.LedgerCommitWarning,
         };
 
         public EngineResult ToEngineResult() =>
-            EngineResult.FromParts(Outcome, Message, FailureKind, Connections, LogoutRc, Drain, PostLogoutForcedDirty);
+            EngineResult.FromParts(Outcome, Message, FailureKind, Connections, LogoutRc, Drain, PostLogoutForcedDirty,
+                LedgerCommitWarning ?? string.Empty);
     }
 
     public sealed class SessionDescriptorWire

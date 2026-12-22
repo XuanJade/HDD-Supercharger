@@ -36,10 +36,17 @@ namespace FlyDisk.Engine
         #region 安全诊断文件日志
 
         private static readonly object _debugFileLock = new object();
-        private const long DebugFileRotateBytes = 8 * 1024 * 1024;
+        private const long DefaultDebugFileRotateBytes = 8 * 1024 * 1024;
+
+        /// <summary>仅测试/诊断隔离使用：不改全局 ServiceConstants，生产为 null。</summary>
+        internal static string? DataDirectoryOverrideForTests { get; set; }
+        internal static long? DebugFileRotateBytesOverrideForTests { get; set; }
+        private static string DataDirectory => string.IsNullOrEmpty(DataDirectoryOverrideForTests)
+            ? ServiceConstants.DataDirectory : DataDirectoryOverrideForTests!;
+        private static long DebugFileRotateBytes => DebugFileRotateBytesOverrideForTests ?? DefaultDebugFileRotateBytes;
 
         /// <summary>安全诊断日志文件路径（位于 %ProgramData%\FlyDisk）</summary>
-        public static readonly string DebugLogFilePath = Path.Combine(ServiceConstants.DataDirectory, "debug-security.log");
+        public static string DebugLogFilePath => Path.Combine(DataDirectory, "debug-security.log");
 
         /// <summary>
         /// 逐笔高频痕迹是否落盘（由启动时按 config.json 的 TraceFileLogging 设置）。
@@ -75,18 +82,23 @@ namespace FlyDisk.Engine
             {
                 lock (_debugFileLock)
                 {
-                    Directory.CreateDirectory(ServiceConstants.DataDirectory);
-                    string oldPath = Path.Combine(ServiceConstants.DataDirectory, "debug-security.old.log");
-                    if (File.Exists(DebugLogFilePath) && new FileInfo(DebugLogFilePath).Length > DebugFileRotateBytes)
-                        File.Move(DebugLogFilePath, oldPath, true);
-                    // W14：UI 与 EngineHost 两个进程共用这份诊断日志；用 ReadWrite/Delete 共享
-                    // 打开并短暂重试，避免并发追加时因共享冲突静默丢日志。
+                    string dataDir = DataDirectory;
+                    Directory.CreateDirectory(dataDir);
+                    string logPath = DebugLogFilePath;
+                    string oldPath = Path.Combine(dataDir, "debug-security.old.log");
+                    string gatePath = Path.Combine(dataDir, "debug-security.lock");
+                    // FD-036：UI 与 EngineHost（含 Session0 服务）可能同时追加/轮转。
+                    // 本地 lock 只串行化本进程线程；跨进程轮转必须把“查长度→File.Move→追加”放在同一道文件闸里。
+                    using FileStream? gate = TryAcquireCrossProcessGate(gatePath);
+                    if (gate != null && File.Exists(logPath) && new FileInfo(logPath).Length > DebugFileRotateBytes)
+                        File.Move(logPath, oldPath, true);
+                    // 用 ReadWrite/Delete 共享打开并短暂重试，避免并发追加共享冲突。
                     byte[] bytes = Encoding.UTF8.GetBytes($"{DateTime.Now:HH:mm:ss.fff} {line}{Environment.NewLine}");
                     for (int attempt = 0; attempt < 4; attempt++)
                     {
                         try
                         {
-                            using var stream = new FileStream(DebugLogFilePath, FileMode.Append,
+                            using var stream = new FileStream(logPath, FileMode.Append,
                                 FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
                             stream.Write(bytes, 0, bytes.Length);
                             break;
@@ -102,6 +114,27 @@ namespace FlyDisk.Engine
             {
                 // 诊断日志失败不影响块设备主流程
             }
+        }
+
+        /// <summary>跨进程文件闸：拿不到时最多重试一秒，仍失败则退回仅追加、不求轮转（宁可日志略大也不丢旧日志）。</summary>
+        private static FileStream? TryAcquireCrossProcessGate(string path)
+        {
+            for (int attempt = 0; attempt < 100; attempt++)
+            {
+                try
+                {
+                    return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None);
+                }
+                catch (IOException) when (attempt < 99)
+                {
+                    Thread.Sleep(10);
+                }
+                catch (IOException)
+                {
+                    return null;
+                }
+            }
+            return null;
         }
 
         /// <summary>该行是否属于"逐笔高频成功路径痕迹"（见 TracePrefixes）</summary>

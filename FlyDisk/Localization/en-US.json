@@ -1028,6 +1028,12 @@
   "engine.l2.memoryBudget": "L2 indexes would use about {0}, above the 10% physical-memory budget {1} ({2} slots). Increase the block size or lower the L2 limit in L2 Management, then start again.",
   "engine.l2.aclFailed": "The access control on the L2 cache directory {0} could not be restricted to Administrators/SYSTEM only ({1}). The directory must be on NTFS; fix its permissions or choose another cache volume before starting.",
   "engine.l2.probeFailed": "Failed to probe the L2 state ({0}): {1}",
+  "stop.ledgerCommitFailed": "L2 ledger commit failed: {0}. Stopping finished, but this ledger may not be trusted at next start; verify or clear L2 as prompted next time and inspect debug-security.log.",
+  "stop.ledgerCommitWarning.title": "L2 ledger was not written",
+  "stop.ledgerCommitWarning.body": "{0}\r\n\r\n{1}\r\n\r\nThe disk has stopped and cleanup finished; next time verify or clear the L2 cache as prompted and inspect debug-security.log.",
+  "main.log.ledgerCommitWarning": "{0}: {1}",
+  "engine.l2.commitLedgerUnavailable": "L2 ledger persistence was already disabled by an earlier metadata fault, so this stop cannot write a new ledger; next start will require verifying or clearing the L2 cache.",
+  "engine.l2.commitLedgerFreezeTimeout": "L2 freeze timed out while changes were still in flight; writing a possibly torn ledger snapshot was refused. Next start will require verifying or clearing the L2 cache.",
   "engine.host.missingExecutable": "The engine host executable {0} was not found: startup is refused instead of silently falling back to an in-process engine. Reinstall or extract the complete FlyDisk package (it must include FlyDisk.EngineHost.exe and FlyDisk.EngineCore.dll).",
 
   "engine.stop.pending": "Waiting for disk I/O to finish. Please wait.",

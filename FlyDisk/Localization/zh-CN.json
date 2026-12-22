@@ -1028,6 +1028,12 @@
   "engine.l2.memoryBudget": "L2 索引预计占用 {0}，超过物理内存 10% 预算 {1}（{2} 槽）。请把「L2 管理」里的块大小调大或降低 L2 上限后再启动。",
   "engine.l2.aclFailed": "L2 缓存目录 {0} 的访问控制无法收紧为仅 Administrators/SYSTEM（{1}）。该目录必须是 NTFS；请修正权限或更换缓存卷后再启动。",
   "engine.l2.probeFailed": "探测 L2 状态失败（{0}）：{1}",
+  "stop.ledgerCommitFailed": "L2 账本提交失败：{0}。停止已收尾，但本次账本可能无法在下次启动采信；请在下次启动时按提示校验或清空 L2，并查看 debug-security.log。",
+  "stop.ledgerCommitWarning.title": "L2 账本未能写入",
+  "stop.ledgerCommitWarning.body": "{0}\r\n\r\n{1}\r\n\r\n磁盘已停止并完成收尾；请在下次启动时按提示校验或清空 L2 缓存，并查看 debug-security.log。",
+  "main.log.ledgerCommitWarning": "{0}：{1}",
+  "engine.l2.commitLedgerUnavailable": "L2 账本此前已停用（元数据故障），本次停止不会再写入新账本；下次启动会要求校验或清空 L2 缓存。",
+  "engine.l2.commitLedgerFreezeTimeout": "L2 冻结超时，仍有在途变更；已拒绝写入可能撕裂的账本快照。下次启动会要求校验或清空 L2 缓存。",
   "engine.host.missingExecutable": "找不到引擎宿主程序 {0}：拒绝启动，不会静默退回界面进程内引擎。请重新安装/解压完整的 FlyDisk 发布包（需同时包含 FlyDisk.EngineHost.exe 与 FlyDisk.EngineCore.dll）。",
 
   "engine.stop.pending": "正在等待硬盘读写结束，请稍候。",

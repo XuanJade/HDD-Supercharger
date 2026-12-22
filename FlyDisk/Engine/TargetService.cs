@@ -226,6 +226,8 @@ namespace FlyDisk.Engine
 
         /// <summary>上一次停止提交的账本类型（供界面在日志里写"干净 / 脏"）</summary>
         public LedgerCommit LastLedgerCommit { get; private set; }
+        /// <summary>FD-036：本次停止的 L2 持久化失败告警（已本地化；空=无）。</summary>
+        public string LastLedgerCommitWarning { get; private set; } = string.Empty;
 
         /// <summary>
         /// W8.2-4（K）上一次正常停止“锁卷 + 克隆盘临时脱机 + 登出”花掉的毫秒数
@@ -968,13 +970,14 @@ namespace FlyDisk.Engine
                     Report(StopPhase.Draining);
                     DrainResult? forcedDrain = StopCoreCore(restoreDeviceState: false, forceDirtyLedger: true,
                         drainPrompt: null, abandonWritesWithoutDrain: true, drainDeadlineTick: 0);
-                    return EngineResult.SuccessWithDrain(forcedDrain, postLogoutForcedDirty: true, message: message);
+                    return EngineResult.SuccessWithDrain(forcedDrain, postLogoutForcedDirty: true, message: message,
+                        ledgerCommitWarning: LastLedgerCommitWarning);
                 }
 
                 Report(StopPhase.Draining);
                 DrainResult? drain = StopCoreCore(restoreDeviceState: false, forceDirtyLedger: false,
                     drainPrompt: drainPrompt, abandonWritesWithoutDrain: !verifyVolumes, drainDeadlineTick: 0);
-                return EngineResult.SuccessWithDrain(drain);
+                return EngineResult.SuccessWithDrain(drain, ledgerCommitWarning: LastLedgerCommitWarning);
             }
             finally
             {
@@ -1175,7 +1178,7 @@ namespace FlyDisk.Engine
             // 否则旧会话的门户清理可能晚到并删掉下一次启动新建的门户。
             FinishForceStopCleanup(_initiator);
 
-            return EngineResult.SuccessWithDrain(drain);
+            return EngineResult.SuccessWithDrain(drain, ledgerCommitWarning: LastLedgerCommitWarning);
         }
 
         /// <summary>FD-080：强制停止返回前完成（并等待）iSCSI 清理尝试，令其与下一次启动有序。</summary>
@@ -1334,6 +1337,7 @@ namespace FlyDisk.Engine
         private DrainResult? StopCoreCore(bool restoreDeviceState, bool forceDirtyLedger,
             Func<DrainResult, int>? drainPrompt, bool abandonWritesWithoutDrain, long drainDeadlineTick)
         {
+            LastLedgerCommitWarning = string.Empty;
             // ⓪ 自动挂载会话由调用方在进入 StopCore 之前摘除：
             //    StopRunningCore 会按 0s / 0.5s / 1s 重试 3 次，StopForShutdownCore 只试一次。
 
@@ -1494,9 +1498,16 @@ namespace FlyDisk.Engine
 
                 cache?.FreezeForShutdown();
                 cache?.CommitLedger(commit, sourceState);
+                string ledgerError = cache?.LastLedgerCommitError ?? string.Empty;
+                if (ledgerError.Length > 0)
+                {
+                    LastLedgerCommitWarning = Locale.T("stop.ledgerCommitFailed", ledgerError);
+                    LogService.DebugFile($"停止：{LastLedgerCommitWarning}");
+                }
             }
             catch (Exception ex)
             {
+                LastLedgerCommitWarning = Locale.T("stop.ledgerCommitFailed", ex.Message);
                 LogService.DebugFile($"提交 L2 账本时出错：{ex.Message}");
             }
             ledgerCommitted = true;
@@ -1589,8 +1600,21 @@ namespace FlyDisk.Engine
                     if (!ledgerCommitted)
                     {
                         LastLedgerCommit = LedgerCommit.Dirty;
-                        try { cache?.FreezeForShutdown(); cache?.CommitLedger(LedgerCommit.Dirty, null); }
-                        catch (Exception ledgerEx) { LogService.DebugFile($"停止收尾异常：提交脏账本失败：{ledgerEx.Message}"); }
+                        try
+                    {
+                        cache?.FreezeForShutdown(); cache?.CommitLedger(LedgerCommit.Dirty, null);
+                        string ledgerError = cache?.LastLedgerCommitError ?? string.Empty;
+                        if (ledgerError.Length > 0)
+                        {
+                            LastLedgerCommitWarning = Locale.T("stop.ledgerCommitFailed", ledgerError);
+                            LogService.DebugFile($"停止收尾异常：{LastLedgerCommitWarning}");
+                        }
+                    }
+                        catch (Exception ledgerEx)
+                        {
+                            LastLedgerCommitWarning = Locale.T("stop.ledgerCommitFailed", ledgerEx.Message);
+                            LogService.DebugFile($"停止收尾异常：提交脏账本失败：{ledgerEx.Message}");
+                        }
                     }
                 }
                 finally
@@ -2832,7 +2856,7 @@ namespace FlyDisk.Engine
     {
         private EngineResult(EngineOutcome outcome, string message,
             StopFailureKind failureKind = StopFailureKind.None, int connections = 0, uint logoutRc = 0,
-            DrainResult? drain = null, bool postLogoutForcedDirty = false)
+            DrainResult? drain = null, bool postLogoutForcedDirty = false, string ledgerCommitWarning = "")
         {
             Outcome = outcome;
             Message = message;
@@ -2841,6 +2865,7 @@ namespace FlyDisk.Engine
             LogoutRc = logoutRc;
             Drain = drain;
             PostLogoutForcedDirty = postLogoutForcedDirty;
+            LedgerCommitWarning = ledgerCommitWarning ?? string.Empty;
         }
 
         /// <summary>结果分类（决定 UI 走哪个分支）</summary>
@@ -2864,6 +2889,9 @@ namespace FlyDisk.Engine
         /// <summary>FD-009：登出并提交 K 门后仍有连接/在途读写，已自动改走强制停止并落脏账本；Message 给出原因。</summary>
         public bool PostLogoutForcedDirty { get; }
 
+        /// <summary>FD-036：停止已收尾但 L2 账本未能持久化时给用户的本地化告警（空=无）。</summary>
+        public string LedgerCommitWarning { get; }
+
         /// <summary>是否成功</summary>
         public bool Ok => Outcome == EngineOutcome.Ok;
 
@@ -2871,11 +2899,12 @@ namespace FlyDisk.Engine
         public static readonly EngineResult Success = new(EngineOutcome.Ok, string.Empty);
 
         /// <summary>成功并携带 drain 结果（W8.2-6）；FD-009 可同时标注“登出后不可回滚，已自动落脏强停”。</summary>
-        public static EngineResult SuccessWithDrain(DrainResult? drain, bool postLogoutForcedDirty = false, string message = "") =>
-            drain == null && !postLogoutForcedDirty
+        public static EngineResult SuccessWithDrain(DrainResult? drain, bool postLogoutForcedDirty = false, string message = "",
+            string ledgerCommitWarning = "") =>
+            drain == null && !postLogoutForcedDirty && string.IsNullOrEmpty(ledgerCommitWarning)
                 ? Success
                 : new EngineResult(EngineOutcome.Ok, message ?? string.Empty, drain: drain,
-                    postLogoutForcedDirty: postLogoutForcedDirty);
+                    postLogoutForcedDirty: postLogoutForcedDirty, ledgerCommitWarning: ledgerCommitWarning);
 
         /// <summary>被拒：直接提示用户</summary>
         public static EngineResult Reject(string message) => new(EngineOutcome.Rejected, message);
@@ -2887,9 +2916,9 @@ namespace FlyDisk.Engine
         /// <summary>W14：从 EngineHost 的跨进程线缆数据还原结果（字段与私有构造一致）。</summary>
         public static EngineResult FromParts(EngineOutcome outcome, string message,
             StopFailureKind failureKind = StopFailureKind.None, int connections = 0, uint logoutRc = 0,
-            DrainResult? drain = null, bool postLogoutForcedDirty = false)
+            DrainResult? drain = null, bool postLogoutForcedDirty = false, string ledgerCommitWarning = "")
             => new(outcome, message ?? string.Empty, failureKind, connections, logoutRc, drain,
-                postLogoutForcedDirty);
+                postLogoutForcedDirty, ledgerCommitWarning);
     }
 
     /// <summary>停止失败的原因分类（界面据此决定正文与可选出口）</summary>

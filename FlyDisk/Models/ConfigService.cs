@@ -16,7 +16,9 @@
 // along with FlyDisk.  If not, see <https://www.gnu.org/licenses/>.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 
 namespace FlyDisk.Models
@@ -80,6 +82,7 @@ namespace FlyDisk.Models
                 {
                     return ResetToDefault("config.json 解析结果为空");
                 }
+                NormalizeCollections(config);
                 if (TryMigrate(config, out string migrationNotice))
                 {
                     LastMigrationNotice = migrationNotice;
@@ -103,6 +106,13 @@ namespace FlyDisk.Models
                 // 只有"读到了文本但内容不合格"才走这里：保留旧文件（唯一备份名）、出厂重置。
                 return ResetToDefault(ex.Message);
             }
+        }
+
+        /// <summary>FD-036：JSON 的 null/数组中的 null 归一为可用空集合，不把可解释字段当作损坏配置。</summary>
+        internal static void NormalizeCollections(DiskConfig config)
+        {
+            config.L2Disks = (config.L2Disks ?? new List<L2DiskConfig>()).Where(e => e != null).ToList();
+            config.DiskModes = (config.DiskModes ?? new List<DiskModeConfig>()).Where(e => e != null).ToList();
         }
 
         /// <summary>
