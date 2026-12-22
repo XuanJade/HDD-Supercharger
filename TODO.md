@@ -1,5 +1,6 @@
 # TODO —— 未完成事项
 > **Gate 4 自动阶段（2026-12-21，验证 HEAD `119a313`，全量 1623/0；新增 114）**：FD-019~022、110~126 已逐项处理；**FD-020 部分未闭环**（宿主失联 UI 对账、SessionId 串行化、服务停止总时限）；FD-019/022 等管理员真机与畸形包 fuzz 待验。未 push、未进入 Gate5。详见 `docs/Gate4_宿主安全与并发修复执行记录_20261221.md`。
+> **2026-12-22 Gate4 第一轮真机（用户授权）**：在既有授权源盘 K:（Disk8）完成：正式 UI 启动→自动 CHAP 登录→正常停止自动回联机；杀 UI 后 EngineHost 保活且重开重新附着；medium 连宿主管道被拒/提权可连、凭据 ACL 仅 SYSTEM+Administrators；无/错 CHAP 被拒、正确登录成功；Rescue 运行中/仅宿主时守卫均 exit3 拒绝；实网超大 ExpectedDataTransferLength（0x7FFFFFFF/0x80000000）被拒且宿主存活、随后重登成功；最终基线 mismatch0、无进程/缓存、Disk8 Online !RO。**FD-020 仍未闭环、未做宿主被杀注入；不宣称完整 Gate4 通过。** 详见 `FlyDisk/docs/Gate4_真机测试记录_20261222.md`。
 > **Gate 3 自动阶段交付（2026-12-21，验证 HEAD `d8f5bbb`，全量1509/0）**：16项自动范围交付；未做管理员真机/未push。残余：FD-023 ModeSense10与真实HDD RPM；FD-017 >4M槽同步回退/SLA；FD-018/024/109等管理员真机待验。详见 `docs/Gate3_停止启动与读路径修复执行记录_20261221.md`。
 > **Gate 2 完成（2026-12-21，验证 HEAD `c2ec22d`，全量 1388/0）**：W9 状态机 **25/25 关闭**（高优先 8/8）；**FD-091 已按方案 B 实现异步检查点**（短暂停快照/后台写 index.async.tmp/尾日志续接，16/0）。按 G2-05 可通过 Gate2；正式延迟 SLA 基准、双 File.Replace 崩溃注入为残余验证项。详见 `docs/Gate2_W9账本修复执行记录_20261221.md`。
 

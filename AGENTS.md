@@ -15,6 +15,7 @@
 **当前状态（2026-12-21 更新）**
 
 > **Gate 4 自动阶段交付（2026-12-21，验证 HEAD `119a313`，全量 1623 passed / 0 failed；起点 1509/0，新增 114）**：21 项均已处理；7 个修复提交（同族合并）+ Rescue/守卫等专项 114 条；四构建 0 error、Rescue selftest 54 checks。**未做管理员真机、未 push**；**FD-020 仍部分未闭环**（宿主失联 UI 对账、按 SessionId 串行化、服务停止总时限），FD-019/022 真机与畸形包 fuzz 待验。**结论=自动范围测试通过、真机待验且 FD-020 未闭环，不能宣称完整 Gate4 通过/未进入 Gate5。** 详见 `docs/Gate4_宿主安全与并发修复执行记录_20261221.md`。
+> **2026-12-22 Gate4 第一轮真机（用户授权）**：在既有授权源盘 K:（Disk8）完成：正式 UI 启动→自动 CHAP 登录→正常停止自动回联机；杀 UI 后 EngineHost 保活且重开重新附着；medium 连宿主管道被拒/提权可连、凭据 ACL 仅 SYSTEM+Administrators；无/错 CHAP 被拒、正确登录成功；Rescue 运行中/仅宿主时守卫均 exit3 拒绝；实网超大 ExpectedDataTransferLength（0x7FFFFFFF/0x80000000）被拒且宿主存活、随后重登成功；最终基线 mismatch0、无进程/缓存、Disk8 Online !RO。**FD-020 仍未闭环、未做宿主被杀注入；不宣称完整 Gate4 通过。** 详见 `FlyDisk/docs/Gate4_真机测试记录_20261222.md`。
 > **Gate 3 自动阶段交付（2026-12-21，验证 HEAD `d8f5bbb`，全量 1509 passed / 0 failed；起点 1388/0，新增 121）**：16 项自动范围已交付：FD-009~018/023/024/106~109；12 个逻辑提交（FD-013 同源 Gate1 FD-051；FD-106~109 合一个提交），UI/Host/Tests/Rescue 四构建 0 error。**未做管理员真机、未 push**；FD-023 的 ModeSense10(0x5A)/真机 CDB 与真实 HDD RPM 未完成（VPD 0xB0/0xB1、NAA6 自动已修），FD-017 核心同源 FD-091+观测已补但 >4M 槽同步回退/真实64MiB SLA 未做；详见 `FlyDisk/docs/Gate3_停止启动与读路径修复执行记录_20261221.md`。**结论=自动测试通过、真机待验，不能称完整 Gate3 通过。**
 > **Gate 2 完成（2026-12-21，验证 HEAD `c2ec22d`，全量 1388 passed / 0 failed）**：W9 账本状态机 **25/25 项关闭**，8 个高优先全过。**FD-091 已按建议方案 B 实现**：短暂停快照 → 后台写 `index.async.tmp` → 尾日志续接（FD-091 16/0）；方案 A 独立空闲定时器未落地，正式延迟 SLA 基准未做。按 G2-05 可通过 Gate2、可进入下一 Gate（本轮止步 Gate2，未开始 Gate3）。逐项见 `docs/Gate2_W9账本修复执行记录_20261221.md`；未 push、未真机。
 
