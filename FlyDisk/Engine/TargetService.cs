@@ -66,6 +66,8 @@ namespace FlyDisk.Engine
         private BlockSourceInfo? _sourceInfo;
 
         private CacheService? _cache;
+        /// <summary>FD-035：停止时 Freeze/Commit/Release 的缓存/日志协调器（与 _cache 同生命周期）。</summary>
+        private CacheLogCoordinator? _cacheLog;
         private CachedPhysicalDisk? _disk;
 
         /// <summary>本地会话开始时读到的 SMART 计数（用于停服时证明计数通道是活的；未读取时为 default）</summary>
@@ -551,6 +553,7 @@ namespace FlyDisk.Engine
             }
 
             _cache = new CacheService(_config, info, geometry, policy, replayRanges);
+            _cacheLog = new CacheLogCoordinator(_cache);
             string? journalPath = ResolveJournalPath(info, policy, identityHash);
 
             // W8.1：读路径拆不拆、源盘能并发几个，一次算清交给 LUN 后端。
@@ -1401,6 +1404,9 @@ namespace FlyDisk.Engine
 
             CachedPhysicalDisk? disk = _disk;
             CacheService? cache = _cache;
+            CacheLogCoordinator? cacheLog = _cacheLog;
+            // 兼容仅注入 _cache 的既有停止门/异常收尾测试夹：没有显式协调器时按同一 CacheService 懒建。
+            if (cacheLog == null && cache != null) cacheLog = new CacheLogCoordinator(cache);
             PhysicalDiskHandle? device = _device;
 
             _server = null;
@@ -1409,6 +1415,7 @@ namespace FlyDisk.Engine
             _virtualTarget = null;
             _disk = null;
             _cache = null;
+            _cacheLog = null;
 
             // 历史：远程形态已下线；这里不碰块源，只结束 iSCSI 这一层。
             _sourceInfo = null;
@@ -1488,7 +1495,7 @@ namespace FlyDisk.Engine
                                 : "停止：在途命令 2 秒内未退出，本次账本将标记为脏（下次启动要求校验）");
             }
 
-            // ④a 提交账本：脏路径只写 index.bin，不碰容器
+            // ④a 提交账本：脏路径只写 index.bin，不碰容器。FD-035：Freeze→Commit 由 CacheLogCoordinator 负责。
             try
             {
                 // 干净停止才写"源盘写入基线"（脏账本本来就不采信，写了也没人用）
@@ -1496,12 +1503,9 @@ namespace FlyDisk.Engine
                     ? BuildSourceState(device, cache, stats)
                     : null;
 
-                cache?.FreezeForShutdown();
-                cache?.CommitLedger(commit, sourceState);
-                string ledgerError = cache?.LastLedgerCommitError ?? string.Empty;
-                if (ledgerError.Length > 0)
+                if (cacheLog != null && !cacheLog.Commit(commit, sourceState))
                 {
-                    LastLedgerCommitWarning = Locale.T("stop.ledgerCommitFailed", ledgerError);
+                    LastLedgerCommitWarning = Locale.T("stop.ledgerCommitFailed", cacheLog.LastCommitError);
                     LogService.DebugFile($"停止：{LastLedgerCommitWarning}");
                 }
             }
@@ -1562,15 +1566,8 @@ namespace FlyDisk.Engine
                 drainResult = RunStopDrain();
             }
 
-            // ④b 释放：关容器、清索引、归还 Slab
-            try
-            {
-                cache?.Release();
-            }
-            catch (Exception ex)
-            {
-                LogService.DebugFile($"释放缓存引擎时出错：{ex.Message}");
-            }
+            // ④b 释放：关容器、清索引、归还 Slab（FD-035：统一由 CacheLogCoordinator 捕获错误）
+            cacheLog?.Release();
 
             // ⑤ 关源盘句柄（盘保持脱机）
             try
@@ -1597,30 +1594,19 @@ namespace FlyDisk.Engine
                     catch (Exception abandonEx) { LogService.DebugFile($"停止收尾异常：撤销内存缓冲失败：{abandonEx.Message}"); }
                     if (abandoned != null)
                         LogService.DebugFile($"停止收尾异常：已撤 {abandoned.DroppedBlocks} 块 / {abandoned.DroppedBytes} 字节 RAM 缓冲；JournalRecoveryPending={abandoned.JournalRecoveryPending}");
-                    if (!ledgerCommitted)
+                    if (!ledgerCommitted && cacheLog != null)
                     {
                         LastLedgerCommit = LedgerCommit.Dirty;
-                        try
-                    {
-                        cache?.FreezeForShutdown(); cache?.CommitLedger(LedgerCommit.Dirty, null);
-                        string ledgerError = cache?.LastLedgerCommitError ?? string.Empty;
-                        if (ledgerError.Length > 0)
+                        if (!cacheLog.Commit(LedgerCommit.Dirty, null))
                         {
-                            LastLedgerCommitWarning = Locale.T("stop.ledgerCommitFailed", ledgerError);
+                            LastLedgerCommitWarning = Locale.T("stop.ledgerCommitFailed", cacheLog.LastCommitError);
                             LogService.DebugFile($"停止收尾异常：{LastLedgerCommitWarning}");
-                        }
-                    }
-                        catch (Exception ledgerEx)
-                        {
-                            LastLedgerCommitWarning = Locale.T("stop.ledgerCommitFailed", ledgerEx.Message);
-                            LogService.DebugFile($"停止收尾异常：提交脏账本失败：{ledgerEx.Message}");
                         }
                     }
                 }
                 finally
                 {
-                    try { cache?.Release(); }
-                    catch (Exception releaseEx) { LogService.DebugFile($"停止收尾异常：释放缓存失败：{releaseEx.Message}"); }
+                    cacheLog?.Release();
                     try
                     {
                         if (restoreDeviceState) device?.RestoreAndClose();
