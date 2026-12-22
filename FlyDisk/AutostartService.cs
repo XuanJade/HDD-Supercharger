@@ -103,9 +103,18 @@ namespace FlyDisk
         /// 生成任务计划 XML：登录触发 + 管理员组 + 最高权限（用户登录即静默提权，不弹 UAC）。
         /// 说明：只启动程序本体，不附带任何"自动加速"参数（见类注释）。
         /// </summary>
-        private static string BuildTaskXml(string executable)
+        internal static string BuildTaskXml(string executable, string? userId = null)
         {
             string command = System.Security.SecurityElement.Escape(executable) ?? executable;
+            if (string.IsNullOrEmpty(userId))
+            {
+                // FD-031：LogonTrigger 必须绑定当前用户；没指定时用当前登录用户的 SID。
+                try { userId = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? string.Empty; }
+                catch { userId = string.Empty; }
+            }
+            string triggerUser = string.IsNullOrEmpty(userId)
+                ? string.Empty
+                : "      <UserId>" + (System.Security.SecurityElement.Escape(userId) ?? userId) + "</UserId>" + Environment.NewLine;
             return
                 "<?xml version=\"1.0\" encoding=\"UTF-16\"?>" + Environment.NewLine +
                 "<Task version=\"1.4\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" + Environment.NewLine +
@@ -114,6 +123,7 @@ namespace FlyDisk
                 "  </RegistrationInfo>" + Environment.NewLine +
                 "  <Triggers>" + Environment.NewLine +
                 "    <LogonTrigger>" + Environment.NewLine +
+                triggerUser +
                 "      <Enabled>true</Enabled>" + Environment.NewLine +
                 "    </LogonTrigger>" + Environment.NewLine +
                 "  </Triggers>" + Environment.NewLine +
@@ -149,27 +159,44 @@ namespace FlyDisk
         /// <summary>关闭自启（删除任务）；任务本来就不存在也算成功</summary>
         public static bool TryDisable(out string error)
         {
-            int code = RunSchtasks("/Delete /TN \"" + TaskName + "\" /F", out string output);
-            if (code == 0) { error = string.Empty; return true; }
-
-            // 任务不存在时 schtasks 返回 1 且提示 "cannot find"；按"本来就是关的"处理
-            if (output.Contains("cannot find", StringComparison.OrdinalIgnoreCase) ||
-                output.Contains("找不到", StringComparison.Ordinal))
+            // FD-031：与 IsEnabled/TryEnable 一致，schtasks 启动异常也转成错误返回，不向设置页抛出。
+            try
             {
-                error = string.Empty;
-                return true;
-            }
+                int code = RunSchtasks("/Delete /TN \"" + TaskName + "\" /F", out string output);
+                if (code == 0) { error = string.Empty; return true; }
 
-            error = output;
-            return false;
+                // 任务不存在时 schtasks 返回 1 且提示 "cannot find"；按"本来就是关的"处理
+                if (output.Contains("cannot find", StringComparison.OrdinalIgnoreCase) ||
+                    output.Contains("找不到", StringComparison.Ordinal))
+                {
+                    error = string.Empty;
+                    return true;
+                }
+
+                error = output;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                LogService.DebugFile("自启：关闭任务异常：" + ex.Message);
+                error = ex.Message;
+                return false;
+            }
         }
 
         /// <summary>执行一条 schtasks 命令，返回退出码；stdout+stderr 合并成 <paramref name="output"/></summary>
         private static int RunSchtasks(string arguments, out string output)
+            => RunProcess("schtasks.exe", arguments, Timeout, out output);
+
+        /// <summary>
+        /// FD-145：先并发开始读 stdout/stderr，再在**固定总时限**内 WaitForExit。
+        /// 旧实现先 ReadToEnd 再 WaitForExit(15s)——管道没有 EOF 时 ReadToEnd 会永久阻塞，15 秒上限从未生效。
+        /// </summary>
+        internal static int RunProcess(string fileName, string arguments, TimeSpan timeout, out string output)
         {
             var info = new ProcessStartInfo
             {
-                FileName = "schtasks.exe",
+                FileName = fileName,
                 Arguments = arguments,
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -177,17 +204,20 @@ namespace FlyDisk
                 RedirectStandardError = true,
             };
 
-            using Process process = Process.Start(info) ?? throw new InvalidOperationException("无法启动 schtasks.exe");
-            string stdout = process.StandardOutput.ReadToEnd();
-            string stderr = process.StandardError.ReadToEnd();
-            if (!process.WaitForExit((int)Timeout.TotalMilliseconds))
+            using Process process = Process.Start(info) ?? throw new InvalidOperationException("无法启动 " + fileName);
+            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit((int)Math.Max(1, timeout.TotalMilliseconds)))
             {
                 try { process.Kill(entireProcessTree: true); } catch (Exception) { }
+                try { Task.WaitAll(new Task[] { stdoutTask, stderrTask }, 1000); } catch (Exception) { }
                 output = "schtasks 超时未返回。";
                 return -1;
             }
 
-            output = stdout + stderr;
+            try { Task.WaitAll(new Task[] { stdoutTask, stderrTask }, 2000); } catch (Exception) { }
+            output = (stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty)
+                   + (stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty);
             return process.ExitCode;
         }
     }

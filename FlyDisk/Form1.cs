@@ -1351,7 +1351,7 @@ namespace FlyDisk
                 }
 
                 using var pick = new PickerForm(owned, _state.PhysicalDiskIdentity,
-                    okTextKey: "selectDisk.ok.verify");
+                    okTextKey: "selectDisk.ok.verify", relaxAccelerateBlocks: true);
                 if (pick.ShowDialog(this) != DialogResult.OK || pick.SelectedDisk == null) return;
                 target = pick.SelectedDisk;
 
@@ -1479,10 +1479,8 @@ namespace FlyDisk
 
             RefreshStatus();
 
-            // 检查更新：后台拉一次仓库里的版本号，**只在它与当前版本号不同时**提一行（见 UpdateService）。
-            // 与启动日志同处一处，是为了让"提示"落在用户启动后正好能看到的位置。
-            CheckForUpdates();
-
+            // FD-038：启动不再自动联网检查更新（默认关闭；版本展示/仓库链接仍在关于页）。
+            // CheckForUpdates 的方法保留给将来显式 opt-in 的手动入口，不再在 Load 里调用。
         }
 
         /// <summary>
@@ -1491,7 +1489,8 @@ namespace FlyDisk
         ///
         /// 跑在后台线程、不阻塞启动；`await` 默认捕获 UI 上下文，故回来写日志框时已在 UI 线程。
         /// </summary>
-        private async void CheckForUpdates()
+        /// <summary>FD-038：显式手动检查入口（当前无 UI 入口，不在启动路径调用，不自动联网）。</summary>
+        internal async void CheckForUpdates()
         {
             try
             {
@@ -2061,9 +2060,7 @@ namespace FlyDisk
         private double GhostFractionFor(PhysicalDiskInfo disk)
         {
             string identity = PhysicalDiskHandle.DescribeIdentity(disk);
-            DiskModeConfig? entry = DiskModeConfig.Find(_config.DiskModes, identity);
-            if (entry == null) return _config.SsdCacheGhostFraction;
-            return CachePolicy.For(entry, _config).SsdGhostFraction;
+            return SsdCacheService.ResolveGhostFraction(_config, identity);
         }
 
         /// <summary>启动前容量汇总的中间结果（按缓存卷）</summary>

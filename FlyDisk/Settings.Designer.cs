@@ -69,8 +69,7 @@ namespace FlyDisk
             cardSsd = new UiCard();
             lblL2Summary = new AntdUI.Label();
             btnL2Manage = new AntdUI.Button();
-            btnModeManage = new AntdUI.Button();
-            chkPreheat = new RoundedCheckbox();
+                chkPreheat = new RoundedCheckbox();
             lblMemEstimate = new AntdUI.Label();
             cardDisk = new UiCard();
             label2 = new AntdUI.Label();
@@ -236,7 +235,6 @@ namespace FlyDisk
             // 
             cardSsd.Controls.Add(lblL2Summary);
             cardSsd.Controls.Add(btnL2Manage);
-            cardSsd.Controls.Add(btnModeManage);
             cardSsd.Controls.Add(chkPreheat);
             cardSsd.Location = new Point(20, 274);
             cardSsd.Name = "cardSsd";
@@ -268,13 +266,6 @@ namespace FlyDisk
             btnL2Manage.TabIndex = 1;
             btnL2Manage.Text = "L2 管理";
             btnL2Manage.Click += btnL2Manage_Click;
-            // 
-            btnModeManage.Location = new Point(210, 108);
-            btnModeManage.Name = "btnModeManage";
-            btnModeManage.Size = new Size(180, 40);
-            btnModeManage.TabIndex = 2;
-            btnModeManage.Text = "模式管理";
-            btnModeManage.Click += btnModeManage_Click;
             // 
             // cardUi（界面：小知识 / 开机自启 / 外观）
             // 
@@ -595,7 +586,6 @@ namespace FlyDisk
         private UiCard cardSsd;
         private AntdUI.Label lblL2Summary;
         private AntdUI.Button btnL2Manage;
-        private AntdUI.Button btnModeManage;
         private RoundedCheckbox chkPreheat;
         private AntdUI.Label lblMemEstimate;
         private UiCard cardDisk;

@@ -27,26 +27,7 @@ using FlyDisk.Theming;
 
 namespace FlyDisk
 {
-    /// <summary>
-    /// 「模式管理」：按盘设置 安全 / 极速（P0 收尾）。
-    ///
-    /// 表：盘 | 身份 | 模式 | 掉电保护 | 写回窗口 | 状态。
-    /// 未配置的盘默认安全模式；编辑在副本上完成，窗口返回 OK 后才写回调用方的 DiskConfig。
-    ///
-    /// **当前仍是写透传**：极速模式只启用读侧（L2 激进准入 + 顺序流采样 + read-around），
-    /// 写回窗口（W6-2）与掉电保护（W6-3）均已生效，窗口顶部有明确提示。
-    /// </summary>
-    internal static class ModeManage
-    {
-        public static bool Run(IWin32Window owner, DiskConfig config)
-        {
-            using var form = new ModeManageForm(config);
-            if (form.ShowDialog(owner) != DialogResult.OK) return false;
-
-            config.DiskModes = form.Result.Select(e => e.Clone()).ToList();
-            return true;
-        }
-    }
+    // FD-038：ModeManage.Run（设置页重复的模式弹窗入口）已删除；模式统一由左导航「模式选择」页维护。
 
     internal sealed class ModeManageForm : ThemedForm, ILocalizable
     {

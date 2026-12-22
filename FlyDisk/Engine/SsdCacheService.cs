@@ -160,6 +160,29 @@ namespace FlyDisk.Engine
             return EstimateMemoryBytes(slotCount, Math.Min(ghost, MAX_GHOST_COUNT));
         }
 
+        /// <summary>FD-031：统一口径——该盘按当前模式配置解析出的 ghost 倍率（无模式条目回退全局值）。</summary>
+        public static double ResolveGhostFraction(DiskConfig config, string? identity)
+        {
+            DiskModeConfig? entry = DiskModeConfig.Find(config.DiskModes, identity);
+            return entry == null
+                ? Math.Max(0, config.SsdCacheGhostFraction)
+                : Math.Max(0, CachePolicy.For(entry, config).SsdGhostFraction);
+        }
+
+        /// <summary>
+        /// FD-031：三处 L2 内存估算的唯一入口（Settings / L2Manage / 启动预检同源）：
+        /// 槽数 = 上限 / 块字节；元数据 = 槽×58 B + ghost×40 B（ghost 按该盘模式）。配置不完整返回 0。
+        /// </summary>
+        public static long EstimateConfiguredMemory(DiskConfig config, string? identity, long maxBytes,
+            int sectorsPerBlock, int bytesPerSector)
+        {
+            if (maxBytes <= 0 || sectorsPerBlock <= 0 || bytesPerSector <= 0) return 0;
+            long blockBytes = (long)sectorsPerBlock * bytesPerSector;
+            if (blockBytes <= 0) return 0;
+            long slots = maxBytes / blockBytes;
+            return EstimateMemoryBytesFor(slots, ResolveGhostFraction(config, identity));
+        }
+
         private const string ContainerFileName = "cache.dat";
         private const string IndexFileName = "index.bin";
         internal const string IndexTempFileName = "index.tmp";

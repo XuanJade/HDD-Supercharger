@@ -558,7 +558,7 @@ namespace FlyDisk.Engine
             {
                 parallelSourceIo = Math.Max(1, Math.Min(_config.ParallelIo, source.MaxConcurrentIo));
                 LogService.DebugFile($"[W8.1] 读路径三分相已启用：源盘并发 {parallelSourceIo}" +
-                                     $"（配置 {_config.ParallelIo}，块源上限 {source.MaxConcurrentIo}）");
+                                     $"（配置 {_config.ParallelIo}，块源上限 {source.MaxConcurrentIo}；FD-038：源盘 OVERLAPPED 未实现，ParallelIo 当前不生效）");
             }
 
             try

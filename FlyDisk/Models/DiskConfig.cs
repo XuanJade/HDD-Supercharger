@@ -241,6 +241,10 @@ namespace FlyDisk.Models
         /// 实际值 = min(本值, 块源自己声明的 <see cref="IBlockSource.MaxConcurrentIo"/>)；
         /// 本地同步句柄目前只声明 1，等 OVERLAPPED 通道池落地后才会真正用上大于 1 的值。
         /// </summary>
+        /// <remarks>
+        /// FD-038：源盘 OVERLAPPED 并行读尚未实现，所有块源 MaxConcurrentIo 恒为 1 ⇒
+        /// 本值当前**实际不生效**（只保留兼容字段，不再作为可调能力展示）。恢复前不要对外宣称并行源读。
+        /// </remarks>
         public int ParallelIo { get; set; } = 8;
 
         // ===== 目标设备（iSCSI target）=====

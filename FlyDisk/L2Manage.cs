@@ -1343,20 +1343,11 @@ namespace FlyDisk
 
         /// <summary>该盘当前模式的 ghost 倍率；无条目/未知盘按较大值保守估算。</summary>
         private double GhostFractionFor(string identity)
-        {
-            DiskModeConfig? entry = DiskModeConfig.Find(_config.DiskModes, identity);
-            if (entry == null) return Math.Max(_config.SsdCacheGhostFraction, 2.0);
-            return Math.Max(0.0, CachePolicy.For(entry, _config).SsdGhostFraction);
-        }
+            => SsdCacheService.ResolveGhostFraction(_config, identity);
 
         /// <summary>索引内存估算：槽数 ×（58 B 槽/主索引 + ghost 每条 40 B）。</summary>
         private long ComputeIndexMemory(long maxBytes, int sectorsPerBlock, int bytesPerSector, string identity)
-        {
-            if (maxBytes <= 0 || sectorsPerBlock <= 0 || bytesPerSector <= 0) return 0;
-            long blockBytes = (long)sectorsPerBlock * bytesPerSector;
-            long slots = maxBytes / blockBytes;
-            return SsdCacheService.EstimateMemoryBytesFor(slots, GhostFractionFor(identity));
-        }
+            => SsdCacheService.EstimateConfiguredMemory(_config, identity, maxBytes, sectorsPerBlock, bytesPerSector);
 
         /// <summary>已存在容器的索引内存：槽数来自容器头，ghost 按当前模式倍率估。</summary>
         private long EstimateStoredMemory(int storedSlots, string identity)

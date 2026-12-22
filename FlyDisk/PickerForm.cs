@@ -32,7 +32,6 @@ namespace FlyDisk
     /// 五种用法共用这一个对话框（**按"模式"分，而不是各写一个**）：
     /// - **本地选盘**：列本机物理盘（不能加速的直接标注并禁止选择）；
     /// - **「校验 L2」选盘**：本地形态，选要校验哪块盘；
-    /// - **「重新联机源盘」**：本地形态 + <c>offlineOnly: true</c>，只列脱机盘（见 后续待办.md 第十二节）；
     /// - **多选**：本地形态 + 多选构造，列表换成带复选框的 <c>CheckedListBox</c>，**勾选**多块盘
     ///   （结果在 <c>SelectedDisks</c>，供「启动加速」同时加速多块盘）。
     ///
@@ -74,8 +73,6 @@ namespace FlyDisk
             /// <summary>构造时的提示开关（可移动介质 / 搜寻惩罚等），动态重算明细时要沿用</summary>
             public bool ShowAccelerationHints;
 
-            /// <summary>「重新联机」模式：不做 L2 冲突判定，明细里要保留那句说明</summary>
-            public bool OfflineOnly;
         }
 
         private readonly List<Entry> _entries = new();
@@ -141,33 +138,25 @@ namespace FlyDisk
         /// <summary>【本地形态】</summary>
         /// <param name="disks">已枚举好的本机物理盘</param>
         /// <param name="identityToPreselect">上次选的那块盘的身份串，用于默认选中</param>
-        /// <param name="offlineOnly">
-        /// true = **只列脱机盘**，供「重新联机源盘」用（见 后续待办.md 第十二节）。
-        /// 这个模式下**不做** <see cref="BlockReasons"/> 判定、一律可选："能不能加速"的拦阻规则在这里全不适用，
-        /// 系统盘恰恰是最需要联机回来的那块。
-        /// </param>
-        /// <param name="l2CacheDiskNumber">
-        /// 配置里 L2 缓存目录所在的那块盘（-1 = L2 未启用 / 没配 / 查不到）。
-        /// 该盘会被标成不能加速——自己给自己加速是纯写放大，引擎启动时也会拒（见启动校验 ⑥）。
-        /// </param>
         /// <param name="occupancyMode">
         /// true = **占用查询**：不做任何"能不能加速"的判定（占用查询本来就不是加速）。
         /// 候选清单由调用方筛好——占用查询只传联机盘（脱机盘没有挂载点，卷映射定位不到）。
         /// </param>
+        /// <remarks>
+        /// FD-031/038：已删除无调用方的"只列脱机盘"旧选盘模式（重联入口改用 ReonlinePage）与单选 L2 死参数
+        /// （多选 L2 冲突由 l2CacheDiskByTarget 表达）。
+        /// </remarks>
         public PickerForm(IReadOnlyList<PhysicalDiskInfo> disks, string identityToPreselect,
-            bool offlineOnly = false, int l2CacheDiskNumber = -1,
             bool occupancyMode = false, string okTextKey = "common.ok",
-            IReadOnlyCollection<int>? acceleratedDiskNumbers = null)
+            IReadOnlyCollection<int>? acceleratedDiskNumbers = null, bool relaxAccelerateBlocks = false)
             : this(disks,
                    identityToPreselect.Length > 0 ? new List<string> { identityToPreselect } : new List<string>(),
-                   offlineOnly,
-                   l2CacheDiskNumber >= 0 && identityToPreselect.Length > 0
-                       ? new Dictionary<string, int>(StringComparer.Ordinal) { [identityToPreselect] = l2CacheDiskNumber }
-                       : new Dictionary<string, int>(),
+                   new Dictionary<string, int>(),
                    multiSelect: false,
                    occupancyMode,
                    okTextKey,
-                   acceleratedDiskNumbers)
+                   acceleratedDiskNumbers,
+                   relaxAccelerateBlocks)
         {
         }
 
@@ -183,17 +172,17 @@ namespace FlyDisk
         /// </param>
         public PickerForm(IReadOnlyList<PhysicalDiskInfo> disks, IReadOnlyList<string> identitiesToPreselect,
             IReadOnlyDictionary<string, int> l2CacheDiskByTarget, string okTextKey = "common.ok")
-            : this(disks, identitiesToPreselect, offlineOnly: false, l2CacheDiskByTarget, multiSelect: true,
-                   occupancyMode: false, okTextKey, acceleratedDiskNumbers: null)
+            : this(disks, identitiesToPreselect, l2CacheDiskByTarget, multiSelect: true,
+                   occupancyMode: false, okTextKey, acceleratedDiskNumbers: null, relaxAccelerateBlocks: false)
         {
         }
 
-        /// <summary>唯一的实现体：本地清单 + 预选（单个或多选）+ 只列脱机/只列联机 + 是否多选</summary>
+        /// <summary>唯一的实现体：本地清单 + 预选（单个或多选）+ 占用查询/本地形态 + 是否多选</summary>
         private PickerForm(IReadOnlyList<PhysicalDiskInfo> disks, IReadOnlyList<string> identitiesToPreselect,
-            bool offlineOnly, IReadOnlyDictionary<string, int> l2CacheDiskByTarget, bool multiSelect,
-            bool occupancyMode, string okTextKey, IReadOnlyCollection<int>? acceleratedDiskNumbers)
-            : this(occupancyMode ? "selectDisk.title.occupy"
-                   : offlineOnly ? "selectDisk.title.online" : "selectDisk.title.local", multiSelect)
+            IReadOnlyDictionary<string, int> l2CacheDiskByTarget, bool multiSelect,
+            bool occupancyMode, string okTextKey, IReadOnlyCollection<int>? acceleratedDiskNumbers,
+            bool relaxAccelerateBlocks = false)
+            : this(occupancyMode ? "selectDisk.title.occupy" : "selectDisk.title.local", multiSelect)
         {
             _showCredit = occupancyMode;
             _okTextKey = okTextKey;
@@ -203,32 +192,24 @@ namespace FlyDisk
             {
                 foreach (int number in acceleratedDiskNumbers) _acceleratedDiskNumbers.Add(number);
             }
-            _emptyTextKey = offlineOnly ? "selectDisk.noOfflineDisks" : "selectDisk.noLocalDisks";
+            _emptyTextKey = "selectDisk.noLocalDisks";
             foreach (KeyValuePair<string, int> pair in l2CacheDiskByTarget)
             {
                 if (pair.Value >= 0 && !string.IsNullOrEmpty(pair.Key)) _l2CacheDiskByTarget[pair.Key] = pair.Value;
             }
-            // offlineOnly（重新联机）模式下用不到，但算一次也无妨：分页文件盘恰恰是最该联机回来的那块
             _diskEnvironment = PhysicalDiskHandle.CaptureDiskEnvironment();
 
             for (int i = 0; i < disks.Count; i++)
             {
                 PhysicalDiskInfo info = disks[i];
-                if (offlineOnly && info.IsOnline) continue;   // 只列脱机盘：联机盘没什么可"重新联机"的
 
-                // offlineOnly（重新联机）/ occupancyMode（占用查询）不做任何"能不能加速"的判定：
-                // 系统盘恰恰是最需要联机回来的那块；占用查询本来就不是加速。
-                List<string> baseReasons = offlineOnly || occupancyMode
+                // FD-031：占用查询不做任何"能不能加速"的判定（它本来就不是加速）；
+                // 校验 L2 同样放宽加速硬拦（系统盘/程序盘/分页文件盘恰恰也可能有要校验的 L2 账本）。
+                List<string> baseReasons = occupancyMode || relaxAccelerateBlocks
                     ? new List<string>()
                     : BaseBlockReasons(info, _diskEnvironment);
 
                 List<DetailLine> detail = BuildLocalDetail(info, baseReasons, showAccelerationHints: multiSelect);
-                if (offlineOnly)
-                {
-                    // 「重新联机」那句说明本来在对话框顶部；顶部提示行已删（2026-10-11），
-                    // 改放**信息区里"盘信息"那一行下面**（第 0 行是这块盘的字节/容量/序列号）
-                    detail.Insert(Math.Min(1, detail.Count), new DetailLine(Locale.T("selectDisk.hint.online"), false));
-                }
                 _entries.Add(new Entry
                 {
                     Local = info,
@@ -236,7 +217,6 @@ namespace FlyDisk
                     BaseBlockReasons = baseReasons,
                     CurrentReasons = baseReasons,
                     ShowAccelerationHints = multiSelect,
-                    OfflineOnly = offlineOnly,
                     // 「确定」能不能用**只由错误行决定**：有任意一条"会阻止启动"的原因就选不了
                     Selectable = !detail.Exists(line => line.IsError),
                     Text = DiskText.Wide(info)
@@ -302,7 +282,6 @@ namespace FlyDisk
 
         /// <summary>
         /// 通用外壳：各模式只给标题。**顶部不再有任何提示行**（2026-10-11 删掉了这个功能）——
-        /// 原来那句「重新联机」的说明改放下方信息区（见本地构造函数的 <c>offlineOnly</c> 分支）。
         /// </summary>
         /// <param name="titleKey">窗口标题的文案键</param>
         /// <param name="multiSelect">
@@ -526,12 +505,6 @@ namespace FlyDisk
             {
                 PhysicalDiskInfo? local = entry.Local;
                 if (local == null) continue;
-                if (entry.OfflineOnly)
-                {
-                    entry.CurrentReasons = entry.BaseBlockReasons;
-                    continue;
-                }
-
                 var reasons = new List<string>(entry.BaseBlockReasons);
 
                 int ownL2 = -1;

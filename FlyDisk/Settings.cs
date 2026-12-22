@@ -128,7 +128,6 @@ namespace FlyDisk
             Bind("settings.groupCache", cardCache);
             Bind("settings.groupSsd", cardSsd);
             Bind("settings.l2Manage", btnL2Manage);
-            Bind("settings.modeManage", btnModeManage);
             Bind("settings.groupAdvancedL1", cardAdvancedL1);
             Bind("settings.evictionWindow", lblEvictionWindow);
             Bind("settings.evictionGrace", lblEvictionGrace);
@@ -256,7 +255,6 @@ namespace FlyDisk
             _tips.SetToolTip(lblIscsiChap, Locale.T("settings.tip.iscsiCredential"));
             _tips.SetToolTip(lblL2Summary, Locale.T("settings.tip.l2Summary"));
             _tips.SetToolTip(btnL2Manage, Locale.T("settings.tip.l2Manage"));
-            _tips.SetToolTip(btnModeManage, Locale.T("settings.tip.modeManage"));
             _tips.SetToolTip(lblTheme, Locale.T("settings.theme.tip"));
             _tips.SetToolTip(comboTheme, Locale.T("settings.theme.tip"));
         }
@@ -459,15 +457,13 @@ namespace FlyDisk
                 totalText, FormatCapacity(l2Bytes), l1Text);
         }
 
-        /// <summary>一份 L2 的索引内存估算（按它自己的块大小；扇区快照缺失时按 512 B 估）</summary>
-        private static long L2IndexBytes(L2DiskConfig entry)
+        /// <summary>FD-031：一份 L2 的索引内存估算——与 L2Manage / 启动预检共用 EstimateConfiguredMemory（含 ghost）。</summary>
+        private long L2IndexBytes(L2DiskConfig entry)
         {
             int sector = entry.BytesPerSector > 0 ? entry.BytesPerSector : 512;
             // FD-016：1 扇区/512B 旧值在普通路径按最小 4KiB 规整，估算也按同一口径显示。
             int sectors = Math.Max(entry.SectorsPerBlock, BlockGeometry.PreferredMinSectorsFor(sector));
-            long blockBytes = (long)sectors * sector;
-            if (blockBytes <= 0) return 0;
-            return entry.MaxBytes / blockBytes * SsdCacheService.MetadataBytesPerBlock;
+            return SsdCacheService.EstimateConfiguredMemory(_config, entry.DiskIdentity, entry.MaxBytes, sectors, sector);
         }
 
         /// <summary>容量按 1024 进制显示（MiB/GiB）</summary>
@@ -499,22 +495,7 @@ namespace FlyDisk
             }
         }
 
-        /// <summary>
-        /// 「模式管理」：与「L2 管理」同口径——它自己的「确定」立即生效并落盘，
-        /// 不随本窗口的「取消」回滚（避免用户改完模式、关掉设置后被静默丢弃）。
-        /// </summary>
-        private void btnModeManage_Click(object sender, EventArgs e)
-        {
-            if (!ModeManage.Run(this, _config)) return;
-
-            string? error = _onModesCommitted?.Invoke(_config.DiskModes);
-            if (error != null)
-            {
-                Dialogs.Fail(this, Locale.T("dialog.fail.configSave"),
-                    Locale.T("main.msg.configSaveFailed", error, ServiceConstants.ConfigFilePath));
-            }
-        }
-
+        // FD-038：设置页的重复「模式管理」按钮/弹窗入口已移除；模式统一在左导航「模式选择」页维护。
         /// <summary>打开随程序落盘的帮助文档（不在就先补一份）。</summary>
         private void btnDocs_Click(object sender, EventArgs e)
         {

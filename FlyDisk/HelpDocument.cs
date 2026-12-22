@@ -83,6 +83,12 @@ namespace FlyDisk
         public static bool Open()
         {
             EnsureExtracted();
+            // FD-157：落盘失败（或资源缺失）后不要再去 Start 一个不存在的路径；明确返回 false 让调用方提示。
+            if (!File.Exists(FilePath))
+            {
+                LogService.DebugFile($"帮助文档：文件不存在，未尝试打开：{FilePath}");
+                return false;
+            }
 
             // ① 默认浏览器（绕开 .html 文件关联）
             if (TryGetDefaultBrowser(out string browser) && TryStart(browser, FilePath)) return true;
@@ -156,8 +162,9 @@ namespace FlyDisk
                 // UseShellExecute=false 是必须的（要以"程序 + 参数"的形式直接起动）。
                 var startInfo = new ProcessStartInfo(executable) { UseShellExecute = false };
                 startInfo.ArgumentList.Add(filePath);
-                Process.Start(startInfo);
-                return true;
+                // FD-157：Process.Start 返回的 Process 句柄必须 Dispose（否则短命句柄泄漏）。
+                using Process? started = Process.Start(startInfo);
+                return started != null;
             }
             catch (Exception ex)
             {
@@ -171,8 +178,8 @@ namespace FlyDisk
         {
             try
             {
-                Process.Start(new ProcessStartInfo(filePath) { UseShellExecute = true });
-                return true;
+                using Process? started = Process.Start(new ProcessStartInfo(filePath) { UseShellExecute = true });
+                return started != null;
             }
             catch (Exception ex)
             {
