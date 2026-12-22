@@ -36,6 +36,10 @@ namespace FlyDisk.EngineIpc
         private LedgerCommit _lastLedgerCommit;
         private long _lastStopFlushMs;
         private CacheStats? _lastSnapshot;
+        // FD-020：宿主连接断开/对账状态。只由宿主连接关闭与 listSessions 对账更新，不把未知当已停止。
+        private volatile bool _hostConnectionLost;
+        private volatile bool _sessionMissingAfterReconcile;
+        private volatile string _hostLostDetail = string.Empty;
         private volatile Func<DrainResult, int>? _drainPromptHandler;
         private volatile Action<StopProgress>? _stopProgressHandler;
 
@@ -74,6 +78,9 @@ namespace FlyDisk.EngineIpc
         public long JournalReplayElapsedMs => _journalReplayElapsedMs;
         public LedgerCommit LastLedgerCommit => _lastLedgerCommit;
         public long LastStopFlushMs => _lastStopFlushMs;
+        public bool HostConnectionLost => _hostConnectionLost;
+        public bool SessionMissingAfterReconcile => _sessionMissingAfterReconcile;
+        public string HostLostDetail => _hostLostDetail;
         public int EffectiveShutdownFlushBudgetMs =>
             TargetService.ClampShutdownFlushBudgetMs(_config.ShutdownFlushBudgetMs);
 
@@ -279,14 +286,28 @@ namespace FlyDisk.EngineIpc
             {
                 IpcEnvelope env = EngineHostClient.RequestSync("createSnapshot",
                     new SessionIdRequest { SessionId = sessionId }, 500, allowStartHost: false);
-                if (!env.Ok) return _lastSnapshot ?? CreateIdleSnapshot();
+                if (!env.Ok)
+                {
+                    if (env.ErrorKind == "UnknownSession")
+                    {
+                        _hostConnectionLost = true;
+                        _sessionMissingAfterReconcile = true;
+                        _hostLostDetail = env.Error ?? "unknown session";
+                    }
+                    return _lastSnapshot ?? CreateIdleSnapshot();
+                }
                 CacheStats? stats = EngineHostProtocol.FromElement<CacheStats>(env.Result);
                 if (stats == null) return _lastSnapshot ?? CreateIdleSnapshot();
+                // 成功拿到宿主快照 = 会话仍在，解除失联/缺会话标记。
+                _hostConnectionLost = false;
+                _sessionMissingAfterReconcile = false;
+                _hostLostDetail = string.Empty;
                 _lastSnapshot = stats;
                 return stats;
             }
             catch
             {
+                _hostConnectionLost = true;
                 return _lastSnapshot ?? CreateIdleSnapshot();
             }
         }
@@ -361,6 +382,46 @@ namespace FlyDisk.EngineIpc
             }
         }
 
+        /// <summary>FD-020：EngineHostConnection 断开时由 EngineHostClient 通知；仅活动代理置失联，不清 sessionId、不伪造已停止。</summary>
+        internal void MarkHostConnectionLost()
+        {
+            if (_sessionId == null) return;
+            _hostConnectionLost = true;
+        }
+
+        /// <summary>
+        /// FD-020：用 listSessions 的对账结果修正代理解析状态。
+        /// 宿主已回答且仍找到同一 SessionId → 用宿主状态补齐（事件型状态字段来自 SessionStateWire）并解除失联；
+        /// 宿主已回答但没有该会话 → 标记“原会话不存在（状态未确认）”，继续保持失联，绝不伪造成功；无宿主/失败保持失联。
+        /// </summary>
+        internal void ApplyHostProbe(EngineHostSessionProbeResult probe)
+        {
+            if (!_hostConnectionLost) return;
+            if (probe.State == EngineHostSessionProbeState.HostAnswered)
+            {
+                SessionDescriptorWire? match = probe.Sessions.FirstOrDefault(d => string.Equals(d.SessionId, _sessionId, StringComparison.Ordinal));
+                if (match != null)
+                {
+                    ApplyState(match.State);
+                    _hostConnectionLost = false;
+                    _sessionMissingAfterReconcile = false;
+                    _hostLostDetail = string.Empty;
+                }
+                else
+                {
+                    _sessionMissingAfterReconcile = true;
+                    _hostLostDetail = "listSessions 未返回会话 " + (_sessionId ?? "<none>");
+                }
+            }
+            else if (probe.State == EngineHostSessionProbeState.NoHost)
+            {
+                _hostLostDetail = "EngineHost 未运行";
+            }
+            else if (probe.State == EngineHostSessionProbeState.Failed)
+            {
+                _hostLostDetail = probe.Error ?? "listSessions 探测失败";
+            }
+        }
         private void ApplyState(SessionStateWire? state)
         {
             if (state == null) return;

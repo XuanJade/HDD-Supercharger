@@ -80,14 +80,25 @@ namespace FlyDisk.EngineHost
         {
             EngineHostServer? server = _server;
             _server = null;
+            if (server == null) return;
+            bool disposed = false;
             try
             {
-                // FD-010：服务停止/关机也要消费并记录 ShutdownAllAndStop 的结果，不能把 false 静默丢弃。
-                bool all = server == null || server.ShutdownAllAndStop();
+                // FD-020：服务停 SCM 的总等待有上限（20 秒 < 默认 30 秒 SCM）。任务在后台收尾，超预算时尽快返回 SCM。
+                Task<bool> shutdown = Task.Run(() => server.ShutdownAllAndStop());
+                bool finished = EngineHostServer.WaitForShutdownTask(shutdown, EngineHostServer.ServiceStopBudgetMs, out bool all);
+                if (!finished)
+                {
+                    LogService.DebugFile($"EngineHost service stop: exceeded {EngineHostServer.ServiceStopBudgetMs} ms budget; returning to SCM while cleanup continues in background");
+                    try { server.RequestShutdown(); } catch { }
+                    return; // 不 Dispose：后台清理任务仍在使用 server
+                }
+                // FD-010：仍要消费并记录结果，不能把 false 静默丢弃。
                 if (!all) LogService.DebugFile("EngineHost service stop: one or more session shutdown requests did not report cleanupComplete");
+                disposed = true;
             }
             catch (Exception ex) { LogService.DebugFile($"EngineHost service stop: shutdown cleanup exception: {ex.Message}"); }
-            try { server?.Dispose(); } catch { }
+            if (disposed) { try { server.Dispose(); } catch { } }
         }
 
         protected override void OnShutdown()

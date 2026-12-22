@@ -278,6 +278,9 @@
   "main.status.linkConnectPrompt": "connect from the iSCSI initiator",
   "main.status.linkUnknown": "connection count unknown",
   "main.status.scsiWorkerFault": "Parallel SCSI engine failed: I/O now fails immediately; stop acceleration and start again.",
+  "main.button.engineHostLost": "Reconciling...",
+  "main.status.engineHostLost": "Lost connection to the engine host: reconciling sessions (disk state unconfirmed, do not exit)",
+  "main.status.engineHostLostSessionMissing": "Engine host reconnected, but the original acceleration session is missing: disk state unconfirmed; check reonline/rescue.",
 
 
   "dialog.startFailed": "Start Failed",

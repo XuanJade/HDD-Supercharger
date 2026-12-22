@@ -160,11 +160,36 @@ namespace FlyDisk.EngineIpc
 
         private static void OnConnectionClosed(EngineHostConnection conn)
         {
-            // 只清掉当前连接；下一次请求会尝试重新连接（宿主可能仍在运行）
+            bool wasCurrent = false;
             lock (ConnectLock)
             {
-                if (ReferenceEquals(_connection, conn)) _connection = null;
+                if (ReferenceEquals(_connection, conn))
+                {
+                    _connection = null;
+                    wasCurrent = true;
+                }
             }
+            // 只清掉当前连接；下一次请求会尝试重新连接。FD-020：当前连接断开时立即通知所有活动代理，
+            // 由 UI 心跳调用 ReconcileAfterHostLoss() 做 listSessions 对账，不把未知状态当已停止。
+            if (!wasCurrent) return;
+            foreach (RemoteEngineSession proxy in Proxies.Values.ToArray())
+            {
+                try { proxy.MarkHostConnectionLost(); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// FD-020：宿主连接断开后对账一次。调用 ProbeExistingSessions（allowStartHost=false，不拉起空宿主），
+        /// 把 listSessions 结果交给所有失联代理：同 SessionId 用宿主状态补齐；不存在则标记会话缺失。
+        /// </summary>
+        public static EngineHostSessionProbeResult ReconcileAfterHostLoss()
+        {
+            EngineHostSessionProbeResult probe = ProbeExistingSessions();
+            foreach (RemoteEngineSession proxy in Proxies.Values.ToArray())
+            {
+                try { proxy.ApplyHostProbe(probe); } catch { }
+            }
+            return probe;
         }
 
         private static async Task<EngineHostConnection> EnsureConnectionAsync(bool allowStartHost)

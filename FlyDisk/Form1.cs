@@ -3471,6 +3471,11 @@ namespace FlyDisk
             if (engine == null) { Volatile.Write(ref _snapshotRefreshBusy, 0); return; }
             Task.Run(() =>
             {
+                // FD-020：宿主连接断开后先做 listSessions 对账（不拉起宿主、不阻塞 UI 心跳），再用刷新结果更新界面。
+                if (engine is RemoteEngineSession remoteLost && remoteLost.HostConnectionLost)
+                {
+                    try { EngineHostClient.ReconcileAfterHostLoss(); } catch { }
+                }
                 CacheStats? next = null;
                 try { next = engine.CreateSnapshot(); }
                 catch { }
@@ -3510,6 +3515,27 @@ namespace FlyDisk
             btnNavMode.Enabled = canEditConfig;
             btnNavReonline.Enabled = canEditConfig;
             lblModeStatus.Text = BuildModeStatusText();
+
+            // FD-020：宿主断开/失联时明确显示“正在对账/磁盘状态未确认”，禁用启动停止按钮，不把未知当已停止。
+            bool anyHostLost = false;
+            bool anySessionMissing = false;
+            foreach (Session s in _sessions)
+            {
+                if (s.Engine is RemoteEngineSession remote && remote.HostConnectionLost)
+                {
+                    anyHostLost = true;
+                    if (remote.SessionMissingAfterReconcile) anySessionMissing = true;
+                }
+            }
+            if (anyHostLost)
+            {
+                btnStartStop.Enabled = false;
+                btnStartStop.Type = AntdUI.TTypeMini.Default;
+                btnStartStop.Text = Locale.T("main.button.engineHostLost");
+                lblTargetStatus.ForeColor = ThemeManager.Palette.DangerText;
+                lblTargetStatus.Text = Locale.T(anySessionMissing ? "main.status.engineHostLostSessionMissing" : "main.status.engineHostLost");
+                return;
+            }
 
             if (HasTargetWork)
             {

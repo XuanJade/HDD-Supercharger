@@ -32,6 +32,8 @@ namespace FlyDisk.EngineIpc
         private readonly CancellationTokenSource _cts = new();
         private readonly object _gate = new();
         private readonly Dictionary<string, HostSession> _sessions = new(StringComparer.Ordinal);
+        // FD-020：同一 SessionId 的 startSession 预留表——第二个并发启动在动磁盘之前就被拒绝。
+        private readonly HashSet<string> _startingSessionIds = new(StringComparer.Ordinal);
         private readonly List<ClientConnection> _clients = new();
         private readonly TaskCompletionSource<bool> _shutdown = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Task? _acceptTask;
@@ -294,13 +296,19 @@ namespace FlyDisk.EngineIpc
                         if (string.IsNullOrWhiteSpace(req.SessionId))
                             req.SessionId = Guid.NewGuid().ToString("N");
                         bool duplicateId;
-                        lock (_gate) duplicateId = _sessions.ContainsKey(req.SessionId);
+                        lock (_gate)
+                        {
+                            duplicateId = _sessions.ContainsKey(req.SessionId) || _startingSessionIds.Contains(req.SessionId);
+                            if (!duplicateId) _startingSessionIds.Add(req.SessionId);
+                        }
                         if (duplicateId)
                         {
                             await conn.SendErrorAsync(env.Id, new EngineHostException(
                                 "duplicate session id: " + req.SessionId, "DuplicateSessionId")).ConfigureAwait(false);
                             return;
                         }
+                        try
+                        {
                         DiskConfig config = req.Config.ToDiskConfig();
                         PhysicalDiskInfo disk = req.Disk.ToPhysicalDiskInfo();
                         if (!string.IsNullOrWhiteSpace(config.Language))
@@ -347,6 +355,11 @@ namespace FlyDisk.EngineIpc
                         };
                         await conn.SendResponseAsync(env.Id, EngineHostProtocol.ToElement(response)).ConfigureAwait(false);
                         return;
+                        }
+                        finally
+                        {
+                            lock (_gate) _startingSessionIds.Remove(req.SessionId);
+                        }
                     }
 
                     case "stopSession":
@@ -362,6 +375,16 @@ namespace FlyDisk.EngineIpc
                             return;
                         }
 
+                        // FD-020：同一 SessionId 的停止/强停/关机收尾串行化；等待期间会话可能已被前一个操作移除。
+                        await session.OpGate.WaitAsync().ConfigureAwait(false);
+                        try
+                        {
+                        if (!ReferenceEquals(FindSession(req.SessionId), session))
+                        {
+                            await conn.SendErrorAsync(env.Id, new EngineHostException(
+                                "unknown session: " + req.SessionId, "UnknownSession")).ConfigureAwait(false);
+                            return;
+                        }
                         Func<DrainResult, int>? prompt = req.Interactive
                             ? result => conn.RequestDrainPromptAsync(result, session.Id).GetAwaiter().GetResult()
                             : null;
@@ -390,6 +413,11 @@ namespace FlyDisk.EngineIpc
                         };
                         await conn.SendResponseAsync(env.Id, EngineHostProtocol.ToElement(response)).ConfigureAwait(false);
                         return;
+                        }
+                        finally
+                        {
+                            session.OpGate.Release();
+                        }
                     }
 
                     case "forceStopSession":
@@ -404,6 +432,15 @@ namespace FlyDisk.EngineIpc
                             return;
                         }
 
+                        await session.OpGate.WaitAsync().ConfigureAwait(false);
+                        try
+                        {
+                        if (!ReferenceEquals(FindSession(req.SessionId), session))
+                        {
+                            await conn.SendErrorAsync(env.Id, new EngineHostException(
+                                "unknown session: " + req.SessionId, "UnknownSession")).ConfigureAwait(false);
+                            return;
+                        }
                         EngineResult result;
                         try
                         {
@@ -426,6 +463,11 @@ namespace FlyDisk.EngineIpc
                         };
                         await conn.SendResponseAsync(env.Id, EngineHostProtocol.ToElement(response)).ConfigureAwait(false);
                         return;
+                        }
+                        finally
+                        {
+                            session.OpGate.Release();
+                        }
                     }
 
                     case "requestSkipStop":
@@ -513,10 +555,19 @@ namespace FlyDisk.EngineIpc
                         bool ok = false; // FD-020：未知会话按未确认收尾返回 false，不能当成已停
                         if (session != null)
                         {
-                            try { ok = session.Engine.TryStopForShutdown(); }
-                            catch { ok = false; }
-                            // FD-010：只有确认收尾成功（pending 归零）才移除；IsRunning=false 但 IsStopping=true 的待收尾现场必须保留。
-                            if (ok) RemoveSession(session.Id, session);
+                            // FD-020：与同一 SessionId 的 stop/forceStop 串行。
+                            await session.OpGate.WaitAsync().ConfigureAwait(false);
+                            try
+                            {
+                                if (ReferenceEquals(FindSession(req.SessionId), session))
+                                {
+                                    try { ok = session.Engine.TryStopForShutdown(); }
+                                    catch { ok = false; }
+                                    // FD-010：只有确认收尾成功（pending 归零）才移除；IsRunning=false 但 IsStopping=true 的待收尾现场必须保留。
+                                    if (ok) RemoveSession(session.Id, session);
+                                }
+                            }
+                            finally { session.OpGate.Release(); }
                         }
                         await conn.SendResponseAsync(env.Id, EngineHostProtocol.ToElement(ok)).ConfigureAwait(false);
                         return;
@@ -568,7 +619,15 @@ namespace FlyDisk.EngineIpc
                 bool ok = false;
                 try
                 {
-                    ok = session.Engine.TryStopForShutdown();
+                    // FD-020：服务停止/关机收尾与同一 SessionId 的 stop/forceStop 串行。
+                    session.OpGate.Wait();
+                    try
+                    {
+                        if (!ReferenceEquals(FindSession(session.Id), session)) continue;
+                        try { ok = session.Engine.TryStopForShutdown(); }
+                        catch { ok = false; }
+                    }
+                    finally { session.OpGate.Release(); }
                 }
                 catch
                 {
@@ -586,6 +645,28 @@ namespace FlyDisk.EngineIpc
             if (_shutdown.Task.IsCompleted) return;
             _shutdown.TrySetResult(true);
             try { _cts.Cancel(); } catch { }
+        }
+
+        /// <summary>FD-020：Windows 服务 OnStop 返回 SCM 的总等待预算（小于默认 30 秒 SCM 超时）。</summary>
+        public const int ServiceStopBudgetMs = 20000;
+
+        /// <summary>
+        /// FD-020：有界等待服务收尾任务。返回 false = 到预算仍在运行（调用者必须尽快返回 SCM，且不要 Dispose 仍被后台使用的 server）；
+        /// 返回 true = 任务已结束（异常/取消视为未全部完成，绝不外抛到 SCM）。
+        /// </summary>
+        public static bool WaitForShutdownTask(Task<bool> task, int budgetMs, out bool allComplete)
+        {
+            allComplete = false;
+            try
+            {
+                if (!task.Wait(budgetMs)) return false;
+                if (task.Status == TaskStatus.RanToCompletion) allComplete = task.Result;
+                return true;
+            }
+            catch (AggregateException)
+            {
+                return true;
+            }
         }
 
         /// <summary>服务停止/退出时调用：按关机语义收尾全部会话并结束宿主。</summary>
@@ -614,6 +695,8 @@ namespace FlyDisk.EngineIpc
             public TargetService Engine { get; }
             public DiskConfig Config { get; }
             public PhysicalDiskInfo Disk { get; }
+            // FD-020：同一 SessionId 的 start/stop/forceStop/tryStopForShutdown 串行闸（start 由预留表先到先得）。
+            public SemaphoreSlim OpGate { get; } = new SemaphoreSlim(1, 1);
 
             public HostSession(EngineHostServer server, string id, TargetService engine, DiskConfig config, PhysicalDiskInfo disk)
             {

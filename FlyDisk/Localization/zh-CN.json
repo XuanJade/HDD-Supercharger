@@ -278,6 +278,9 @@
   "main.status.linkConnectPrompt": "请在发起程序中连接",
   "main.status.linkUnknown": "连接数未知",
   "main.status.scsiWorkerFault": "并行 SCSI 引擎故障：读写会立即失败，请停止加速后重新开始。",
+  "main.button.engineHostLost": "正在重新对账…",
+  "main.status.engineHostLost": "与引擎宿主失联：正在重新对账会话（磁盘状态未确认，请勿退出程序）",
+  "main.status.engineHostLostSessionMissing": "引擎宿主已重连，但未找到原加速会话：磁盘状态未确认，请检查联机/救援。",
 
 
   "dialog.startFailed": "启动失败",
