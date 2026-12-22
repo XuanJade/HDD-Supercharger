@@ -249,6 +249,7 @@
   "riskBypass.revert": "恢复关闭",
 
   "app.title": "FlyDisk - 机械硬盘加速器",
+  "main.capacitySlots": "{0}（{1:N0} 槽）",
   "tray.show": "显示主窗口",
   "tray.exitUi": "退出界面（加速继续）",
   "tray.tip.hostLost": "FlyDisk - 与引擎宿主失联（磁盘状态未确认）",

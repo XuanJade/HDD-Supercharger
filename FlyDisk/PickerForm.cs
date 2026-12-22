@@ -544,6 +544,8 @@ namespace FlyDisk
 
         private void UpdateSelection()
         {
+            // FD-153：投递的回调可能在窗口开始关闭之后才执行。
+            if (IsDisposed || Disposing) return;
             int index = _list.SelectedIndex;
             bool hasSelection = index >= 0 && index < _entries.Count;
 
@@ -623,7 +625,11 @@ namespace FlyDisk
 
             // 构造期（FinishFill 里的 SetItemChecked）还没有窗口句柄，不能 BeginInvoke；
             // 构造末尾会统一 UpdateSelection 一次。
-            if (IsHandleCreated) BeginInvoke(new Action(UpdateSelection));
+            // FD-153：只在句柄存在还不够——勾选后立刻回车/确定关闭时，投递的回调可能落在句柄销毁之后。
+            // 加上 !IsDisposed/!Disposing、try/catch；真正执行时 UpdateSelection 自己也检查状态。
+            if (!IsHandleCreated || IsDisposed || Disposing) return;
+            try { BeginInvoke(new Action(UpdateSelection)); }
+            catch (InvalidOperationException) { /* 窗口正在关闭/已释放（ObjectDisposedException 派生自它）：忽略这次刷新 */ }
         }
 
         /// <summary>多选模式下：勾选的项是否全都可选（且至少勾选一项）</summary>

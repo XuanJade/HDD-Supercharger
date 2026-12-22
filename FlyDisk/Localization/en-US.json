@@ -249,6 +249,7 @@
   "riskBypass.revert": "Turn It Back Off",
 
   "app.title": "FlyDisk - HDD Accelerator",
+  "main.capacitySlots": "{0} ({1:N0} slots)",
   "tray.show": "Show main window",
   "tray.exitUi": "Exit UI (acceleration continues)",
   "tray.tip.hostLost": "FlyDisk - engine host lost (disk state unconfirmed)",

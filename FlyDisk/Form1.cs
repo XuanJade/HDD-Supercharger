@@ -2928,7 +2928,7 @@ namespace FlyDisk
 
         /// <summary>槽数 → 容量文本（附槽数）；容量按该会话的实际块大小折算</summary>
         private static string CapacityText(int slots, BlockGeometry geometry)
-            => $"{ServiceConstants.FormatBytes((long)slots * geometry.BlockSize)}（{slots:N0} 槽）";
+            => Locale.T("main.capacitySlots", ServiceConstants.FormatBytes((long)slots * geometry.BlockSize), slots);
 
         /// <summary>
         /// 启动（本地形态）。**L2 账本的一切已经在 <see cref="PrepareL2BeforeStart"/> 里问完了**，
