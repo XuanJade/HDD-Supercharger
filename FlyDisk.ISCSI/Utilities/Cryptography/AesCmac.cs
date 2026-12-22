@@ -16,6 +16,9 @@ namespace Utilities
 
         public static byte[] CalculateAesCmac(byte[] key, byte[] data)
         {
+            if (data == null) throw new ArgumentNullException(nameof(data));
+            // FD-167：调用方可变缓冲不能被 XOR 子密钥或填充改写。
+            data = (byte[])data.Clone();
             // SubKey generation
             // step 1, AES-128 with key K is applied to an all-zero input block.
             byte[] L = AESEncrypt(key, new byte[16], new byte[16]);

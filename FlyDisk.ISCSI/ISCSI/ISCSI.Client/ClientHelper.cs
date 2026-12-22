@@ -477,6 +477,9 @@ namespace ISCSI.Client
                 int chunkOffset = chunkIndex * connection.TargetMaxRecvDataSegmentLength;
                 int chunkLength = (int)Math.Min(connection.TargetMaxRecvDataSegmentLength, readyToTransfer.DesiredDataTransferLength - chunkOffset);
                 SCSIDataOutPDU dataOut = new SCSIDataOutPDU();
+                // FD-167：Data-Out 必须带目标 LUN 与从 0 递增的 DataSN；否则多 LUN/多分片写会被对端拒绝。
+                dataOut.LUN = readyToTransfer.LUN;
+                dataOut.DataSN = (uint)chunkIndex;
                 dataOut.BufferOffset = readyToTransfer.BufferOffset + (uint)chunkOffset;
                 dataOut.Data = ByteReader.ReadBytes(data, (int)dataOut.BufferOffset, chunkLength);
                 dataOut.TargetTransferTag = readyToTransfer.TargetTransferTag;

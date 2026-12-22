@@ -93,6 +93,7 @@ namespace Utilities
             lock (m_queue)
             {
                 m_queue.Clear();
+                m_count = 0;
                 Stop();
             }
         }

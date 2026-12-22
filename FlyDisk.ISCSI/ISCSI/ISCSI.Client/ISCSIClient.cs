@@ -390,17 +390,26 @@ namespace ISCSI.Client
             SendPDU(readCommand);
             // RFC 3720: Data payload is associated with a specific SCSI command through the Initiator Task Tag
             SCSIDataInPDU data = WaitForPDU<SCSIDataInPDU>(readCommand.InitiatorTaskTag);
-            byte[] result = new byte[sectorCount * bytesPerSector];
+            long expectedLength = (long)sectorCount * bytesPerSector;
+            if (expectedLength > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(sectorCount));
+            byte[] result = new byte[(int)expectedLength];
+            int bytesReceived = 0;
             while (data != null)
             {
-                Array.Copy(data.Data, 0, result, data.BufferOffset, data.DataSegmentLength);
+                // FD-167：Data-In 短读/越界不能留下零填充的“成功整块”。
+                uint segmentOffset = data.BufferOffset;
+                uint segmentLength = data.DataSegmentLength;
+                if (segmentOffset > (uint)result.Length || segmentLength > (uint)result.Length - segmentOffset)
+                    return null;
+                Array.Copy(data.Data, 0, result, (int)segmentOffset, (int)segmentLength);
+                bytesReceived += (int)segmentLength;
                 if (data.StatusPresent)
                 {
                     break;
                 }
                 data = WaitForPDU<SCSIDataInPDU>(readCommand.InitiatorTaskTag);
             }
-            if (data != null && data.Status == SCSIStatusCodeName.Good)
+            if (data != null && data.Status == SCSIStatusCodeName.Good && bytesReceived == result.Length)
             {
                 return result;
             }
@@ -486,6 +495,20 @@ namespace ISCSI.Client
         }
 
         private void OnClientSocketReceive(IAsyncResult ar)
+        {
+            // FD-167：异步接收回调里任何未处理异常都会终结进程；统一兜底并标记断线。
+            try
+            {
+                OnClientSocketReceiveCore(ar);
+            }
+            catch (Exception ex)
+            {
+                m_isConnected = false;
+                Log("[ReceiveCallback] unexpected exception: " + ex);
+            }
+        }
+
+        private void OnClientSocketReceiveCore(IAsyncResult ar)
         {
             ConnectionState state = (ConnectionState)ar.AsyncState;
 

@@ -87,7 +87,8 @@ namespace ISCSI.Client
             bool success = m_client.Write(m_lun, (ulong)sectorIndex, data, m_bytesPerSector);
             if (!success)
             {
-                string message = String.Format("Failed to write to sector {0}", sectorIndex);
+                // FD-167：上游只构造了 message 却不抛，写失败被当成成功。
+                throw new System.IO.IOException(String.Format("Failed to write to sector {0}", sectorIndex));
             }
         }
 
