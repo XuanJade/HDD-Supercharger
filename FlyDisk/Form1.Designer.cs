@@ -148,7 +148,7 @@ namespace FlyDisk
             navItems.Controls.Add(btnNavTools);
             navItems.Controls.Add(btnNavAbout);
             // 
-            // 五个导航项：宽度铺满、高 56、间距 8；选中态在 UpdateNavSelection 里切 Primary
+            // 六个导航项：宽度铺满、高 52、间距 4；选中态在 UpdateNavSelection 里切 Primary
             // 
             foreach (AntdUI.Button nav in new[] { btnNavHome, btnNavSettings, btnNavMode, btnNavReonline, btnNavTools, btnNavAbout })
             {
@@ -413,7 +413,6 @@ namespace FlyDisk
             ForeColor = SystemColors.ControlText;
             FormBorderStyle = FormBorderStyle.None;
             MaximizeBox = true;
-            MinimumSize = new Size(1120, 710);
             Name = "Form1";
             StartPosition = FormStartPosition.CenterScreen;
             Text = "FlyDisk - 机械硬盘加速器";

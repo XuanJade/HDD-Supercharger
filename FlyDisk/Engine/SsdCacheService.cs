@@ -1053,20 +1053,6 @@ namespace FlyDisk.Engine
             return true;
         }
 
-        /// <summary>
-        /// **把这份 L2 账本标记为失效**（状态改成 Stale）：下次启用 L2 时预检会判"账本已失效"，
-        /// 要求**校验 / 清空 / 中止**（而不是静默清空重来，也不是把它当正常账本直接采信）。
-        ///
-        /// 用于"本次不用 L2 加速这块盘、但缓存目录里还留着它的账本"：加速期间盘会被写透传改写，
-        /// 那份账本随即与盘不一致；若不让它失效，下次启用时它可能被直接采信 ⇒ 返回陈旧块。
-        /// </summary>
-        /// <returns>成功标记返回 true；没有可标记的账本（不存在 / 头部不合法 / 打不开 / 写失败）返回 false</returns>
-        public static bool InvalidateLedger(DiskConfig config)
-        {
-            if (string.IsNullOrWhiteSpace(config.SsdCachePath)) return false;
-            return InvalidateLedgerAt(config.SsdCachePath);
-        }
-
         /// <summary>按**目录**标记账本失效（每盘独立目录后，预检手里的不止一个路径）</summary>
         public static bool InvalidateLedgerAt(string dir)
         {

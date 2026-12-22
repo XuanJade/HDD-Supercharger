@@ -1759,11 +1759,6 @@ namespace FlyDisk
                 : disk;
         }
 
-        private static string FormatBytes(long bytes)
-        {
-            if (bytes >= 1024L * 1024 * 1024) return string.Format("{0:0.##} GiB", bytes / 1024.0 / 1024 / 1024);
-            if (bytes >= 1024L * 1024) return string.Format("{0:0.#} MiB", bytes / 1024.0 / 1024);
-            return string.Format("{0} B", bytes);
-        }
+        private static string FormatBytes(long bytes) => ServiceConstants.FormatCapacity(bytes);
     }
 }

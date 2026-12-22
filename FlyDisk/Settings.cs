@@ -471,14 +471,7 @@ namespace FlyDisk
         }
 
         /// <summary>容量按 1024 进制显示（MiB/GiB）</summary>
-        private static string FormatCapacity(long bytes)
-        {
-            if (bytes >= 1024L * 1024 * 1024)
-            {
-                return string.Format("{0:0.##} GiB", bytes / 1024.0 / 1024 / 1024);
-            }
-            return string.Format("{0:0.#} MiB", bytes / 1024.0 / 1024);
-        }
+        private static string FormatCapacity(long bytes) => ServiceConstants.FormatCapacity(bytes, includeBytesWhenTiny: false);
 
         /// <summary>
         /// 「L2 管理」：维护**每块盘**的 L2 卷与上限（见 <see cref="L2Manage"/>）。

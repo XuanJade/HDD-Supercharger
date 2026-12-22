@@ -29,4 +29,14 @@
     <PackageReference Include="DiskAccessLibrary" Version="1.6.3" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- FD-039：FlyDisk 引用图零使用的上游 Win32/算法辅助类不参与产物编译；源码原样保留供回溯（FD-167 的 AesCmac/CRC32 回归由测试工程链接同源文件）。 -->
+    <Compile Remove="ISCSI\Win32\**\*.cs" />
+    <Compile Remove="Utilities\Cryptography\AesCcm.cs" />
+    <Compile Remove="Utilities\Cryptography\AesCmac.cs" />
+    <Compile Remove="Utilities\Cryptography\CRC32.cs" />
+    <Compile Remove="Utilities\Generics\SortedList.cs" />
+    <Compile Remove="Utilities\Generics\Map.cs" />
+  </ItemGroup>
+
 </Project>

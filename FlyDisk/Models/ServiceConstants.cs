@@ -85,5 +85,13 @@ namespace FlyDisk.Models
             => bytes >= 1024L * 1024 * 1024
                 ? $"{bytes / 1024.0 / 1024 / 1024:F1} GiB"
                 : $"{bytes / 1024.0 / 1024:F0} MiB";
+
+        /// <summary>FD-039：设置/L2 管理沿用的紧凑容量格式（1024 进制）；统一在这里维护，避免两份私有实现漂移。</summary>
+        public static string FormatCapacity(long bytes, bool includeBytesWhenTiny = true)
+        {
+            if (bytes >= 1024L * 1024 * 1024) return string.Format("{0:0.##} GiB", bytes / 1024.0 / 1024 / 1024);
+            if (bytes >= 1024L * 1024) return string.Format("{0:0.#} MiB", bytes / 1024.0 / 1024);
+            return includeBytesWhenTiny ? string.Format("{0} B", bytes) : string.Format("{0:0.#} MiB", bytes / 1024.0 / 1024);
+        }
     }
 }
