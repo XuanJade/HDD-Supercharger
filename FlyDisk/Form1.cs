@@ -120,6 +120,7 @@ namespace FlyDisk
         private bool HasTargetWork => _targetOperationPending || IsAnyTargetStopping;
 
         private Inspector? _inspector;
+        private BenchForm? _benchForm;
 
         /// <summary>主界面 1 秒心跳：状态栏/主页卡片每秒、SMART 每 10 拍、小知识每秒（见 <see cref="OnHeartbeatTick"/>）</summary>
         private readonly Timer _heartbeatTimer;
@@ -208,6 +209,10 @@ namespace FlyDisk
         /// 它**不是**退出入口——真正的退出是"先停止加速、再关窗口"。
         /// </summary>
         private readonly NotifyIcon _tray;
+        private readonly ToolStripMenuItem _trayShowItem;
+        private readonly ToolStripMenuItem _trayExitItem;
+        /// <summary>FD-025：显式"退出界面（加速继续）"时为 true，OnFormClosing 不再缩托盘/停引擎。</summary>
+        private bool _exitUiOnly;
 
         /// <summary>本窗体的控件文本登记表（见 <see cref="ILocalizable"/>；主窗体的文本几乎都是动态的，这里主要先留骨架）</summary>
         public Dictionary<string, List<Control>> TextBindings { get; } = new();
@@ -265,7 +270,16 @@ namespace FlyDisk
                 Text = Locale.T("app.title", UpdateService.CurrentVersion),   // 与窗口标题同源（含版本号）
                 Visible = false,   // 开关交给 OnFormClosing / RestoreFromTray：窗口在哪，图标就在哪
             };
-            // 左键单击即把主窗口叫回来（右键无动作，也就不需要 ContextMenuStrip）
+            // 左键单击即把主窗口叫回来；FD-025 右键菜单给显式「恢复主窗口 / 退出界面（加速继续）」。
+            _trayShowItem = new ToolStripMenuItem(Locale.T("tray.show"));
+            _trayShowItem.Click += (s, e) => RestoreFromTray();
+            _trayExitItem = new ToolStripMenuItem(Locale.T("tray.exitUi"));
+            _trayExitItem.Click += (s, e) => ExitUiOnly();
+            var trayMenu = new ContextMenuStrip();
+            trayMenu.Items.Add(_trayShowItem);
+            trayMenu.Items.Add(new ToolStripSeparator());
+            trayMenu.Items.Add(_trayExitItem);
+            _tray.ContextMenuStrip = trayMenu;
             _tray.MouseClick += (s, e) =>
             {
                 if (e.Button == MouseButtons.Left) RestoreFromTray();
@@ -333,6 +347,8 @@ namespace FlyDisk
 
             Text = Locale.T("app.title");
             _tray.Text = Text;   // 通知区的悬停提示与窗口标题同源（切语言时一起刷）
+            _trayShowItem.Text = Locale.T("tray.show");
+            _trayExitItem.Text = Locale.T("tray.exitUi");
             pageHeader.Text = "FlyDisk";
             pageHeader.SubText = Locale.T("main.subtitle.local");
             btnStartStop.Text = Locale.T("main.button.start");
@@ -892,7 +908,17 @@ namespace FlyDisk
         /// <summary>「快速测速」：独立的进程内测速窗（绕系统缓存），用于加速前后对比</summary>
         private void OpenBench()
         {
+            // FD-030：测速窗单实例；已开着就把它带到前面，不再开第二份同时写临时文件。
+            if (_benchForm is { IsDisposed: false })
+            {
+                _benchForm.Show();
+                _benchForm.BringToFront();
+                _benchForm.Activate();
+                return;
+            }
             var form = new BenchForm();
+            _benchForm = form;
+            form.FormClosed += (s, e) => { if (ReferenceEquals(_benchForm, form)) _benchForm = null; };
             form.Show(this);
             form.BringToFront();
         }
@@ -3576,6 +3602,7 @@ namespace FlyDisk
                     if (remote.SessionMissingAfterReconcile) anySessionMissing = true;
                 }
             }
+            UpdateTrayTooltip(anyHostLost);
             if (anyHostLost)
             {
                 btnStartStop.Enabled = false;
@@ -3969,7 +3996,7 @@ namespace FlyDisk
             // 加速期间**关闭主窗口 = 缩到托盘**（不退出）：程序与加速都继续跑，窗口只是藏起来，
             // 这样"手滑关掉"再也不会把盘留在脱机状态。
             // 真正退出的路径只有一条：**先点「停止加速」，再关窗口**（那时 IsRunning 为假，走下面的正常关闭）。
-            if (e.CloseReason == CloseReason.UserClosing && (IsAnyTargetRunning || HasTargetWork))
+            if (e.CloseReason == CloseReason.UserClosing && !_exitUiOnly && (IsAnyTargetRunning || HasTargetWork))
             {
                 e.Cancel = true;
                 _tray.Visible = true;   // 窗口藏起来了，通知区补一个入口（窗口在屏幕上时它是隐藏的）
@@ -4075,6 +4102,33 @@ namespace FlyDisk
             try { _logTimer.Stop(); } catch { }
             try { _heartbeatTimer.Dispose(); } catch { }
             try { _logTimer.Dispose(); } catch { }
+        }
+
+        /// <summary>
+        /// FD-025：显式退出界面而让 EngineHost 继续跑加速（默认 W14）。若还有"同进程引擎"会话
+        /// （旧环境回退，非 RemoteEngineSession），退出界面会连带结束它们，需用户确认。
+        /// </summary>
+        private void ExitUiOnly()
+        {
+            if (_sessions.Exists(session => session.Engine is not RemoteEngineSession))
+            {
+                if (!Dialogs.Confirm(this, Locale.T("tray.exitLocalTitle"), Locale.T("tray.exitLocalBody"))) return;
+            }
+            Log(Locale.T("main.log.exitUiKeepEngine"));
+            _exitUiOnly = true;
+            Close();
+        }
+
+        /// <summary>FD-025：托盘悬停提示显示宿主/会话状态（失联时明说失联；运行中显示会话数）。</summary>
+        private void UpdateTrayTooltip(bool anyHostLost)
+        {
+            if (_tray == null) return;
+            string tip = anyHostLost
+                ? Locale.T("tray.tip.hostLost")
+                : IsAnyTargetRunning ? Locale.T("tray.tip.running", _sessions.Count)
+                : Locale.T("app.title", UpdateService.CurrentVersion);
+            if (tip.Length > 127) tip = tip.Substring(0, 127);
+            if (!string.Equals(_tray.Text, tip, StringComparison.Ordinal)) _tray.Text = tip;
         }
 
         /// <summary>把主窗口从托盘叫回来（单击托盘图标；或第二个实例请我们到前台）</summary>

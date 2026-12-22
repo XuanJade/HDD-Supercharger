@@ -75,6 +75,10 @@ namespace FlyDisk
         /// <summary>上一次测试的结果（用于对比；关窗口即丢）</summary>
         private BenchResult? _lastResult;
 
+        // FD-030：读冷/热与写同步/普通两档可区分
+        private readonly AntdUI.Select _readModeBox = new();
+        private readonly AntdUI.Select _writeModeBox = new();
+
         private CancellationTokenSource? _cts;
 
         /// <summary>正在跑测速（后台任务尚未收尾）：关闭窗口时先取消并阻止关闭，等收尾完再关。</summary>
@@ -125,7 +129,7 @@ namespace FlyDisk
             _header.DragMove = true;
             try { _header.Icon = AppIcon.Current.ToBitmap(); } catch { /* 图标失败不影响窗口 */ }
 
-            var top = new Panel { Dock = DockStyle.Top, Height = 132, Padding = new Padding(12, 14, 12, 8) };
+            var top = new Panel { Dock = DockStyle.Top, Height = 176, Padding = new Padding(12, 14, 12, 8) };
 
             _volumeLabel.Text = Locale.T("bench.volume");
             _volumeLabel.Size = new Size(140, 30);
@@ -157,11 +161,20 @@ namespace FlyDisk
             _start.Text = Locale.T("bench.start");
             _start.Click += OnStartClick;
 
+            // FD-030：第二排——读模式（冷读 / 热读第二遍）与写模式（普通 / 同步 WRITE_THROUGH）
+            _readModeBox.Location = new Point(0, 112);
+            _readModeBox.Size = new Size(300, 36);
+            _writeModeBox.Location = new Point(320, 112);
+            _writeModeBox.Size = new Size(300, 36);
+            FillModeItems();
+
             top.Controls.Add(_volumeLabel);
             top.Controls.Add(_volumeBox);
             top.Controls.Add(_sizeLabel);
             top.Controls.Add(_sizeBox);
             top.Controls.Add(_start);
+            top.Controls.Add(_readModeBox);
+            top.Controls.Add(_writeModeBox);
 
             _results.Dock = DockStyle.Fill;
             _results.Multiline = true;
@@ -188,6 +201,21 @@ namespace FlyDisk
             Controls.Add(_progress);
             Controls.Add(top);
             Controls.Add(_header);
+        }
+
+        /// <summary>FD-030/032：读/写测速模式条目（随语言重填，保住当前选择）。</summary>
+        private void FillModeItems()
+        {
+            int readIndex = Math.Max(0, _readModeBox.SelectedIndex);
+            int writeIndex = Math.Max(0, _writeModeBox.SelectedIndex);
+            _readModeBox.Items.Clear();
+            _readModeBox.Items.Add(Locale.T("bench.readCold"));
+            _readModeBox.Items.Add(Locale.T("bench.readHot"));
+            _readModeBox.SelectedIndex = Math.Min(readIndex, 1);
+            _writeModeBox.Items.Clear();
+            _writeModeBox.Items.Add(Locale.T("bench.writeNormal"));
+            _writeModeBox.Items.Add(Locale.T("bench.writeSync"));
+            _writeModeBox.SelectedIndex = Math.Min(writeIndex, 1);
         }
 
         private void BindStaticText()
@@ -217,6 +245,7 @@ namespace FlyDisk
             _volumeLabel.Text = Locale.T("bench.volume");
             _sizeLabel.Text = Locale.T("bench.size");
             _start.Text = Locale.T("bench.start");
+            FillModeItems();
             if (_statusKey.Length > 0) _status.Text = Locale.T(_statusKey, _statusArgs);
         }
 
@@ -234,15 +263,17 @@ namespace FlyDisk
             _results.SelectionLength = 0;
         }
 
-        /// <summary>列出可测的固定卷（临时文件建在卷根下，不需要已有文件）</summary>
+        /// <summary>列出可测的固定卷（临时文件建在卷内临时目录，不再写卷根）</summary>
         private void LoadVolumes()
         {
+            var roots = new List<string>();
             foreach (DriveInfo drive in DriveInfo.GetDrives())
             {
                 try
                 {
                     if (drive.DriveType != DriveType.Fixed || !drive.IsReady) continue;
                     _volumeBox.Items.Add(drive.Name + "  " + ServiceConstants.FormatBytes(drive.TotalSize));
+                    roots.Add(drive.Name);
                 }
                 catch (Exception)
                 {
@@ -250,7 +281,36 @@ namespace FlyDisk
                 }
             }
 
-            if (_volumeBox.Items.Count > 0) _volumeBox.SelectedIndex = 0;
+            // FD-030：默认选非系统卷（不再默认 C: 并往系统卷写 512 MiB）；没有非系统卷才回退第一块。
+            int defaultIndex = PickDefaultBenchVolumeIndex(roots, Path.GetPathRoot(Environment.SystemDirectory));
+            if (defaultIndex >= 0) _volumeBox.SelectedIndex = defaultIndex;
+        }
+
+        /// <summary>FD-030：默认非系统卷（大小写/尾斜杠不敏感）；全部是系统卷时回退 0。</summary>
+        internal static int PickDefaultBenchVolumeIndex(IReadOnlyList<string> roots, string? systemRoot)
+        {
+            if (roots.Count == 0) return -1;
+            string sys = (systemRoot ?? string.Empty).TrimEnd('\\');
+            for (int i = 0; i < roots.Count; i++)
+            {
+                if (!string.Equals(roots[i].TrimEnd('\\'), sys, StringComparison.OrdinalIgnoreCase)) return i;
+            }
+            return 0;
+        }
+
+        /// <summary>FD-030：测速临时文件放在所选卷的临时目录（若系统临时目录就在该卷则用它，否则用卷内子目录）。</summary>
+        internal static string BenchDirectoryFor(string root)
+        {
+            string temp = Path.GetTempPath();
+            string? tempRoot = Path.GetPathRoot(temp);
+            if (string.Equals(tempRoot?.TrimEnd('\\'), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
+                && Directory.Exists(temp))
+            {
+                return temp;
+            }
+            string dir = Path.Combine(root, "FlyDisk-Bench-Temp");
+            Directory.CreateDirectory(dir);
+            return dir;
         }
 
         /// <summary>一次测试的结果（关窗口即丢；只用于"与上一次对比"）</summary>
@@ -263,6 +323,9 @@ namespace FlyDisk
             public double SeqReadMBps { get; set; }
             public double RandomReadIops { get; set; }
             public double RandomWriteIops { get; set; }
+            // FD-030/132：对比必须绑定同一组条件（卷/大小/冷热/是否同步写）
+            public bool HotRead { get; set; }
+            public bool WriteThrough { get; set; }
         }
 
         private async Task RunBenchAsync()
@@ -293,7 +356,10 @@ namespace FlyDisk
                 // 读不到剩余空间就继续（写失败会走下面的异常分支）
             }
 
-            string path = Path.Combine(root, "FlyDisk-bench-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp");
+            bool hotRead = _readModeBox.SelectedIndex == 1;
+            bool writeThrough = _writeModeBox.SelectedIndex == 1;
+            string benchDir = BenchDirectoryFor(root);
+            string path = Path.Combine(benchDir, "FlyDisk-bench-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp");
             _start.Enabled = false;
             SetStatus("bench.running");
             AppendResults(Locale.T("bench.started", path) + Environment.NewLine);
@@ -311,7 +377,7 @@ namespace FlyDisk
                 {
                     try
                     {
-                        return RunCore(path, totalBytes, sizeMiB, token);
+                        return RunCore(path, totalBytes, sizeMiB, token, hotRead, writeThrough);
                     }
                     finally
                     {
@@ -344,6 +410,14 @@ namespace FlyDisk
                 try { _cts?.Dispose(); } catch { /* 已释放/已取消的 CTS 不影响收尾 */ }
                 _cts = null;
                 TryDelete(path);
+                // 卷内专用临时目录只在本测试创建时才会存在；清完文件后为空就顺手删掉，不留垃圾。
+                try
+                {
+                    if (Path.GetFileName(benchDir).Equals("FlyDisk-Bench-Temp", StringComparison.OrdinalIgnoreCase)
+                        && Directory.Exists(benchDir) && Directory.GetFileSystemEntries(benchDir).Length == 0)
+                        Directory.Delete(benchDir);
+                }
+                catch { /* 删不掉目录不影响结果 */ }
                 if (CanTouchUi)
                 {
                     _start.Enabled = true;
@@ -382,11 +456,15 @@ namespace FlyDisk
         }
 
         /// <summary>真正跑测试的地方（后台线程；只碰文件，不碰界面）</summary>
-        private BenchResult RunCore(string path, long totalBytes, int sizeMiB, CancellationToken token)
+        private BenchResult RunCore(string path, long totalBytes, int sizeMiB, CancellationToken token,
+            bool hotRead, bool writeThrough)
         {
-            var result = new BenchResult { At = DateTime.Now, SizeMiB = sizeMiB };
+            var result = new BenchResult
+            {
+                At = DateTime.Now, SizeMiB = sizeMiB, HotRead = hotRead, WriteThrough = writeThrough,
+            };
 
-            using RawFile file = RawFile.Create(path);
+            using RawFile file = RawFile.Create(path, writeThrough);
             using var buffer = new AlignedBuffer(SequentialBlockBytes);
             var sw = new Stopwatch();
 
@@ -400,7 +478,15 @@ namespace FlyDisk
             sw.Stop();
             result.SeqWriteMBps = PerSecond(totalBytes, sw.Elapsed);
 
-            // ② 顺序读（同一文件、同一块大小）
+            // ② 顺序读（同一文件、同一块大小）。FD-030 热读 = 先不计时读一遍再取第二遍。
+            if (hotRead)
+            {
+                for (long offset = 0; offset < totalBytes; offset += SequentialBlockBytes)
+                {
+                    token.ThrowIfCancellationRequested();
+                    file.Read(offset, buffer.Pointer, SequentialBlockBytes);
+                }
+            }
             sw.Restart();
             for (long offset = 0; offset < totalBytes; offset += SequentialBlockBytes)
             {
@@ -412,6 +498,17 @@ namespace FlyDisk
 
             // ③ 4K 随机读（QD1，固定次数）
             long blocks = totalBytes / RandomBlockBytes;
+            if (hotRead)
+            {
+                // 同一颗固定种子 → 预热与计时访问的是同一批块。
+                var warmRandom = new Random(20261209);
+                for (int i = 0; i < RandomOperations; i++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    long warmBlock = warmRandom.NextInt64(blocks);
+                    file.Read(warmBlock * RandomBlockBytes, buffer.Pointer, RandomBlockBytes);
+                }
+            }
             var random = new Random(20261209);   // 固定种子：每次跑的随机序列一致，结果才可比
             sw.Restart();
             for (int i = 0; i < RandomOperations; i++)
@@ -441,6 +538,9 @@ namespace FlyDisk
         {
             var sb = new StringBuilder();
             sb.AppendLine(Locale.T("bench.resultHeader", result.At.ToString("HH:mm:ss"), result.Volume, result.SizeMiB));
+            sb.AppendLine("  " + Locale.T("bench.resultModes",
+                result.HotRead ? Locale.T("bench.readHot") : Locale.T("bench.readCold"),
+                result.WriteThrough ? Locale.T("bench.writeSync") : Locale.T("bench.writeNormal")));
             sb.AppendLine("  " + Locale.T("bench.seqWrite") + ": " + result.SeqWriteMBps.ToString("0.0") + " MB/s");
             sb.AppendLine("  " + Locale.T("bench.seqRead") + ": " + result.SeqReadMBps.ToString("0.0") + " MB/s");
             sb.AppendLine("  " + Locale.T("bench.randRead") + ": " + result.RandomReadIops.ToString("0") + " IOPS");
@@ -448,11 +548,23 @@ namespace FlyDisk
 
             if (_lastResult != null)
             {
-                sb.AppendLine("  " + Locale.T("bench.diff",
-                    Percent(result.SeqWriteMBps, _lastResult.SeqWriteMBps),
-                    Percent(result.SeqReadMBps, _lastResult.SeqReadMBps),
-                    Percent(result.RandomReadIops, _lastResult.RandomReadIops),
-                    Percent(result.RandomWriteIops, _lastResult.RandomWriteIops)));
+                // FD-132：跨卷 / 跨大小 / 跨冷热 / 跨同步写条件的百分比没有意义——不显示对比。
+                bool comparable = string.Equals(_lastResult.Volume, result.Volume, StringComparison.OrdinalIgnoreCase)
+                    && _lastResult.SizeMiB == result.SizeMiB
+                    && _lastResult.HotRead == result.HotRead
+                    && _lastResult.WriteThrough == result.WriteThrough;
+                if (comparable)
+                {
+                    sb.AppendLine("  " + Locale.T("bench.diff",
+                        Percent(result.SeqWriteMBps, _lastResult.SeqWriteMBps),
+                        Percent(result.SeqReadMBps, _lastResult.SeqReadMBps),
+                        Percent(result.RandomReadIops, _lastResult.RandomReadIops),
+                        Percent(result.RandomWriteIops, _lastResult.RandomWriteIops)));
+                }
+                else
+                {
+                    sb.AppendLine("  " + Locale.T("bench.diffSkipped"));
+                }
             }
 
             AppendResults(sb.ToString() + Environment.NewLine);
@@ -467,8 +579,9 @@ namespace FlyDisk
             return (delta >= 0 ? "+" : string.Empty) + delta.ToString("0.0") + "%";
         }
 
-        private static double PerSecond(long bytes, TimeSpan elapsed)
-            => elapsed.TotalSeconds <= 0 ? 0 : bytes / 1024.0 / 1024.0 / elapsed.TotalSeconds;
+        /// <summary>FD-132/030：MB/s 按 10 进制字节/秒（1 MB = 1,000,000 B），与标签一致。</summary>
+        internal static double PerSecond(long bytes, TimeSpan elapsed)
+            => elapsed.TotalSeconds <= 0 ? 0 : bytes / 1_000_000.0 / elapsed.TotalSeconds;
 
         private static void TryDelete(string path)
         {
@@ -530,6 +643,8 @@ namespace FlyDisk
                 _raw = Marshal.AllocHGlobal(bytes + 4096);
                 long address = _raw.ToInt64();
                 Pointer = new IntPtr((address + 4095) & ~4095L);
+                // FD-030：AllocHGlobal 返回未初始化内存；缓冲区必须清零，不能把上次残留写进测试文件。
+                for (int i = 0; i < bytes; i++) Marshal.WriteByte(Pointer, i, 0);
             }
 
             public void Dispose() => Marshal.FreeHGlobal(_raw);
@@ -546,14 +661,17 @@ namespace FlyDisk
 
             private RawFile(SafeFileHandle handle) => _handle = handle;
 
-            public static RawFile Create(string path)
+            public static RawFile Create(string path, bool writeThrough = true)
             {
+                // FD-030：普通写照常 NO_BUFFERING（绕系统缓存）；只有「同步写」才加 WRITE_THROUGH。
+                uint flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING |
+                             (writeThrough ? FILE_FLAG_WRITE_THROUGH : 0u);
                 SafeFileHandle handle = CreateFileW(path,
                     GENERIC_READ | GENERIC_WRITE,
                     0,   // 不共享
                     IntPtr.Zero,
                     CREATE_ALWAYS,
-                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+                    flags,
                     IntPtr.Zero);
 
                 if (handle.IsInvalid)
