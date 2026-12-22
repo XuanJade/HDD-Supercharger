@@ -318,7 +318,9 @@ namespace FlyDisk
                 {
                     if (splash.IsDisposed)
                     {
+                        // FD-134：遮罩被提前关掉时补回 Opacity=1 / 激活主窗，否则主窗可能永远透明不可见。
                         fade?.Dispose();
+                        FinishSplashFade(main, splash);
                         return false;
                     }
                     double elapsedMs = (DateTime.UtcNow - shownAt).TotalMilliseconds;
@@ -328,13 +330,31 @@ namespace FlyDisk
                     if (progress < 1d) return true;
                     fade?.Dispose();
                     if (!splash.IsDisposed) splash.Close();
-                    main.Activate();
+                    FinishSplashFade(main, splash);
                     return false;
                 });
+                if (splash.IsDisposed) FinishSplashFade(main, splash);
             };
+            // 用户用 Alt+F4 / 关闭按钮提前关掉遮罩：立即让主窗可见并激活，不再等动画回调。
+            splash.FormClosed += (s, e) => FinishSplashFade(main, splash);
             main.FormClosed += (s, e) => { if (!splash.IsDisposed) splash.Close(); };
 
             Application.Run(main);
+        }
+
+        /// <summary>
+        /// FD-134：遮罩已消失时确保主窗真正可见（Opacity=1 并激活）。Shown 动画回调与
+        /// splash.FormClosed 都会调用；重复调用幂等。
+        /// </summary>
+        internal static void FinishSplashFade(Form main, Form? splash)
+        {
+            if (main.IsDisposed || main.Disposing) return;
+            if (splash != null && !splash.IsDisposed) return;
+            if (main.Opacity < 1d) main.Opacity = 1d;
+            if (main.Visible)
+            {
+                try { main.Activate(); } catch { /* 激活失败不影响可见性 */ }
+            }
         }
 
         private static void ReportCrash(Exception? ex)

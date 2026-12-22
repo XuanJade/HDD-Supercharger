@@ -88,7 +88,7 @@ namespace FlyDisk
             };
             var subtitle = new AntdUI.Label
             {
-                Text = "机械硬盘块级加速器",
+                Text = Locale.T("splash.subtitle"),
                 Location = new Point(120, 76),
                 Size = new Size(360, 24),
                 AutoSize = false,
@@ -99,7 +99,7 @@ namespace FlyDisk
 
             _status = new AntdUI.Label
             {
-                Text = "正在启动…",
+                Text = Locale.T("splash.starting"),
                 Location = new Point(36, 218),
                 Size = new Size(480, 24),
                 AutoSize = false,

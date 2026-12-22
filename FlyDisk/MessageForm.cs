@@ -42,16 +42,18 @@ namespace FlyDisk
         private readonly ButtonSpec[] _specs;
         private readonly DialogResult _defaultResult;
         private readonly DialogResult _cancelResult;
+        private readonly MessageBoxIcon _icon;
         private bool _closingByButton;
 
         public readonly record struct ButtonSpec(string Text, DialogResult Result, bool Primary, bool IsCancel);
 
         public MessageForm(string title, string body, ButtonSpec[] specs, DialogResult defaultResult,
-            DialogResult cancelResult)
+            DialogResult cancelResult, MessageBoxIcon icon = MessageBoxIcon.None)
         {
             _specs = specs;
             _defaultResult = defaultResult;
             _cancelResult = cancelResult;
+            _icon = icon;
 
             Text = title;
             StartPosition = FormStartPosition.CenterParent;
@@ -127,6 +129,10 @@ namespace FlyDisk
                 if (!_closingByButton && DialogResult == DialogResult.None) DialogResult = _cancelResult;
             };
             UIThemeHelper.Apply(this);
+            // FD-029：T1 告知（Warning）与 T2 失败（Error）必须有可辨的视觉差异；
+            // 不再把 icon 参数丢掉让两者长得一模一样（标题用危险/警告色，正文不变）。
+            if (icon == MessageBoxIcon.Error) _header.ForeColor = ThemeManager.Palette.DangerText;
+            else if (icon == MessageBoxIcon.Warning) _header.ForeColor = ThemeManager.Palette.WarningText;
         }
 
         private void BuildButtons()

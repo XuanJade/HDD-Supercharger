@@ -95,7 +95,8 @@ namespace FlyDisk
         private static DialogResult Show(IWin32Window? owner, string body, string title,
             MessageBoxButtons buttons, MessageBoxIcon icon)
         {
-            _ = icon;   // AntdUI 弹窗暂不画系统图标；保留参数与调用方兼容
+            owner = VisibleOwner(owner);
+            // FD-029：icon 不再丢弃——传给 MessageForm 决定标题色（Warning 告知 / Error 失败）。
 
             // 确认框把默认焦点压在"否 / 取消"上：误按回车不该替用户做决定。
             // FlowDirection=RightToLeft：数组第一项排最右，所以"否 / 取消"放最右。
@@ -132,9 +133,24 @@ namespace FlyDisk
                 cancelResult = DialogResult.OK;
             }
 
-            using var form = new MessageForm(title, body, specs, defaultResult, cancelResult);
+            using var form = new MessageForm(title, body, specs, defaultResult, cancelResult, icon);
             form.StartPosition = owner == null ? FormStartPosition.CenterScreen : FormStartPosition.CenterParent;
             return owner == null ? form.ShowDialog() : form.ShowDialog(owner);
+        }
+
+        /// <summary>
+        /// FD-146：owner 已隐藏（缩到托盘）或最小化时，模态框不能再挂在这个 owner 上
+        /// （CenterParent 会按不可见窗口定位，弹窗可能落在屏幕外/其它窗口后面）；改传 null → 用 CenterScreen。
+        /// </summary>
+        internal static IWin32Window? VisibleOwner(IWin32Window? owner)
+        {
+            if (owner is Control control)
+            {
+                if (control.IsDisposed || control.Disposing) return null;
+                if (!control.Visible) return null;
+                if (owner is Form form && form.WindowState == FormWindowState.Minimized) return null;
+            }
+            return owner;
         }
 
         #endregion
@@ -151,6 +167,7 @@ namespace FlyDisk
             if (choices.Length < 2)
                 throw new ArgumentException("分支框至少需要两个选项（最后一项是\"什么都不做\"）。", nameof(choices));
 
+            owner = VisibleOwner(owner);
             using var form = new ChoiceForm(title, body, choices);
             // 启动阶段（还没有主窗口）owner 为 null：CenterParent 会退化成默认位置，看起来没居中
             form.StartPosition = owner != null ? FormStartPosition.CenterParent : FormStartPosition.CenterScreen;
@@ -176,6 +193,7 @@ namespace FlyDisk
             if (choices.Length < 2)
                 throw new ArgumentException("强警告框至少需要两个选项（最后一项是\"什么都不做\"）。", nameof(choices));
 
+            owner = VisibleOwner(owner);
             using var form = new ChoiceForm(title, body, choices, danger: true);
             form.StartPosition = owner != null ? FormStartPosition.CenterParent : FormStartPosition.CenterScreen;
             _activeChoiceForm = form;
@@ -197,6 +215,7 @@ namespace FlyDisk
         /// </summary>
         public static bool ConfirmDanger(IWin32Window? owner, string title, string body, string? confirmText = null)
         {
+            owner = VisibleOwner(owner);
             // 不同场景的“继续”后果不同：调用方可提供专门按钮文案；缺省仍是原「仍然启动」。
             using var form = new ChoiceForm(title, body,
                 new[] { confirmText ?? Locale.T("dialog.continueAnyway"), Locale.T("dialog.cancel") }, danger: true);
@@ -257,18 +276,50 @@ namespace FlyDisk
                 Controls.Add(_body);
                 Controls.Add(_header);
 
-                // 从右往左排：最后一项固定在右下角
+                // FD-029/FD-156：按文本动态宽度；一行放不下就换行并增加窗体高度，
+                // 不再固定 132px 让长文案（英文/带说明的选项）被裁掉。
                 const int gap = 10;
-                const int width = 132;
                 const int height = 40;
-                int right = ClientSize.Width - 14;
+                const int rightEdge = 14;
+                const int leftLimit = 14;
+                int right = ClientSize.Width - rightEdge;
+                int bottom = 310;
+                int rows = 1;
+                var widths = new int[choices.Length];
+                for (int i = 0; i < choices.Length; i++) widths[i] = ChoiceButtonWidth(choices[i]);
+                var layout = new List<(int Index, Rectangle Bounds)>();
                 for (int i = choices.Length - 1; i >= 0; i--)
+                {
+                    int w = widths[i];
+                    if (right - w < leftLimit && right < ClientSize.Width - rightEdge)
+                    {
+                        rows++;
+                        right = ClientSize.Width - rightEdge;
+                        bottom -= height + gap;
+                    }
+                    int left = Math.Max(leftLimit, right - w);
+                    layout.Add((i, new Rectangle(left, bottom, w, height)));
+                    right = left - gap;
+                }
+                if (rows > 1)
+                {
+                    // 多行时把窗体向上长高，按钮整体下移，保持最右下方是保守项。
+                    int extra = (rows - 1) * (height + gap);
+                    ClientSize = new Size(ClientSize.Width, ClientSize.Height + extra);
+                    for (int k = 0; k < layout.Count; k++)
+                    {
+                        var item = layout[k];
+                        layout[k] = (item.Index, new Rectangle(item.Bounds.X, item.Bounds.Y + extra,
+                            item.Bounds.Width, item.Bounds.Height));
+                    }
+                }
+                foreach ((int i, Rectangle bounds) in layout)
                 {
                     var button = new AntdUI.Button
                     {
                         Text = choices[i],
-                        Size = new Size(width, height),
-                        Location = new Point(right - width, 310),
+                        Size = bounds.Size,
+                        Location = bounds.Location,
                         Anchor = AnchorStyles.Bottom | AnchorStyles.Right,
                         Radius = UIThemeHelper.ControlRadius,
                     };
@@ -282,7 +333,6 @@ namespace FlyDisk
                     Controls.Add(button);
                     if (i == choices.Length - 1) _cancelButton = button;
                     if (i == 0) _dangerButton = button;
-                    right -= width + gap;
                 }
 
                 // 不设 AcceptButton（Enter 不选任何分支）；Esc 等价于"什么都不做"
@@ -306,6 +356,15 @@ namespace FlyDisk
                 _body.SelectionLength = 0;
                 if (_cancelButton != null) ActiveControl = _cancelButton;
             }
+        }
+
+        /// <summary>FD-156：分支按钮宽度按文本实测（下限 132；上限 560 防极端长串），避免固定宽度裁掉长本地化文案。</summary>
+        internal static int ChoiceButtonWidth(string text)
+        {
+            const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+            Size measured = TextRenderer.MeasureText(text ?? string.Empty, UIThemeHelper.UiFont(11f),
+                new Size(int.MaxValue, int.MaxValue), flags);
+            return Math.Max(132, Math.Min(560, measured.Width + 36));
         }
 
         #endregion

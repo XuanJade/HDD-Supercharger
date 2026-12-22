@@ -78,9 +78,17 @@ namespace FlyDisk
             _revert.DialogResult = DialogResult.Cancel;
 
             Controls.AddRange(new Control[] { _body, _confirm, _revert, _header });
-            AcceptButton = _confirm;
+            // FD-029：Enter 绝不能默认接受风险；回车走保守项「恢复关闭」，默认焦点也放这里。
+            AcceptButton = _revert;
             CancelButton = _revert;
             UIThemeHelper.ApplyDpiScale(this);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            ActiveControl = _revert;
+            _revert.Focus();
         }
 
         protected override void OnLoad(EventArgs e)

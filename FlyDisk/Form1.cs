@@ -720,12 +720,11 @@ namespace FlyDisk
         /// <summary>设置页「保存」后的落盘（与原设置对话框的收尾逻辑一致）</summary>
         private void CommitSettings(DiskConfig working)
         {
-            _config = working;
-
-            // 配置写入 %ProgramData%\FlyDisk\config.json；写失败必须如实报错——
-            // 不能说"已保存"却什么都没写进去（用户会以为配置生效了，见 未解决的疑点.md TD-10）
-            if (ConfigService.Save(_config, out string error))
+            // FD-139：先保存 working 副本；成功后才替换内存里的 _config。
+            // 失败时保持旧配置（保存失败再 RefreshStatus / 估算也不会混用半套新值）。
+            if (ConfigService.Save(working, out string error))
             {
+                _config = working;
                 StateService.CaptureSnapshots(_config, _state);
                 JournalLocator.PopulateRuntimeVolumes(_config, _state);
                 StateService.Save(_state, out _);
@@ -3352,7 +3351,8 @@ namespace FlyDisk
                 $"guardFrozen={drain.GuardFrozen} utc={_state.LastDroppedUtc} reason={_state.LastDroppedReason}" +
                 (auditError.Length > 0 ? $"（state.json 保存失败：{auditError}）" : ""));
             if (!_shutdownClosing)
-                Dialogs.Notice(this, Locale.T(drain.GuardFrozen
+                // FD-029：丢数据后果必须用错误（危险）视觉，不能再和 T1 普通告知长得一样。
+                Dialogs.Fail(this, Locale.T(drain.GuardFrozen
                         ? "dialog.drainDroppedGuard" : "dialog.drainDroppedForced"),
                     Locale.T("main.msg.drainDropped", diskText, drain.DroppedBlocks, bytesText,
                         Locale.T("main.msg.drainDroppedAdvice")));

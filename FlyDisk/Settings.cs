@@ -49,7 +49,11 @@ namespace FlyDisk
         /// <summary>「本地 iSCSI 访问密钥」窗口的兜底运行状态查询（为 null 时按未加速处理；设置页仅在未加速时可打开）</summary>
         private readonly Func<bool>? _isAccelerating;
         private readonly ToolTip _tips = new();
+        private bool _toolTipDisposed;
         private bool _syncingTheme;
+
+        /// <summary>FD-141 测试钩子：Dispose 时是否走过 _tips.Dispose。</summary>
+        internal bool ToolTipDisposedForTests => _toolTipDisposed;
 
         /// <summary>显式像素布局的基线左坐标；窗口变宽时整体居中，避免右侧大片空白。</summary>
         private readonly Dictionary<Control, int> _baseLefts = new();
@@ -66,6 +70,8 @@ namespace FlyDisk
             Func<bool>? isAccelerating = null)
         {
             InitializeComponent();
+            // FD-141：设置页内嵌新建/切页销毁，ToolTip 是 USER 句柄，必须随窗体释放。
+            Disposed += (s, e) => { _toolTipDisposed = true; _tips.Dispose(); };
             _config = config;
             _onL2Committed = onL2Committed;
             _onModesCommitted = onModesCommitted;
@@ -219,6 +225,7 @@ namespace FlyDisk
             RefreshL2Summary();
             UpdateMemoryEstimate();
             ApplyTooltips();
+            UpdateL1ControlsEnabled();
         }
 
         /// <summary>把“看不懂的设置”用一句通俗解释挂在标题/控件上；中英切换时重刷。</summary>
@@ -268,11 +275,13 @@ namespace FlyDisk
             chkPreheat.Checked = _config.EnablePreheat;
 
             // 手改过 config.json 时阈值可能越界 / 两条水位互相颠倒：夹到滑块范围内并保证"淘汰线 < 停止线"
+            // FD-137：淘汰阈值下限 >= 1%（0% 会让引擎的"回落解除暂停"永远不成立）。
             int evictionPercent = Math.Clamp((int)Math.Round(_config.EvictionThreshold * 100),
-                trackEviction.MinValue, trackEviction.MaxValue - 1);
+                Math.Max(trackEviction.MinValue, 1), trackEviction.MaxValue - 1);
             int stopPercent = Math.Clamp((int)Math.Round(_config.StopCachingThreshold * 100),
-                trackStop.MinValue + 1, trackStop.MaxValue);
+                Math.Max(trackStop.MinValue + 1, 2), trackStop.MaxValue);
             if (evictionPercent >= stopPercent) evictionPercent = stopPercent - 1;
+            evictionPercent = Math.Max(evictionPercent, Math.Max(trackEviction.MinValue, 1));
 
             trackEviction.Value = evictionPercent;
             trackStop.Value = stopPercent;
@@ -285,10 +294,11 @@ namespace FlyDisk
             numL1Max.Value = ClampDecimal(maxGiB, numL1Max.Minimum ?? 0m, numL1Max.Maximum ?? 1024m);
             numL1Max.Enabled = !chkL1NoCap.Checked;
 
-            numEvictionWindow.Value = ClampDecimal(_config.EvictionWindowSeconds,
-                numEvictionWindow.Minimum ?? 1m, numEvictionWindow.Maximum ?? 86400m);
-            numEvictionGrace.Value = ClampDecimal(_config.EvictionGraceSeconds,
-                numEvictionGrace.Minimum ?? 0m, numEvictionGrace.Maximum ?? 3600m);
+            // FD-138：显示值与引擎实际夹取一致（窗口 >=2、宽限 [1, 窗口-1]），不再静默改值。
+            (int windowLoaded, int graceLoaded) = ClampEvictionWindow(_config.EvictionWindowSeconds, _config.EvictionGraceSeconds);
+            numEvictionWindow.Value = windowLoaded;
+            numEvictionGrace.Maximum = Math.Max(1, windowLoaded - 1);
+            numEvictionGrace.Value = graceLoaded;
             numEvictionBatch.Value = ClampDecimal(_config.EvictionBatchBlocks,
                 numEvictionBatch.Minimum ?? 1m, numEvictionBatch.Maximum ?? 65536m);
 
@@ -301,6 +311,7 @@ namespace FlyDisk
 
             RefreshL2Summary();
             UpdateValueLabels();
+            UpdateL1ControlsEnabled();
         }
 
         private static decimal ClampDecimal(decimal value, decimal min, decimal max)
@@ -328,13 +339,58 @@ namespace FlyDisk
 
         private void chkL1NoCap_CheckedChanged(object? sender, EventArgs e)
         {
-            numL1Max.Enabled = !chkL1NoCap.Checked;
+            UpdateL1ControlsEnabled();
             UpdateMemoryEstimate();
         }
 
         private void numL1Max_ValueChanged(object? sender, EventArgs e) => UpdateMemoryEstimate();
 
-        private void chkCacheToggle_CheckedChanged(object sender, EventArgs e) => UpdateMemoryEstimate();
+        private void chkCacheToggle_CheckedChanged(object sender, EventArgs e)
+        {
+            UpdateL1ControlsEnabled();
+            UpdateMemoryEstimate();
+        }
+
+        /// <summary>
+        /// FD-031：L1 关闭时，水位/上限/预热这些只对 L1 有意义的控件全部禁用，
+        /// 预热标题改为「需先启用 L1 缓存」而不是可点却永不生效。
+        /// </summary>
+        private void UpdateL1ControlsEnabled()
+        {
+            bool on = chkEnableCache.Checked;
+            chkPreheat.Enabled = on;
+            lblEviction.Enabled = on;
+            trackEviction.Enabled = on;
+            lblEvictionVal.Enabled = on;
+            lblStop.Enabled = on;
+            trackStop.Enabled = on;
+            lblStopVal.Enabled = on;
+            lblL1Max.Enabled = on;
+            chkL1NoCap.Enabled = on;
+            numL1Max.Enabled = on && !chkL1NoCap.Checked;
+            string preheatKey = on ? "settings.preheat" : "settings.preheatNeedsL1";
+            string preheatText = Locale.T(preheatKey);
+            if (chkPreheat.Text != preheatText) chkPreheat.Text = preheatText;
+            ApplySpeedFixedNotes();
+        }
+
+        /// <summary>FD-031：极速模式会覆盖的调参项在标签上直接标注“极速固定值”。</summary>
+        private void ApplySpeedFixedNotes()
+        {
+            string suffix = Locale.T("settings.speedFixedSuffix");
+            lblEviction.Text = Locale.T("settings.eviction") + suffix;
+            lblStop.Text = Locale.T("settings.stop") + suffix;
+            lblSsdConservative.Text = Locale.T("settings.ssdConservative") + suffix;
+            lblGhostFraction.Text = Locale.T("settings.ghostFraction") + suffix;
+        }
+
+        /// <summary>FD-138：引擎对窗口/宽限的夹取规则与设置界面同一套（窗口 [2,86400]、宽限 [1,窗口-1]）。</summary>
+        internal static (int Window, int Grace) ClampEvictionWindow(int window, int grace)
+        {
+            int w = Math.Clamp(window, 2, 86400);
+            int g = Math.Clamp(grace, 1, w - 1);
+            return (w, g);
+        }
 
         private void UpdateValueLabels()
         {
@@ -525,8 +581,13 @@ namespace FlyDisk
                 ? -1
                 : (long)Math.Round(numL1Max.Value * 1024m * 1024 * 1024);
 
-            _config.EvictionWindowSeconds = (int)numEvictionWindow.Value;
-            _config.EvictionGraceSeconds = (int)numEvictionGrace.Value;
+            // FD-138：保存时按引擎同口径夹取并回显，避免“界面显示 1 秒 / 实际 2 秒”的静默不一致。
+            (int windowSaved, int graceSaved) = ClampEvictionWindow((int)numEvictionWindow.Value, (int)numEvictionGrace.Value);
+            _config.EvictionWindowSeconds = windowSaved;
+            _config.EvictionGraceSeconds = graceSaved;
+            if ((int)numEvictionWindow.Value != windowSaved) numEvictionWindow.Value = windowSaved;
+            numEvictionGrace.Maximum = Math.Max(1, windowSaved - 1);
+            if ((int)numEvictionGrace.Value != graceSaved) numEvictionGrace.Value = graceSaved;
             _config.EvictionBatchBlocks = (int)numEvictionBatch.Value;
 
             _config.SsdConservativeThreshold = trackSsdConservative.Value / 100.0;

@@ -163,7 +163,7 @@ namespace FlyDisk
             trackEviction.Size = new Size(320, 38);
             trackEviction.TabIndex = 2;
             trackEviction.MaxValue = 100;
-            trackEviction.MinValue = 0;
+            trackEviction.MinValue = 1;
             trackEviction.Value = 80;
             trackEviction.Dots = true;
             trackEviction.ValueChanged += (s, e) => trackEviction_Scroll(s, EventArgs.Empty);
@@ -410,7 +410,7 @@ namespace FlyDisk
             lblEvictionWindow.TextAlign = ContentAlignment.MiddleLeft;
             numEvictionWindow.Location = new Point(180, 32);
             numEvictionWindow.Maximum = new decimal(new int[] { 86400, 0, 0, 0 });
-            numEvictionWindow.Minimum = new decimal(new int[] { 1, 0, 0, 0 });
+            numEvictionWindow.Minimum = new decimal(new int[] { 2, 0, 0, 0 });
             numEvictionWindow.Name = "numEvictionWindow";
             numEvictionWindow.Size = new Size(110, 36);
             numEvictionWindow.TabIndex = 1;
@@ -424,7 +424,7 @@ namespace FlyDisk
             lblEvictionGrace.TextAlign = ContentAlignment.MiddleLeft;
             numEvictionGrace.Location = new Point(180, 68);
             numEvictionGrace.Maximum = new decimal(new int[] { 3600, 0, 0, 0 });
-            numEvictionGrace.Minimum = new decimal(new int[] { 0, 0, 0, 0 });
+            numEvictionGrace.Minimum = new decimal(new int[] { 1, 0, 0, 0 });
             numEvictionGrace.Name = "numEvictionGrace";
             numEvictionGrace.Size = new Size(110, 36);
             numEvictionGrace.TabIndex = 3;
