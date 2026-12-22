@@ -99,22 +99,5 @@ namespace FlyDisk.Models
             }
             return null;
         }
-
-        /// <summary>取得这块盘的派生快照；没有就新建一个空快照</summary>
-        public L2DiskSnapshot EnsureSnapshot(string diskIdentity)
-        {
-            L2DiskSnapshot? snapshot = FindSnapshot(diskIdentity);
-            if (snapshot != null) return snapshot;
-            snapshot = new L2DiskSnapshot { DiskIdentity = diskIdentity };
-            L2DiskSnapshots.Add(snapshot);
-            return snapshot;
-        }
-
-        /// <summary>删除这块盘的派生快照（删除 L2 条目时用）</summary>
-        public void RemoveSnapshot(string diskIdentity)
-        {
-            if (string.IsNullOrEmpty(diskIdentity)) return;
-            L2DiskSnapshots.RemoveAll(s => string.Equals(s.DiskIdentity, diskIdentity, StringComparison.Ordinal));
-        }
     }
 }

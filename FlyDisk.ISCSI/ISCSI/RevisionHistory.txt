@@ -167,3 +167,10 @@ Revision History:
         ISCSIClient: Update IsConnected on EndReceive socket exception.
         ISCSIClient: PingTarget: Validate payload size.
         ISCSIClient: Correct ListTargets exception message.
+
+FlyDisk fork changes (since upstream 1.5.6, 2026-12-17 onwards):
+- Added CHAP authentication support for target/server (RFC 3720, MD5).
+- SynchronizeCache10 now flushes the underlying block device; added SynchronizeCache16 and FUA handling.
+- Fixed Caching mode page WCE handling and device identification VPD values.
+- Added multi-connection, bounded login failure cleanup, and SCSI parallel target integration.
+- Unused upstream client/utility classes are not compiled by FlyDisk; see project file.

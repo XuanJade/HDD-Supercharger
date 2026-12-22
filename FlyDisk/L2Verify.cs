@@ -1029,51 +1029,7 @@ namespace FlyDisk.Engine
 
         #region 身份与散列（与 SsdCacheService 同算法）
 
-        /// <summary>
-        /// **只读 peek**：读出 L2 容器头里记录的**归属设备身份**（偏移 24，算法与写入端逐字一致）。
-        ///
-        /// 用途：「校验 L2」据此把候选盘收窄到"容器真正属于的那块盘"。标记是**散列、不可逆**，
-        /// 所以只能由调用方枚举本地盘、逐个调 <see cref="Identify"/> 重算比对。
-        ///
-        /// **刻意只读**：不开单实例锁、不轮换身份戳——那两件事是"进校验窗口"才做的（见 OpenLedger 末尾的
-        /// RotateStamp），只是看一眼不该在盘上留下任何痕迹。
-        ///
-        /// 返回 <c>null</c> = 拿不到归属身份（没启用 L2 / 目录或容器不存在 / 头部不合法 / 读失败），
-        /// 调用方据此回退到完整清单，把精确报错留给校验器去说。
-        /// </summary>
-        public static long? TryReadOwnerIdentity(DiskConfig config)
-        {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(config.SsdCachePath)) return null;
-
-                string containerPath = Path.Combine(
-                    Path.GetFullPath(config.SsdCachePath).TrimEnd('\\'), ContainerFileName);
-                if (!File.Exists(containerPath)) return null;
-
-                int headerBytes = (int)Math.Min(ContainerHeaderPeekBytes, new FileInfo(containerPath).Length);
-                if (headerBytes < CONTAINER_HASH_LEN + 8) return null;
-                byte[] header = new byte[headerBytes];
-                using (var fs = new FileStream(containerPath, FileMode.Open, FileAccess.Read,
-                    FileShare.ReadWrite, bufferSize: 1, FileOptions.RandomAccess))
-                {
-                    fs.ReadExactly(header, 0, headerBytes);
-                }
-
-                if (!L2ContainerHeader.TryRead(header, out L2ContainerHeader containerHeader))
-                {
-                    return null;
-                }
-
-                return containerHeader.DeviceIdentity;
-            }
-            catch
-            {
-                return null;   // 看一眼失败一律当作"没有可用的 L2"，不打断入口
-            }
-        }
-
-        /// <summary>某块盘的设备身份，供入口与 <see cref="TryReadOwnerIdentity"/> 的结果比对</summary>
+        /// <summary>某块盘的设备身份，用于把 L2 容器归属收窄到具体盘。</summary>
         public static long Identify(PhysicalDiskInfo info) => ComputeDeviceIdentity(info);
 
         /// <summary>设备身份：型号 + 序列号 + 容量 + 扇区大小 的 FNV-1a 散列（与 SsdCacheService 逐字一致）</summary>

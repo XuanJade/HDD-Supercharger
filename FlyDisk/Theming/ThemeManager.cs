@@ -354,18 +354,7 @@ namespace FlyDisk.Theming
 
             // 页签条带与页签页外那圈边距由系统按主题绘制，BackColor 刷不动、排除法也盖不全
             // （未选中页签边缘那圈浅色框落在 GetTabRect 之内）。
-            // 深色下整条交给 ThemedTabControl 在系统画完之后接管重画（见该类注释）；浅色下不碰。
-            if (tabs is ThemedTabControl themed)
-            {
-                themed.StripFill = p.WindowBg;
-                themed.SelectedTabFill = p.CanvasBg;
-                themed.SelectedTabText = p.TextPrimary;
-                themed.TabText = p.TextSecondary;
-                themed.TakeOver = p.IsDark;
-            }
-
-            // 页签头既然由 ThemedTabControl 自己重画，就不需要 owner-draw 了
-            // （owner-draw 是逐页签回调，在里头刷条带会抹掉先画好的标签）。
+            // FD-039：未使用的 ThemedTabControl 分支已删除；系统页签条保持默认绘制。
             tabs.DrawMode = TabDrawMode.Normal;
             tabs.Appearance = TabAppearance.Normal;
         }
@@ -578,8 +567,7 @@ namespace FlyDisk.Theming
 
         // ===== 自绘：列表 / 下拉列表 =====
 
-        // 页签头不在这里自绘：条带与页签页外的边距必须整体接管才不会留白，
-        // 那件事交给 ThemedTabControl 做（见该类注释），owner-draw 这条路已弃。
+        // FD-039：未使用的 ThemedTabControl/页签 owner-draw 已删除；仅保留列表与下拉自绘。
 
         private static void OnDrawListBoxItem(object? sender, DrawItemEventArgs e)
         {

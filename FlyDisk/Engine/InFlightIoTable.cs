@@ -121,16 +121,6 @@ namespace FlyDisk.Engine
             }
         }
 
-        /// <summary>源盘写完一次（在 <c>_ioLock</c> 内调用）后递增代次（不记区间；兼容旧调用）</summary>
-        public void BumpGeneration()
-        {
-            lock (_lock)
-            {
-                _generation++;
-                Monitor.PulseAll(_lock);
-            }
-        }
-
         /// <summary>
         /// 记录一段刚写完的源盘区间（在 <c>_ioLock</c> 内调用）。
         /// 读回填前用 <see cref="HasOverlappingWriteSince"/> 判断"这期间有没有写过我这片"。

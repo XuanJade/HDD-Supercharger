@@ -1303,26 +1303,6 @@ namespace FlyDisk.Engine
             };
         }
 
-        /// <summary>
-        /// 兼容旧调用点：返回非空 = 账本"脏 / 已失效"（需要校验或清空）。
-        /// **新代码请直接用 <see cref="TryReadLedgerStatus"/>**——它还能区分损坏 / 旧格式。
-        /// </summary>
-        public static string LedgerStampMismatch(DiskConfig config)
-        {
-            try
-            {
-                if (!TryReadLedgerStatus(config, out L2LedgerProbe probe)) return string.Empty;
-                return probe.Status is L2LedgerStatus.Dirty or L2LedgerStatus.Stale
-                    ? Locale.T("engine.l2.stampMismatch")
-                    : string.Empty;
-            }
-            catch (Exception ex)
-            {
-                // 约定：不静默。探测本身出意外时上抛，由 UI 报错中止。
-                throw new InvalidOperationException(
-                    Locale.T("engine.l2.probeFailed", config.SsdCachePath, ex.Message), ex);
-            }
-        }
 
         public long TotalSlots => _slotCount;
 

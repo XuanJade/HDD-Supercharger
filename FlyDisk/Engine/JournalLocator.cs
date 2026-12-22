@@ -113,26 +113,6 @@ namespace FlyDisk.Engine
             return volumes;
         }
 
-        public static List<string> FindJournalPathsInDirectories(IEnumerable<string> cacheDirectories)
-        {
-            var paths = new List<string>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (string dir in cacheDirectories)
-            {
-                if (string.IsNullOrWhiteSpace(dir)) continue;
-                try
-                {
-                    string path = Path.GetFullPath(Path.Combine(dir, WriteBackJournal.FileName));
-                    if (File.Exists(path) && seen.Add(path)) paths.Add(path);
-                }
-                catch (Exception ex)
-                {
-                    LogService.DebugFile($"写回日志定位：跳过目录 {dir}：{ex.Message}");
-                }
-            }
-            return paths;
-        }
-
         public static List<string> FindJournalPaths(DiskConfig config, BlockSourceInfo info, string? diskIdentity = null)
         {
             long identity = SsdCacheService.ComputeIdentity(info);
