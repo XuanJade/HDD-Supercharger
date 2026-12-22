@@ -161,7 +161,9 @@ namespace FlyDisk.Theming
                 // FD-032：高对比度主题优先于用户深浅色选择，改用 SystemColors 组成的调色板（不再当浅色跑固定色）。
                 _palette = ThemePalette.HighContrast;
                 ToolStripManager.Renderer = StripRenderer;
-                return false;
+                // 高对比度也分深浅底色：窗口底色为暗时让 AntdUI 用深色文字方案（否则 PageHeader/主按钮
+                // 会用浅色主题的深色文字，叠在系统黑色窗口上不可读——2026-12-22 真机发现）。
+                return ThemePalette.HighContrast.WindowBg.GetBrightness() < 0.5f;
             }
             bool dark = ResolveDark(themeMode);
             _palette = dark ? ThemePalette.Dark : ThemePalette.Light;

@@ -86,7 +86,10 @@ namespace FlyDisk
         private void SetButtonTextColor(AntdUI.Button button, bool active)
         {
             if (button.IsDisposed) return;
-            Color color = active ? Color.White : ThemeManager.Palette.TextPrimary;   // 用户 2026-12-22 指定：高亮文字保持白色
+            // 用户 2026-12-22 指定：高亮文字保持白色；系统高对比度时改用系统 HighlightText（否则青底白字反而不够对比）。
+            Color color = active
+                ? (ThemeManager.IsHighContrast ? SystemColors.HighlightText : Color.White)
+                : ThemeManager.Palette.TextPrimary;
             if (button.ForeColor != color) button.ForeColor = color;
         }
 

@@ -296,14 +296,14 @@ namespace FlyDisk
             lblTheme.AutoSize = false;
             lblTheme.Location = new Point(18, 136);
             lblTheme.Name = "lblTheme";
-            lblTheme.Size = new Size(70, 32);
+            lblTheme.Size = new Size(88, 32);
             lblTheme.TabIndex = 4;
             lblTheme.Text = "外观:";
             lblTheme.TextAlign = ContentAlignment.MiddleLeft;
             // 
-            comboTheme.Location = new Point(92, 132);
+            comboTheme.Location = new Point(106, 132);
             comboTheme.Name = "comboTheme";
-            comboTheme.Size = new Size(310, 38);
+            comboTheme.Size = new Size(296, 38);
             comboTheme.TabIndex = 5;
             // 
             // cardDisk（iSCSI 端点）

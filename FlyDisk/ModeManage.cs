@@ -63,6 +63,8 @@ namespace FlyDisk
         private sealed class ModeRow
         {
             public string Identity = string.Empty;
+            /// <summary>已连接的盘保留枚举快照；语言切换时重算 DiskText（英文界面不能残留「磁盘 N」）。</summary>
+            public PhysicalDiskInfo? DiskInfo;
             public string DiskText = string.Empty;
             public string IdentityText = string.Empty;
             public bool Connected;
@@ -126,6 +128,7 @@ namespace FlyDisk
                 _modeRows.Add(new ModeRow
                 {
                     Identity = identity,
+                    DiskInfo = disk,
                     DiskText = DiskText.Full(disk),
                     IdentityText = identity,
                     Connected = true,
@@ -175,7 +178,7 @@ namespace FlyDisk
             ConfigureHeader(_hdrDisk, 14, 160);
             ConfigureHeader(_hdrIdentity, 182, 168);
             ConfigureHeader(_hdrMode, 360, 182);
-            ConfigureHeader(_hdrWindow, 550, 84);
+            ConfigureHeader(_hdrWindow, 550, 100);   // 英文 "Write window" 需要比中文「写回窗口」更宽，84 会折行
             ConfigureHeader(_hdrStatus, 650, 200);
             _header.Controls.AddRange(new Control[]
             {
@@ -339,6 +342,8 @@ namespace FlyDisk
             combo.Items.Add(Locale.T("mode.tier.safe"));
             combo.Items.Add(Locale.T("mode.tier.speed"));
             combo.Items.Add(Locale.T("mode.tier.speedProtected"));
+            // AntdUI.Select 重建 Items 后须先清空再重选，否则界面上仍显示旧语言的已选文本。
+            combo.SelectedIndex = -1;
         }
 
         private int RowWidth => Math.Max(RowWidthMin, _rowsPanel.ClientSize.Width - 4);
@@ -490,6 +495,10 @@ namespace FlyDisk
                 int selected = row.Tier.SelectedIndex;
                 FillTierItems(row.Tier);
                 row.Tier.SelectedIndex = selected < 0 ? 0 : selected;
+                // DiskText 里含「磁盘 / 脱机」等本地化文案，是建行时算好的；切语言必须重算并回写控件。
+                row.DiskText = row.DiskInfo != null ? DiskText.Full(row.DiskInfo) : Locale.T("mode.offline");
+                row.Disk.Text = row.DiskText;
+                _tips.SetToolTip(row.Disk, row.DiskText);
                 _tips.SetToolTip(row.Tier, Locale.T("mode.tier.help"));
                 _tips.SetToolTip(row.Window, Locale.T("mode.col.window"));
                 ApplyRowState(row);

@@ -182,7 +182,10 @@ namespace FlyDisk
                 comboTheme.Items.Add(Locale.T("settings.theme.system"));
                 comboTheme.Items.Add(Locale.T("settings.theme.light"));
                 comboTheme.Items.Add(Locale.T("settings.theme.dark"));
-                comboTheme.SelectedIndex = selected < 0 ? ThemeModeToIndex(_config.ThemeMode) : Math.Clamp(selected, 0, 2);
+                int target = selected < 0 ? ThemeModeToIndex(_config.ThemeMode) : Math.Clamp(selected, 0, 2);
+                // AntdUI.Select 重建 Items 后同索引重选不会刷新显示文本（语言切换会残留旧语言）；先清空再选。
+                comboTheme.SelectedIndex = -1;
+                comboTheme.SelectedIndex = target;
             }
             finally
             {

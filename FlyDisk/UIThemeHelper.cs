@@ -365,9 +365,20 @@ namespace FlyDisk.Theming
             }
             else if (hero)
             {
-                button.Type = AntdUI.TTypeMini.Primary;
-                // 用户 2026-12-22 指定：「启动加速」等主按钮高亮文字保持白色（不改为黑色）。
-                button.ForeColor = ThemeManager.IsHighContrast ? SystemColors.HighlightText : Color.White;
+                if (ThemeManager.IsHighContrast)
+                {
+                    // 高对比度：主按钮也必须用系统 Highlight/HighlightText（AntdUI Primary 的蓝色不随系统主题）。
+                    button.Type = AntdUI.TTypeMini.Default;
+                    button.Ghost = false;
+                    button.BackColor = SystemColors.Highlight;
+                    button.ForeColor = SystemColors.HighlightText;
+                }
+                else
+                {
+                    button.Type = AntdUI.TTypeMini.Primary;
+                    // 用户 2026-12-22 指定：「启动加速」等主按钮高亮文字保持白色（不改为黑色）。
+                    button.ForeColor = Color.White;
+                }
                 button.TextAlign = ContentAlignment.MiddleCenter;
             }
             else if (tool)

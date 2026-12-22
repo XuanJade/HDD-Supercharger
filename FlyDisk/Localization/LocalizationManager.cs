@@ -55,7 +55,12 @@ namespace FlyDisk.Localization
                 foreach (Control control in pair.Value)
                 {
                     if (control.IsDisposed) continue;
-                    if (!string.Equals(control.Text, text, StringComparison.Ordinal)) control.Text = text;
+                    if (!string.Equals(control.Text, text, StringComparison.Ordinal))
+                    {
+                        control.Text = text;
+                        // 自绘控件（如 UiCard）改 Text 后不一定自己 Invalidate；不重绘会残留旧语言标题。
+                        control.Invalidate();
+                    }
                 }
             }
 

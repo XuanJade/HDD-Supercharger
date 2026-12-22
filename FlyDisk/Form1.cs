@@ -519,7 +519,10 @@ namespace FlyDisk
             button.Ghost = true;
             button.BorderWidth = 0f;
             button.BackColor = Color.Transparent;
-            button.ForeColor = selected ? Color.White : ThemeManager.Palette.TextPrimary;   // 用户指定：高亮导航保持白字
+            // 用户指定：高亮导航保持白字；系统高对比度时改用系统 HighlightText。
+            button.ForeColor = selected
+                ? (ThemeManager.IsHighContrast ? SystemColors.HighlightText : Color.White)
+                : ThemeManager.Palette.TextPrimary;
             button.Font = selected
                 ? UIThemeHelper.UiFont(12f, FontStyle.Bold)
                 : UIThemeHelper.UiFont(12f);
@@ -746,6 +749,9 @@ namespace FlyDisk
         /// <summary>设置页「保存」后的落盘（与原设置对话框的收尾逻辑一致）</summary>
         private void CommitSettings(DiskConfig working)
         {
+            // 页面打开后仍可能从顶栏切换语言（直接写 _config，不在 working 副本里）；保存时保留它，
+            // 否则 working 的旧 Language 会把刚切换的语言覆盖回去（真机 2026-12-22 发现）。
+            working.Language = _config.Language;
             // FD-139：先保存 working 副本；成功后才替换内存里的 _config。
             // 失败时保持旧配置（保存失败再 RefreshStatus / 估算也不会混用半套新值）。
             if (ConfigService.Save(working, out string error))
