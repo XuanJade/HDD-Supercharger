@@ -258,11 +258,10 @@
   "main.log.exitUiKeepEngine": "已退出界面；EngineHost 与加速会话继续运行。重新打开 FlyDisk 会重新附着。",
   "about.title": "FlyDisk · 机械硬盘块级加速器",
   "about.version": "版本 {0} · GPL-3.0-or-later",
-  "about.desc": "FlyDisk 面向机械硬盘做块级缓存加速：用内存 L1 + SSD L2 两级缓存承接热数据，再把整块 HDD 通过本机 iSCSI 重新暴露给 Windows。上层仍然是一块普通本地固定盘，盘符和 NTFS 卷都保持不变。\r\n\r\n安全模式写透传；极速模式先把写入确认到内存，再按 LBA 合并落盘，可选掉电保护日志。",
+  "about.desc": "FlyDisk 面向机械硬盘做块级缓存加速：默认用 SSD L2 读缓存承接热数据（内存 L1 读缓存默认关闭，可手动开启），再把整块 HDD 通过本机 iSCSI 重新暴露给 Windows。上层仍然是一块普通本地固定盘，盘符和 NTFS 卷都保持不变。\r\n\r\n安全模式写透传；极速模式先把写入确认到内存，再按 LBA 合并落盘，可选掉电保护日志。",
   "about.repo.current": "主仓库：",
   "about.repo.original": "原项目：",
   "about.license": "本项目以 GNU GPL v3 或更新版本发布；第三方组件许可见 THIRD-PARTY-NOTICES.md。",
-  "about.placeholder": "更多信息（更新日志、致谢、许可证全文）将在后续补充。",
 
   "disk.short": "磁盘 {0}",
   "disk.narrow": "磁盘 {0}（{1}）",

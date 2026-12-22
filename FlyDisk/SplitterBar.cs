@@ -133,6 +133,17 @@ namespace FlyDisk
             if (Target != null) Target.Width = DefaultTargetWidth;
         }
 
+        /// <summary>FD-032：捕获被系统夺走（Alt+Tab/弹窗）时清掉 _dragging，避免之后鼠标移动继续改宽度、一直画出拖动线。</summary>
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Capture && _dragging)
+            {
+                _dragging = false;
+                Invalidate();
+            }
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             ThemePalette p = ThemeManager.Palette;

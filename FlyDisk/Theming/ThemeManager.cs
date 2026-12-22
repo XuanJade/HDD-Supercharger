@@ -86,6 +86,26 @@ namespace FlyDisk.Theming
         /// <summary>当前是不是深色</summary>
         public static bool IsDark => _palette.IsDark;
 
+        /// <summary>FD-032：当前是否系统高对比度（调色板为 ThemePalette.HighContrast 系统色）。</summary>
+        public static bool IsHighContrast => SystemInformation.HighContrast;
+
+        /// <summary>
+        /// FD-032：在给定底色上选对比度更高的文字色（WCAG 相对亮度；白底/浅蓝底自动选深色文字）。
+        /// 用于选中导航等自绘底色上的文字，避免白字对 #1677FF 只有 4.1:1 的 AA 不达标。
+        /// </summary>
+        public static Color ContrastText(Color background)
+        {
+            static double Channel(byte v)
+            {
+                double c = v / 255.0;
+                return c <= 0.03928 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+            }
+            double lum = 0.2126 * Channel(background.R) + 0.7152 * Channel(background.G) + 0.0722 * Channel(background.B);
+            double contrastBlack = (lum + 0.05) / 0.05;
+            double contrastWhite = 1.05 / (lum + 0.05);
+            return contrastBlack >= contrastWhite ? Color.Black : Color.White;
+        }
+
         /// <summary>
         /// 输入类控件（TextBox / RichTextBox）里**正文**的颜色 —— 与 <see cref="StyleTextInput"/> 同源。
         /// 给"要自己往输入框里塞带颜色文本"的调用方用：例如选盘窗口把 ❌ 错误行标红时，其余行得取回正文色；
@@ -136,6 +156,13 @@ namespace FlyDisk.Theming
         /// </summary>
         public static bool SetThemeMode(string? themeMode)
         {
+            if (SystemInformation.HighContrast)
+            {
+                // FD-032：高对比度主题优先于用户深浅色选择，改用 SystemColors 组成的调色板（不再当浅色跑固定色）。
+                _palette = ThemePalette.HighContrast;
+                ToolStripManager.Renderer = StripRenderer;
+                return false;
+            }
             bool dark = ResolveDark(themeMode);
             _palette = dark ? ThemePalette.Dark : ThemePalette.Light;
             if (dark) ToolStripManager.Renderer = StripRenderer;

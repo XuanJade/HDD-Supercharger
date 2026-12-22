@@ -110,7 +110,7 @@ namespace FlyDisk
 
             using (GraphicsPath path = RoundedRect(boxRect, DpiScale.S(this, UIThemeHelper.ControlRadius)))
             using (var brush = new SolidBrush(fill))
-            using (var pen = new Pen(border, 1.5f))
+            using (var pen = new Pen(border, borderWidth))
             {
                 g.FillPath(brush, path);
                 g.DrawPath(pen, path);
@@ -130,6 +130,13 @@ namespace FlyDisk
                     new(boxRect.Left + box * 76 / 100, boxRect.Top + box * 32 / 100),
                 };
                 g.DrawLines(checkPen, points);
+            }
+
+            if (Focused && !IsDisposed)
+            {
+                // FD-032：键盘焦点画虚线焦点框（不只靠换边框色），高对比度下同样可见。
+                ControlPaint.DrawFocusRectangle(g, new Rectangle(0, 0, rect.Width - 1, rect.Height - 1),
+                    ThemeManager.Palette.TextPrimary, ThemeManager.Palette.CardBg);
             }
 
             if (!string.IsNullOrEmpty(Text))

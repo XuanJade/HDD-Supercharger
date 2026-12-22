@@ -366,7 +366,7 @@ namespace FlyDisk.Theming
             else if (hero)
             {
                 button.Type = AntdUI.TTypeMini.Primary;
-                button.ForeColor = Color.White;
+                button.ForeColor = ThemeManager.IsHighContrast ? SystemColors.HighlightText : ThemeManager.ContrastText(ThemeManager.Palette.Accent);
                 button.TextAlign = ContentAlignment.MiddleCenter;
             }
             else if (tool)

@@ -477,6 +477,8 @@ namespace FlyDisk
             UIThemeHelper.Apply(this);
             _detailReady = true;
             UpdateSelection();
+            // FD-032：默认把焦点放在列表上，方向键/空格/Enter 即可操作。
+            if (_list.CanFocus) _list.Focus();
         }
 
         /// <summary>

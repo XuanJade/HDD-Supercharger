@@ -159,6 +159,51 @@ namespace FlyDisk.Theming
         };
 
         /// <summary>
+        /// FD-032：系统高对比度主题下回退到系统色（不再当成浅色用固定调色板）。
+        /// 只用 SystemColors.Highlight/HighlightText/Window/WindowText/GrayText 等，尊重用户辅助功能主题。
+        /// </summary>
+        public static ThemePalette HighContrast { get; } = new()
+        {
+            IsDark = false,
+            WindowBg = SystemColors.Window,
+            CanvasBg = SystemColors.Window,
+            InputBg = SystemColors.Window,
+            Border = SystemColors.WindowFrame,
+            TextPrimary = SystemColors.WindowText,
+            TextSecondary = SystemColors.WindowText,
+            TextDisabled = SystemColors.GrayText,
+            WarningText = SystemColors.WindowText,
+            DangerText = SystemColors.WindowText,
+            DangerBackground = SystemColors.Window,
+            DangerForeground = SystemColors.WindowText,
+            ControlBg = SystemColors.Control,
+            ControlHover = SystemColors.Highlight,
+            SelectionBg = SystemColors.Highlight,
+            SelectionText = SystemColors.HighlightText,
+            MenuBg = SystemColors.Menu,
+            SidebarBg = SystemColors.Window,
+            CardBg = SystemColors.Window,
+            LogBg = SystemColors.Window,
+            Accent = SystemColors.Highlight,
+            AccentHover = SystemColors.Highlight,
+            AccentSoft = SystemColors.Highlight,
+            SuccessText = SystemColors.WindowText,
+            BarTrack = SystemColors.Control,
+            BarBorder = SystemColors.WindowFrame,
+            BarTick = SystemColors.WindowText,
+            BarText = SystemColors.WindowText,
+            BarSubText = SystemColors.WindowText,
+            BarDeep = SystemColors.WindowText,
+            BarMid = SystemColors.Highlight,
+            BarLight = SystemColors.GrayText,
+            BarHole = SystemColors.ControlDark,
+            BarFree = SystemColors.Control,
+            LoadNormal = SystemColors.ControlDark,
+            LoadEvict = SystemColors.ControlDarkDark,
+            LoadStop = SystemColors.WindowText,
+        };
+
+        /// <summary>
         /// 深色：一整套中性灰，不引入强调色（与检查器"一律灰色、只靠深浅区分"的既有口径一致）。
         /// 灰阶相对浅色**成对翻转**：浅色越深越"占住"，深色越亮越"占住"。
         /// </summary>

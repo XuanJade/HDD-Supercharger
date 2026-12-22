@@ -86,7 +86,7 @@ namespace FlyDisk
         private void SetButtonTextColor(AntdUI.Button button, bool active)
         {
             if (button.IsDisposed) return;
-            Color color = active ? Color.White : ThemeManager.Palette.TextPrimary;
+            Color color = active ? ThemeManager.ContrastText(ThemeManager.Palette.Accent) : ThemeManager.Palette.TextPrimary;
             if (button.ForeColor != color) button.ForeColor = color;
         }
 

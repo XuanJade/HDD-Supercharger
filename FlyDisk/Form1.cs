@@ -519,7 +519,7 @@ namespace FlyDisk
             button.Ghost = true;
             button.BorderWidth = 0f;
             button.BackColor = Color.Transparent;
-            button.ForeColor = selected ? Color.White : ThemeManager.Palette.TextPrimary;
+            button.ForeColor = selected ? ThemeManager.ContrastText(ThemeManager.Palette.Accent) : ThemeManager.Palette.TextPrimary;
             button.Font = selected
                 ? UIThemeHelper.UiFont(12f, FontStyle.Bold)
                 : UIThemeHelper.UiFont(12f);

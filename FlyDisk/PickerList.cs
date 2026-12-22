@@ -60,7 +60,50 @@ namespace FlyDisk
             AutoScroll = true;
             BackColor = Color.Transparent;
             Padding = new Padding(0, 0, 6, 0);
-            TabStop = false;
+            // FD-032：键盘可操作：Tab 聚焦列表，上下移动选中行，空格切换勾选、Enter 确认。
+            TabStop = true;
+            SetStyle(ControlStyles.Selectable, true);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            Keys key = keyData & Keys.KeyCode;
+            if (key == Keys.Up || key == Keys.Down || key == Keys.Home || key == Keys.End ||
+                key == Keys.Space || key == Keys.Enter)
+                return true;
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (_rows.Count == 0) return;
+            int next = _selectedIndex;
+            switch (e.KeyCode)
+            {
+                case Keys.Down: next = _selectedIndex < 0 ? 0 : Math.Min(_rows.Count - 1, _selectedIndex + 1); break;
+                case Keys.Up: next = _selectedIndex < 0 ? 0 : Math.Max(0, _selectedIndex - 1); break;
+                case Keys.Home: next = 0; break;
+                case Keys.End: next = _rows.Count - 1; break;
+                case Keys.Space:
+                    if (_multi && _selectedIndex >= 0)
+                    {
+                        RoundedCheckbox box = _rows[_selectedIndex].Box;
+                        box.Checked = !box.Checked;   // 触发 CheckedChanged → ItemCheck
+                        e.Handled = true;
+                    }
+                    return;
+                case Keys.Enter:
+                    if (_selectedIndex >= 0) { DoubleClickRow?.Invoke(this, EventArgs.Empty); e.Handled = true; }
+                    return;
+                default: return;
+            }
+            if (next >= 0 && next < _rows.Count)
+            {
+                SelectedIndex = next;
+                ScrollControlIntoView(_rows[next].Panel);
+                e.Handled = true;
+            }
         }
 
         public int Count => _rows.Count;

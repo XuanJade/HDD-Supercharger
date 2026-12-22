@@ -38,7 +38,8 @@ namespace FlyDisk
     /// </summary>
     public sealed class AboutPage : UserControl
     {
-        private const string CurrentRepoUrl = "https://github.com/XuanJade/FlyDisk-next";
+        // FD-033：主仓库已迁到 HDD-Supercharger（原 FlyDisk-next 只作历史）。
+        private const string CurrentRepoUrl = "https://github.com/XuanJade/HDD-Supercharger";
         private const string OriginalRepoUrl = "https://github.com/youke1686/FlyDisk";
 
         // ===== 96 DPI 逻辑尺寸 =====
@@ -119,8 +120,9 @@ namespace FlyDisk
             _grid.Controls.Add(_repoRow, 0, 2);
             _grid.Controls.Add(_originalRow, 0, 3);
             _grid.Controls.Add(_license, 0, 4);
-            _grid.Controls.Add(_placeholder, 0, 5);
-            for (int i = 0; i < 6; i++)
+            // FD-033：原「更多信息将在后续补充」占位文案已移除（许可证/致谢/仓库链接在上面都有）。
+            _placeholder.Visible = false;
+            for (int i = 0; i < 5; i++)
             {
                 _grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             }
@@ -130,7 +132,6 @@ namespace FlyDisk
             _repoCaption.Text = Locale.T("about.repo.current");
             _originalCaption.Text = Locale.T("about.repo.original");
             _license.Text = Locale.T("about.license");
-            _placeholder.Text = Locale.T("about.placeholder");
 
             _flow.Resize += (s, e) => Relayout();
             UIThemeHelper.Apply(this);
