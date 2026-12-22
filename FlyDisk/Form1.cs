@@ -3544,6 +3544,10 @@ namespace FlyDisk
 
         private void RefreshStatusView(CacheStats? stats)
         {
+            // 2026-12-22 真机发现：全部会话停止后 _sessions 清空、后台不再取新快照，_lastStats 仍是停止前的
+            // IsRunning=true → 状态栏残留「iSCSI 已监听」、「停止加速」按钮不回到「启动加速」。
+            // 无会话且无在途启停时丢弃旧快照，按“未运行”渲染。
+            if (_sessions.Count == 0 && !HasTargetWork) stats = null;
             // 主页右列：硬盘状态卡片（需求 4：温度 / 状态 / 模式 / 命中 / 读速）
             UpdateSessionCards(stats);
 
