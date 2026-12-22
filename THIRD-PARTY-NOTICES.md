@@ -65,23 +65,6 @@
 
 ---
 
-## 二、随程序分发的资源
-
-| 资源 | 用途 | 许可证 | 许可证文本 |
-| --- | --- | --- | --- |
-| `fusion-pixel-12px-proportional-zh_hans.ttf`（Fusion Pixel Font） | 主窗口标题与副标题的像素字体，嵌入 exe | SIL OFL 1.1（字体本体），MIT（工具链） | `fusion-pixel-font-LICENSE-OFL.txt` + `fusion-pixel-font-LICENSE-MIT.txt` |
-
-**版权声明**：Copyright (c) 2022, TakWolf（https://takwolf.com ，https://github.com/TakWolf/fusion-pixel-font）
-
-**OFL 1.1 要点**
-
-1. 随分发保留版权声明与许可证全文。
-2. 不得单独出售字体本身；随本软件分发（含随软件收费）是允许的。
-3. 若修改了字体（子集化，调整字模等），衍生字体必须继续以 OFL 发布。本字体**未声明 Reserved Font Name**，故名称使用不受额外限制。
-4. OFL 只约束字体及其衍生字体，不约束本项目的源代码，也不约束用该字体渲染出的内容。
-
----
-
 ## 三、.NET 运行时
 
 FD-035 的发布脚本同时产出两套包：full（`SelfContained=true`，随包分发 .NET 运行时）与 lite（`SelfContained=false`，运行时由用户机器提供）。full 包已随附 `Licenses/dotnet-runtime-LICENSE-MIT.txt`（MIT 版权声明）与 `Licenses/ServiceController-THIRD-PARTY-NOTICES.txt`（.NET 运行时第三方声明）；两套包都随附 `LICENSE`、本声明文件与 `Licenses/` 全部许可证全文。
@@ -107,8 +90,6 @@ FD-035 的发布脚本同时产出两套包：full（`SelfContained=true`，随�
 | `GPL-3.0.txt` | 上者的引用条款（LGPL-3.0 并入 GPL-3.0） |
 | `dotnet-runtime-LICENSE-MIT.txt` | System.ServiceProcess.ServiceController（.NET 运行时的 MIT 许可） |
 | `ServiceController-THIRD-PARTY-NOTICES.txt` | .NET 运行时所用第三方组件声明（随该程序集分发） |
-| `fusion-pixel-font-LICENSE-OFL.txt` | Fusion Pixel Font 字体本体 |
-| `fusion-pixel-font-LICENSE-MIT.txt` | Fusion Pixel Font 工具链 |
 | `AntdUI-LICENSE-Apache-2.0.txt` | AntdUI（WinForms 控件与主题） |
 
 ---
@@ -122,6 +103,5 @@ FD-035 的发布脚本同时产出两套包：full（`SelfContained=true`，随�
 - LGPL-3.0-or-later 组件（FlyDisk.ISCSI，DiskAccessLibrary，DiskAccessLibrary.Win32）：LGPLv3 明确允许与 GPLv3 作品组合，方向兼容；仍须满足第一节的声明与可替换要求。
 - MIT 组件（System.ServiceProcess.ServiceController）：MIT 与 GPLv3 兼容，保留版权与许可声明即可。
 - Apache-2.0 组件（AntdUI）：与 GPLv3 双向兼容；保留版权与许可声明，`AntdUI.dll` 可替换。
-- Fusion Pixel Font（SIL OFL 1.1）：字体以资源形式随程序分发，字体本身继续适用 OFL，不因宿主程序改用 GPLv3 而改变；OFL 亦明确不限制作该字体渲染出的内容与宿主软件代码。
 
 上述第三方代码并未并入本项目自身的 GPL 授权范围，各自许可证互不影响。

@@ -43,14 +43,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- 标题 / 副标题用的像素字体（Fusion Pixel 12px Proportional）**嵌进 exe**：
-         原先 Designer 里是按名字 new Font("Fusion Pixel 12px Proportional ", …)，那要求机器上装过它，
-         换台机器就静默退回默认字体。资源名用 LogicalName 钉死，免得随目录结构变（见 EmbeddedFont）。
-         字体文件就放在项目目录下，只被嵌入、不参与编译。 -->
-    <EmbeddedResource Include="fusion-pixel-12px-proportional-zh_hans.ttf">
-      <LogicalName>FlyDisk.fusion-pixel-12px-proportional-zh_hans.ttf</LogicalName>
-    </EmbeddedResource>
-
     <!-- 语言字典（每种语言一份 `键 → 文字` 的 JSON）同样**嵌进 exe**，见 Localization\Locale.cs。
          资源名钉死为 FlyDisk.<语言>.json，与文件所在目录无关。 -->
     <EmbeddedResource Include="Localization\zh-CN.json">

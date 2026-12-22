@@ -4,17 +4,7 @@
 <meta charset="UTF-8">
 <title>读缓存原理演示 · FlyDisk</title>
 <style>
-    /* ===================================================================
-       字体
-       像素字体只用于主标题（与程序主界面口径一致：正文一律不用它）。
-       它来自本仓库，用 file:// 直接打开时可能被浏览器拦掉，
-       此时自动回落到系统黑体，版面不受影响。
-       =================================================================== */
-    @font-face {
-        font-family: 'FusionPixel';
-        src: url('FlyDisk/fusion-pixel-12px-proportional-zh_hans.ttf') format('truetype');
-        font-display: swap;
-    }
+    /* FD-039：已移除未使用的嵌入像素字体；演示标题使用系统黑体。 */
 
     :root {
         --scale: 1;                 /* 舞台缩放系数，由脚本按窗口大小算 */
@@ -26,7 +16,7 @@
         --cyan: #1478FF;
         --gold: #FF9F1C;
 
-        --font-pixel: 'FusionPixel', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', sans-serif;
+        --font-pixel: 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif;
         --font-body: 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif;
     }
 
