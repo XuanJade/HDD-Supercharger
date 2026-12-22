@@ -28,7 +28,7 @@
 1. 随分发附上 LGPL-3.0 全文与 GPL-3.0 全文（LGPL-3.0 正文通过引用并入 GPL-3.0 条款），以及上方的版权声明。
 2. 不得单独出售这些库。
 3. 使用者应能自行替换这些库。本项目以 .NET 程序集形式引用它们（非静态链接），替换方式是换掉对应的 `FlyDisk.ISCSI.dll`，`DiskAccessLibrary.dll`，`DiskAccessLibrary.Win32.dll`。
-   注意：当前发布配置 `PublishSingleFile=true`（见 `FlyDisk\Properties\PublishProfiles\FolderProfile.pubxml`）会把这些程序集打进单个 exe，替换不便。建议随分发同时提供一个非单文件的发布包（`dotnet publish -p:PublishSingleFile=false`）。
+   注意：旧的 Visual Studio 单文件 profile 会把这些程序集打进单个 exe，替换不便。FD-035 的 `package_release.ps1` 采用 `PublishSingleFile=false` 输出 full（自包含）和 lite（框架依赖）两套包，可分别替换 `FlyDisk.ISCSI.dll` / `DiskAccessLibrary*.dll`。
 
 ---
 
@@ -84,9 +84,7 @@
 
 ## 三、.NET 运行时
 
-当前发布配置为框架依赖发布（`SelfContained=false`），运行时由用户机器提供，**不随本程序分发**，因此无需随附运行时的许可证。
-
-若日后改为自包含发布（`SelfContained=true`）或自带运行时的单文件发布，需追加随附 `dotnet/runtime` 的 `LICENSE.TXT`（MIT）与 `THIRD-PARTY-NOTICES.TXT`。
+FD-035 的发布脚本同时产出两套包：full（`SelfContained=true`，随包分发 .NET 运行时）与 lite（`SelfContained=false`，运行时由用户机器提供）。full 包已随附 `Licenses/dotnet-runtime-LICENSE-MIT.txt`（MIT 版权声明）与 `Licenses/ServiceController-THIRD-PARTY-NOTICES.txt`（.NET 运行时第三方声明）；两套包都随附 `LICENSE`、本声明文件与 `Licenses/` 全部许可证全文。
 
 ---
 

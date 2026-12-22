@@ -76,8 +76,10 @@
       <LogicalName>FlyDisk.help.html</LogicalName>
     </EmbeddedResource>
 
-    <!-- LGPL / GPL 等许可证全文：随构建/发布输出复制，满足第三方许可证随分发附带全文的要求。 -->
+    <!-- FD-158：许可证全文、GPL 自身正文与第三方版权声明都随构建/发布输出，不再只留在源码树。 -->
     <Content Include="Licenses\**" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\THIRD-PARTY-NOTICES.md" Link="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
