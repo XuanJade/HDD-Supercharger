@@ -84,6 +84,12 @@ namespace FlyDisk
             public long LastSourceBlocks;
             public double PeakDeliveredMBps;
             public double PeakSourceMBps;
+            // FD-152：非定时器路径（切页签/改下拉/切语言触发 Render）不得往 1 秒窗口里塞额外采样。
+            // 记住上次采样时刻与读数；不到最小间隔就直接沿用，不写 Throughput 环。
+            public bool HasSpeedSample;
+            public DateTime LastSampleAt;
+            public double LastDeliveredMBps;
+            public double LastSourceMBps;
         }
 
         private readonly Dictionary<IEngineSession, SpeedState> _speedStates = new();
@@ -388,15 +394,31 @@ namespace FlyDisk
             {
                 state.Count = 0;
                 state.Next = 0;
+                state.HasSpeedSample = false;
             }
+
+            // FD-152：两次真实采样间隔 < 0.75s 时视为重绘触发的伪采样：沿用上次读数，不压窗口。
+            if (state.HasSpeedSample && (s.Timestamp - state.LastSampleAt).TotalSeconds < 0.75)
+            {
+                return new ReadSpeeds(state.LastDeliveredMBps, state.PeakDeliveredMBps,
+                    state.LastSourceMBps, state.PeakSourceMBps);
+            }
+
             state.LastReadSectors = readSectors;
             state.LastSourceBlocks = sourceBlocks;
+            state.LastSampleAt = s.Timestamp;
 
             state.Throughput[state.Next] = (s.Timestamp, readSectors, sourceBlocks);
             state.Next = (state.Next + 1) % state.Throughput.Length;
             if (state.Count < state.Throughput.Length) state.Count++;
 
-            if (state.Count < 2) return CurrentSpeeds(state, 0, 0);
+            if (state.Count < 2)
+            {
+                state.HasSpeedSample = true;
+                state.LastDeliveredMBps = 0;
+                state.LastSourceMBps = 0;
+                return CurrentSpeeds(state, 0, 0);
+            }
 
             (DateTime at0, long read0, long source0) =
                 state.Throughput[(state.Next - state.Count + state.Throughput.Length) % state.Throughput.Length];
@@ -410,6 +432,9 @@ namespace FlyDisk
 
             if (delivered > state.PeakDeliveredMBps) state.PeakDeliveredMBps = delivered;
             if (source > state.PeakSourceMBps) state.PeakSourceMBps = source;
+            state.HasSpeedSample = true;
+            state.LastDeliveredMBps = delivered;
+            state.LastSourceMBps = source;
 
             return new ReadSpeeds(delivered, state.PeakDeliveredMBps, source, state.PeakSourceMBps);
         }
@@ -566,8 +591,36 @@ namespace FlyDisk
                     Locale.T("insp.v.diskOfflineOwned", DiskText.Full(s.PhysicalDiskNumber, s.DeviceModel,
                         s.DeviceSizeBytes, isOnline: false, driveLetters: null))));
                 sb.AppendLine(StatText.Line(Locale.T("insp.f.iscsiConn"),
-                    Locale.T("insp.v.connCount", StatText.Num(s.ActiveConnections))));
+                    Locale.T("insp.v.connCount", StatText.Connections(s.ActiveConnections))));
             }
+
+            // ===== FD-028：运行健康（守卫冻结 / 写回降级 / 积压与 drain / 预热 / L2 故障）=====
+            var health = new System.Collections.Generic.List<string>();
+            if (s.SourceGuardFaulted)
+                health.Add(Locale.T("insp.h.guard", s.SourceGuardMessage));
+            if (s.ParallelWorkersFaulted)
+                health.Add(Locale.T("insp.h.workers"));
+            if (s.WriteBackDegraded)
+                health.Add(Locale.T("insp.h.wbDegraded", s.WriteBackDegradedReason));
+            if (s.PendingWriteBlocks > 0)
+            {
+                health.Add(Locale.T("insp.h.pending", StatText.Num(s.PendingWriteBlocks),
+                    Locale.T("insp.v.blocks", StatText.CapText(s.PendingWriteBytes)),
+                    s.WriteBackEstimatedDrainSeconds,
+                    s.WriteBackEstimatedOverBudget ? Locale.T("insp.h.overBudget") : string.Empty));
+            }
+            if (s.PreheatActive && s.PreheatTotalBlocks > 0)
+            {
+                int preheatPercent = (int)Math.Clamp((long)s.PreheatDoneBlocks * 100 / s.PreheatTotalBlocks, 0, 100);
+                health.Add(Locale.T("insp.h.preheat", preheatPercent, StatText.Num(s.PreheatDoneBlocks),
+                    StatText.Num(s.PreheatTotalBlocks)));
+            }
+            if (s.SsdCacheFaulted) health.Add(Locale.T("insp.h.l2Fault"));
+            if (s.SsdLedgerDegraded) health.Add(Locale.T("insp.h.l2Ledger"));
+            sb.AppendLine(Locale.T("insp.section.health"));
+            if (health.Count == 0) sb.AppendLine(StatText.Line(string.Empty, Locale.T("insp.v.healthOk")));
+            else foreach (string item in health) sb.AppendLine(StatText.Line(string.Empty, item));
+            sb.AppendLine();
 
             // ===== 模式：当前生效的策略（安全写透传 / 极速 RAM 写回）=====
             sb.AppendLine();
@@ -803,6 +856,9 @@ namespace FlyDisk
 
         public static string Num(long value) => value.ToString("N0", CultureInfo.CurrentCulture);
 
+        /// <summary>FD-028：-1 = 查询失败/未知，不能直接显示成 -1。</summary>
+        public static string Connections(int value) => value < 0 ? Locale.T("insp.v.connUnknown") : Num(value);
+
         public static double Frac(long part, long total) => total > 0 ? (double)part / total : 0;
 
         public static string Pct(long part, long total)
@@ -900,6 +956,8 @@ namespace FlyDisk
         private readonly Dictionary<string, (int LabelW, int RightW)> _metricsCache = new(StringComparer.Ordinal);
         private int _labelW = LabelWFallback;
         private int _rightW = RightWFallback;
+        // FD-151：列宽缓存还须绑定 DeviceDpi（跨屏拖到不同缩放后不失效会重叠）。
+        private int _metricsDpi;
 
         public BriefView()
         {
@@ -1069,7 +1127,7 @@ namespace FlyDisk
             y += 10;
 
             // ⑥ 页脚
-            Draw(g, Locale.T("insp.b.connFooter", StatText.Num(s.ActiveConnections)), PadX, y, TextColor);
+            Draw(g, Locale.T("insp.b.connFooter", StatText.Connections(s.ActiveConnections)), PadX, y, TextColor);
             DrawRight(g, Locale.T("insp.b.snapshotFooter", s.Timestamp.ToString("HH:mm:ss")), y, SubTextColor);
         }
 
@@ -1080,7 +1138,8 @@ namespace FlyDisk
         /// </summary>
         private void EnsureMetrics(Graphics g)
         {
-            if (_metricsCache.TryGetValue(Locale.Current, out (int LabelW, int RightW) cached))
+            if (_metricsDpi == DeviceDpi &&
+                _metricsCache.TryGetValue(Locale.Current, out (int LabelW, int RightW) cached))
             {
                 _labelW = cached.LabelW;
                 _rightW = cached.RightW;
@@ -1095,6 +1154,7 @@ namespace FlyDisk
 
             _labelW = labelW;
             _rightW = rightW;
+            _metricsDpi = DeviceDpi;
             _metricsCache[Locale.Current] = (labelW, rightW);
         }
 

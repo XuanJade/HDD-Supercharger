@@ -380,6 +380,8 @@ namespace FlyDisk.Engine
             stats.WatermarkEvictionsTotal = Interlocked.Read(ref _watermarkEvictions);
 
             stats.SsdCacheEnabled = _ssd?.IsEnabled ?? false;
+            stats.SsdCacheFaulted = _ssd?.IsFaulted ?? false;
+            stats.SsdLedgerDegraded = _ssd?.LedgerPersistenceDegraded ?? false;
             stats.SsdTotalSlots = _ssd?.TotalSlots ?? 0;
             stats.SsdUsedSlots = _ssd?.UsedSlots ?? 0;
             stats.SsdFreeSlots = _ssd?.FreeSlots ?? 0;

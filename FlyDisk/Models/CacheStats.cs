@@ -117,6 +117,18 @@ namespace FlyDisk.Models
         /// <summary>FD-044：并行 SCSI worker 已故障，新命令会立即以 CheckCondition 失败；需停止会话。</summary>
         public bool ParallelWorkersFaulted { get; set; }
 
+        /// <summary>FD-028：写回健康已降级（拒绝新写）。</summary>
+        public bool WriteBackDegraded { get; set; }
+
+        /// <summary>FD-028：写回降级原因（引擎给出；空 = 未降级）。</summary>
+        public string WriteBackDegradedReason { get; set; } = string.Empty;
+
+        /// <summary>FD-028：L2 运行期 IO 故障已停用。</summary>
+        public bool SsdCacheFaulted { get; set; }
+
+        /// <summary>FD-028：L2 账本/日志降级（本次保持内存缓存但不再持久化账本）。</summary>
+        public bool SsdLedgerDegraded { get; set; }
+
         // ===== 块 IO 计数（SCSI 命令级，来自 CachedPhysicalDisk）=====
 
         public long ReadCommandsTotal { get; set; }

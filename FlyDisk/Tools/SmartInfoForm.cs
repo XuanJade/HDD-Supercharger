@@ -374,8 +374,8 @@ namespace FlyDisk
             sb.AppendLine(Locale.T("smart.diskLine", disk.DiskNumber, disk.Model));
             sb.AppendLine(Locale.T("smart.serialLine", disk.SerialNumber.Length == 0 ? "—" : disk.SerialNumber,
                 disk.SizeText));
-            sb.AppendLine(Locale.T("smart.busLine", disk.BusType, DescribeKind(disk),
-                disk.IncursSeekPenalty ? Locale.T("smart.kind.hdd") : Locale.T("smart.kind.ssd")));
+            // FD-147：寻道惩罚是否可知要单独判断；此前直接二选一把"类型未知"的盘写成固态硬盘。
+            sb.AppendLine(Locale.T("smart.busLine", disk.BusType, DescribeKind(disk), DescribeKind(disk)));
             string stateText = accelerating
                 ? Locale.T("smart.state.accelerating")
                 : disk.IsOnline ? Locale.T("smart.state.online") : Locale.T("smart.state.offline");

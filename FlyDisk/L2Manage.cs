@@ -1652,13 +1652,13 @@ namespace FlyDisk
                 TryReadLimit(view.Limit.Text, out decimal gib);
                 bool enabled = view.EnableBox.Checked;
 
-                // 停用的行只保留配置，不参与本次的上限校验（重新启用时启动前会再校验）
-                // 上限不再有 64 GiB 的程序上限：只要求 ≥ 0.1 GiB（引擎按整 Slab 规整，0.1 GiB 实际取 64 MiB），
-                // 能放多少由启动前按缓存卷可用空间判定
-                if (enabled && volume.Length > 0 && gib < 0.1m)
+                // FD-130：允许"选了卷但上限留空/过小"的行先保存（配置不完整由启动前
+                // ValidateL2ConfigForStart 统一拦截）；不能再因为这一行弹提示就 return 丢掉整个窗口其它编辑。
+                // 上限 <0.1 GiB（含空）视为未填：MaxBytes=0 → 该行「待配置」，下次启动被统一拒绝。
+                if (gib < 0.1m)
                 {
-                    Dialogs.Notice(this, Locale.T("dialog.notice.limitRange"), Locale.T("l2m.msg.limitRange", Describe(row)));
-                    return;
+                    view.Limit.Text = string.Empty;
+                    row.MaxBytes = 0;
                 }
 
                 if (result.Exists(e => string.Equals(e.DiskIdentity, row.DiskIdentity, StringComparison.Ordinal)))

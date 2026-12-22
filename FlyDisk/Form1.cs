@@ -299,6 +299,9 @@ namespace FlyDisk
             ConfigService.Save(_config, out _);
             EngineHostClient.NotifyLanguageInBackground(Locale.Current);
             LocalizationManager.ApplyAll();
+            // FD-028：内嵌设置/模式页 TopLevel=false，不在 Application.OpenForms 里，ApplyAll 刷不到。
+            if (_embeddedPage is { IsDisposed: false } embeddedLanguageForm)
+                LocalizationManager.Apply(embeddedLanguageForm);
         }
 
         /// <summary>
@@ -442,6 +445,13 @@ namespace FlyDisk
             Icon = AppIcon.Current;
             try { pageHeader.Icon = AppIcon.CurrentBitmap; } catch { /* 图标转换失败不影响 */ }
             _tray.Icon = AppIcon.Current;
+            // FD-028：同样，ThemeManager/UIThemeHelper 的全局枚举只走 OpenForms；内嵌页要显式重刷。
+            if (_embeddedPage is { IsDisposed: false } embeddedThemeForm)
+            {
+                ThemeManager.Apply(embeddedThemeForm);
+                UIThemeHelper.Apply(embeddedThemeForm);
+                embeddedThemeForm.Invalidate(true);
+            }
             ReleaseStaticPageCache();
             UpdateNavSelection();
             RefreshStatus();
@@ -1099,7 +1109,8 @@ namespace FlyDisk
             card.PrevReadSectors = sectors;
             card.PrevSampleAt = now;
 
-            double mbPerSecond = delta * (double)bytesPerSector / seconds / (1024.0 * 1024.0);
+            // FD-028：标签是 MB/s（十进制口径）→ 必须除以 1,000,000，而不是 1024²（MiB）。
+            double mbPerSecond = delta * (double)bytesPerSector / seconds / 1_000_000.0;
             string speed = mbPerSecond >= 100 ? mbPerSecond.ToString("0") : mbPerSecond.ToString("0.0");
             string hit = "—";
             if (stats != null && stats.ReadCommandsTotal > 0)
@@ -1575,30 +1586,44 @@ namespace FlyDisk
                 return;
             }
 
-            // 选中的盘若有"不完整"的 L2 配置（选了盘但卷 / 上限留空），直接拒绝整批启动：
-            // 不能把它静默当成"这块盘不启用 L2"——那等于用户以为配了、实际没配。
-            if (!ValidateL2ConfigForStart(picked)) return;
-
-            // 同一缓存卷上多块盘的 L2 上限要合起来算一次（逐盘检查看不到彼此）
-            if (!ValidateL2SpaceForStart(picked)) return;
-
-            // W4：L2 元数据常驻内存预算（槽数组 + 主索引 + ghost）；极端配置在分配大数组前拒绝。
-            if (!ValidateL2MemoryForStart(picked)) return;
-
-            // W8.2-10（B-2）：无掉电保护的极速模式（无 L2 或未选「极速·断电保护」）必须红字强确认。
-            if (!ConfirmSpeedWithoutProtection(picked)) return;
-
-            // FD-109：启动加速不再做句柄占用预检/拦截（源盘被应用占用不妨碍脱机+独占接管，启动后软件可重新打开）。
-            // 菜单「占用查询」、停止失败的占用检查、以及下面 PrepareStarts 触发的 L2 校验入口前检查仍保留。
-
-            // 记住这次的选择（**全部**）：只用于下次在选盘框里默认勾中，绝不作为启动依据
-            _state.LastAcceleratedDiskIdentities = new List<string>();
-            foreach (PhysicalDiskInfo disk in picked)
+            // FD-140：预检前段（L2 配置/容量/内存、极速无保护确认、记住选盘）也必须有异常边界。
+            // 以前只有后面的启动核心在 try/finally 内；前段任一异常会落到 Application.ThreadException
+            // 变成"崩溃"弹窗（且进程带着半初始化状态继续跑）。这里按普通"启动失败"处理并中止。
+            try
             {
-                _state.LastAcceleratedDiskIdentities.Add(PhysicalDiskHandle.DescribeIdentity(disk));
+                // 选中的盘若有"不完整"的 L2 配置（选了盘但卷 / 上限留空），直接拒绝整批启动：
+                // 不能把它静默当成"这块盘不启用 L2"——那等于用户以为配了、实际没配。
+                if (!ValidateL2ConfigForStart(picked)) return;
+
+                // 同一缓存卷上多块盘的 L2 上限要合起来算一次（逐盘检查看不到彼此）
+                if (!ValidateL2SpaceForStart(picked)) return;
+
+                // W4：L2 元数据常驻内存预算（槽数组 + 主索引 + ghost）；极端配置在分配大数组前拒绝。
+                if (!ValidateL2MemoryForStart(picked)) return;
+
+                // W8.2-10（B-2）：无掉电保护的极速模式（无 L2 或未选「极速·断电保护」）必须红字强确认。
+                if (!ConfirmSpeedWithoutProtection(picked)) return;
+
+                // FD-109：启动加速不再做句柄占用预检/拦截（源盘被应用占用不妨碍脱机+独占接管，启动后软件可重新打开）。
+                // 菜单「占用查询」、停止失败的占用检查、以及下面 PrepareStarts 触发的 L2 校验入口前检查仍保留。
+
+                // 记住这次的选择（**全部**）：只用于下次在选盘框里默认勾中，绝不作为启动依据
+                _state.LastAcceleratedDiskIdentities = new List<string>();
+                foreach (PhysicalDiskInfo disk in picked)
+                {
+                    _state.LastAcceleratedDiskIdentities.Add(PhysicalDiskHandle.DescribeIdentity(disk));
+                }
+                _state.PhysicalDiskIdentity = _state.LastAcceleratedDiskIdentities[0];
+                StateService.Save(_state, out _);
             }
-            _state.PhysicalDiskIdentity = _state.LastAcceleratedDiskIdentities[0];
-            StateService.Save(_state, out _);
+            catch (Exception ex)
+            {
+                Log(Locale.T("main.log.startFailed", ex.Message));
+                LogService.DebugFile($"启动预检异常（已中止，未改动磁盘）：{ex}");
+                Dialogs.Fail(this, Locale.T("dialog.startAborted"),
+                    Locale.T("main.msg.startPrecheckException", ex.Message));
+                return;
+            }
 
             _targetOperationPending = true;
             _targetOperationStarting = true;
@@ -3503,7 +3528,31 @@ namespace FlyDisk
             bool multiSession = _sessions.Count > 1;
             bool sourceGuardFault = stats?.SourceGuardFaulted == true;
             bool workerFault = stats?.ParallelWorkersFaulted == true;
-            lblTargetStatus.ForeColor = sourceGuardFault || workerFault
+            bool writeBackDegraded = stats?.WriteBackDegraded == true;
+            string guardFaultMessage = stats?.SourceGuardMessage ?? string.Empty;
+            string writeBackFaultMessage = stats?.WriteBackDegradedReason ?? string.Empty;
+            // FD-028：多盘时故障不能只看主会话的第一份快照——聚合其它会话的守卫/worker/写回降级。
+            if (multiSession)
+            {
+                foreach (Session otherSession in _sessions)
+                {
+                    if (ReferenceEquals(otherSession, PrimarySession)) continue;
+                    CacheStats? otherStats = TrySnapshot(otherSession.Engine);
+                    if (otherStats == null) continue;
+                    if (otherStats.SourceGuardFaulted && !sourceGuardFault)
+                    {
+                        sourceGuardFault = true;
+                        guardFaultMessage = otherStats.SourceGuardMessage;
+                    }
+                    if (otherStats.ParallelWorkersFaulted) workerFault = true;
+                    if (otherStats.WriteBackDegraded && !writeBackDegraded)
+                    {
+                        writeBackDegraded = true;
+                        writeBackFaultMessage = otherStats.WriteBackDegradedReason;
+                    }
+                }
+            }
+            lblTargetStatus.ForeColor = sourceGuardFault || workerFault || writeBackDegraded
                 ? ThemeManager.Palette.DangerText
                 : ThemeManager.Palette.TextPrimary;
 
@@ -3565,10 +3614,12 @@ namespace FlyDisk
             {
                 // **多盘同时加速**：状态栏说清"几块在跑 / 一共几块"，主按钮一律是"全部停止"
                 lblTargetStatus.Text = sourceGuardFault
-                    ? stats!.SourceGuardMessage
+                    ? guardFaultMessage
                     : workerFault
                         ? Locale.T("main.status.scsiWorkerFault")
-                    : Locale.T("main.status.multiRunning", RunningCount, SessionCount);
+                        : writeBackDegraded
+                            ? Locale.T("main.status.writeBackDegraded", writeBackFaultMessage)
+                            : Locale.T("main.status.multiRunning", RunningCount, SessionCount);
                 btnStartStop.Text = Locale.T("main.button.stopAll", SessionCount);
                 return;
             }
@@ -3595,7 +3646,9 @@ namespace FlyDisk
                     ? stats.SourceGuardMessage
                     : workerFault
                         ? Locale.T("main.status.scsiWorkerFault")
-                    : Locale.T("main.status.iscsiListening", stats.ListenEndpoint, linkState);
+                        : writeBackDegraded
+                            ? Locale.T("main.status.writeBackDegraded", writeBackFaultMessage)
+                            : Locale.T("main.status.iscsiListening", stats.ListenEndpoint, linkState);
                 btnStartStop.Text = Locale.T("main.button.stop");
                 btnStartStop.Type = AntdUI.TTypeMini.Error;
             }

@@ -186,7 +186,9 @@ namespace FlyDisk
         private void Relayout(bool force = false)
         {
             if (_relayouting) return;
-            int width = _flow.ClientSize.Width;
+            // FD-154：用外层宽度（_flow.Width）而不是 ClientSize.Width。后者会因竖向滚动条出现/消失而变，
+            // 与"改卡片高度 → 触发 Resize"构成反馈环；_flow.Width 不随滚动条切换。
+            int width = _flow.Width;
             int dpi = DeviceDpi;
             if (!force && width == _layoutWidth && dpi == _layoutDpi) return;
             _relayouting = true;
@@ -206,7 +208,7 @@ namespace FlyDisk
         {
             Padding desired = DpiScale.Pad(this, PagePaddingX, PagePaddingY, PagePaddingX, PagePaddingY);
             if (Padding != desired) Padding = desired;
-            int available = _flow.ClientSize.Width - _flow.Padding.Horizontal - S(8);
+            int available = _flow.Width - _flow.Padding.Horizontal - S(8);
             int cardWidth = Math.Max(S(420), Math.Min(S(CardMaxWidth), available));
             int inner = cardWidth - S(CardPaddingX) * 2;
 

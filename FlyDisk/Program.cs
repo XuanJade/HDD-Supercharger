@@ -114,7 +114,8 @@ namespace FlyDisk
             // 就不能再改异常模式；而 UIThemeHelper 的全局字体/AntdUI 初始化在部分机器上会提前建出
             // 窗口句柄（2026-12-17 实测本机必现，导致 SetUnhandledExceptionMode 在启动阶段抛异常）。
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-            Application.ThreadException += (s, e) => ReportCrash(e.Exception);
+            // FD-140：UI 线程异常报告后不再带着半初始化状态继续运行。
+            Application.ThreadException += (s, e) => { ReportCrash(e.Exception); Environment.Exit(1); };
             AppDomain.CurrentDomain.UnhandledException += (s, e) => ReportCrash(e.ExceptionObject as Exception);
 
             // AntdUI 美化副本的全局外观：默认字体 + AntdUI 深浅色 / 字体。

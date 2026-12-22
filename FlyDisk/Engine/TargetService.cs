@@ -1912,6 +1912,8 @@ namespace FlyDisk.Engine
                 WriteCommandsTotal = _disk?.WriteCommandsTotal ?? 0,
                 WriteSectorsTotal = _disk?.WriteSectorsTotal ?? 0,
                 WriteBackEnabled = _disk?.WriteBackEnabled ?? false,
+                WriteBackDegraded = _disk?.WriteBackDegraded ?? false,
+                WriteBackDegradedReason = _disk?.WriteBackDegradedReason ?? string.Empty,
                 PendingWriteBlocks = _disk?.PendingWriteBlocks ?? 0,
                 PendingWriteBytes = _disk?.PendingWriteBytes ?? 0,
                 WriteBackFlushesTotal = _disk?.WriteBackFlushesTotal ?? 0,

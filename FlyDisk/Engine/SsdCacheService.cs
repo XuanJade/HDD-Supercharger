@@ -239,6 +239,12 @@ namespace FlyDisk.Engine
         private bool _persistLedger = true;
         public bool IsEnabled => _container != null && !_failed;
 
+        /// <summary>FD-028：运行期 IO 故障导致 L2 被停用。</summary>
+        public bool IsFaulted => _container != null && _failed;
+
+        /// <summary>FD-028：L2 账本/日志降级（本次不再持久化账本）。</summary>
+        public bool LedgerPersistenceDegraded => _container != null && !_persistLedger;
+
         // ===== 计数（供每秒统计快照跨线程读取：只读计数器，不遍历集合）=====
         private long _usedSlots;
         private long _holeSlots;

@@ -413,7 +413,16 @@ namespace FlyDisk
             _cancel.DialogResult = DialogResult.Cancel;
             _ok.Click += (s, e) =>
             {
-                Result = BuildResult();
+                // FD-131：清空输入框等极端输入不得让 Click 处理器抛异常（异常会走 ThreadException 崩溃框）。
+                try
+                {
+                    Result = BuildResult();
+                }
+                catch (Exception ex)
+                {
+                    Dialogs.Fail(this, Locale.T("dialog.fail.modeSave"), ex.Message);
+                    return;
+                }
                 DialogResult = DialogResult.OK;
                 Close();
             };
@@ -430,6 +439,18 @@ namespace FlyDisk
             }
         }
 
+        /// <summary>
+        /// FD-131：InputNumber.Value 在本版 AntdUI 是非空 decimal（清空文本保持旧值），
+        /// 仍统一夹到 [MinDeferredWindowMs, MaxDeferredWindowMs]；0/负/越界回退默认 2000 ms，绝不强转抛异常。
+        /// </summary>
+        internal static int NormalizeDeferredWindowMs(decimal value)
+        {
+            if (value <= 0m) return DiskModeConfig.DefaultDeferredWindowMs;
+            if (value < CachePolicy.MinDeferredWindowMs) return CachePolicy.MinDeferredWindowMs;
+            if (value > CachePolicy.MaxDeferredWindowMs) return CachePolicy.MaxDeferredWindowMs;
+            return (int)value;
+        }
+
         private List<DiskModeConfig> BuildResult()
         {
             var result = new List<DiskModeConfig>();
@@ -443,7 +464,7 @@ namespace FlyDisk
                 var entry = new DiskModeConfig
                 {
                     DiskIdentity = row.Identity,
-                    DeferredWindowMs = (int)row.Window.Value,
+                    DeferredWindowMs = NormalizeDeferredWindowMs(row.Window.Value),
                     PreheatEnabled = row.Existing?.PreheatEnabled ?? true,
                 };
                 // 没有 L2 的盘不允许写"断电保护"（下拉已在 ApplyRowState 里挡住，这里再兜一次）
