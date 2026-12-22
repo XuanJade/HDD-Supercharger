@@ -53,7 +53,12 @@ namespace FlyDisk.Engine
         /// false（默认）时只写"失败/探针"行——成功路径的逐笔痕迹跳过，避免给每笔操作
         /// 追加一次同步磁盘写（见 未解决的疑点.md TD-14）。
         /// </summary>
-        public static bool TraceFileLoggingEnabled { get; set; }
+        private static volatile bool _traceFileLoggingEnabled;
+        public static bool TraceFileLoggingEnabled
+        {
+            get => _traceFileLoggingEnabled;
+            set => _traceFileLoggingEnabled = value;
+        }
 
         /// <summary>
         /// 高频"成功路径"痕迹的前缀表：**只有**这些前缀的行受 <see cref="TraceFileLoggingEnabled"/> 控制，
@@ -74,12 +79,14 @@ namespace FlyDisk.Engine
         /// 独立于展示日志：展示日志不落盘且滚动上限小，关键结论会被高频噪音淹没，故单独落盘供离线分析；
         /// 超过 8MB 滚动为 .old。逐笔成功痕迹受 <see cref="TraceFileLoggingEnabled"/> 控制，其余始终落盘。
         /// </summary>
-        public static void DebugFile(string line)
+        public static void DebugFile(string? line)
         {
-            if (!TraceFileLoggingEnabled && IsTraceLine(line))
-                return;
             try
             {
+                // FD-166：前缀判断放进 try；null/空白永远不冒 NRE，volatile 背板保证运行期开关可见。
+                if (!TraceFileLoggingEnabled && IsTraceLine(line))
+                    return;
+                line ??= string.Empty;
                 lock (_debugFileLock)
                 {
                     string dataDir = DataDirectory;
@@ -138,8 +145,9 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>该行是否属于"逐笔高频成功路径痕迹"（见 TracePrefixes）</summary>
-        private static bool IsTraceLine(string line)
+        private static bool IsTraceLine(string? line)
         {
+            if (string.IsNullOrEmpty(line)) return false;
             foreach (string prefix in TracePrefixes)
             {
                 if (line.StartsWith(prefix, StringComparison.Ordinal))
