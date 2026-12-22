@@ -375,6 +375,9 @@ namespace FlyDisk.Engine
             _slotsPerSlab = geometry.SlotsPerSlab;
 
             Directory.CreateDirectory(_dir);
+            // FD-034：缓存/账本/wb.journal 不允许继承卷上普通用户的写权限；无法确认 NTFS ACL 即拒绝使用。
+            if (!L2DirectoryAcl.TryRestrictToAdminAndSystem(_dir, out string aclError))
+                throw new InvalidOperationException(Locale.T("engine.l2.aclFailed", _dir, aclError));
 
             // 单实例锁：缓存丢了可以接受，但"被自己两个实例写坏"不可接受
             _lockFile = new FileStream(Path.Combine(_dir, LockFileName), FileMode.OpenOrCreate,
@@ -911,8 +914,9 @@ namespace FlyDisk.Engine
                     string logPath = Path.Combine(dir, L2LedgerFormat.LogFileName);
                     if (File.Exists(logPath))
                     {
-                        if (L2LedgerLog.TryReadFile(logPath, out L2LogHeader logHeader, out List<L2LogFrame> frames,
-                                out _, out _))
+                        // FD-034：预检只需要帧摘要；不再构造数万/数百万个 L2LogFrame/L2LogOpData。
+                        // 完整 Op 解码仍只在真正装载时执行一次（TryLoadIndexV5）。
+                        if (L2LedgerLog.TrySummarizeFile(logPath, out L2LogSummary summary, out _))
                         {
                             var expected = new L2LogHeader
                             {
@@ -920,37 +924,33 @@ namespace FlyDisk.Engine
                                 ContainerId = container.ContainerId, DeviceIdentity = header.DeviceIdentity,
                                 BlockSize = header.BlockSize, SlotCount = header.SlotCount,
                             };
-                            if (!L2LedgerLog.HeaderMatches(logHeader, expected))
+                            if (!L2LedgerLog.HeaderMatches(summary.Header, expected))
                             {
                                 status = L2LedgerStatus.Dirty;
                             }
                             else
                             {
-                                logRecords = L2LedgerLog.CountOps(frames);
-                                if (frames.Count == 0)
+                                logRecords = summary.OpCount;
+                                if (!summary.HasLastKind)
                                 {
                                     // 检查点头状态为准（干净停止后轮换空日志的情况）
                                 }
+                                else if (summary.LastKind == L2LogFrameKind.DirtyCommit)
+                                {
+                                    status = L2LedgerStatus.Dirty;
+                                    source = L2SourceState.Unknown;
+                                }
+                                else if (summary.LastKind == L2LogFrameKind.CleanCommit)
+                                {
+                                    status = L2LedgerStatus.Clean;
+                                    source = summary.LastCleanSource;
+                                }
                                 else
                                 {
-                                    L2LogFrame last = frames[frames.Count - 1];
-                                    if (last.Kind == L2LogFrameKind.DirtyCommit)
-                                    {
-                                        status = L2LedgerStatus.Dirty;
-                                        source = L2SourceState.Unknown;
-                                    }
-                                    else if (last.Kind == L2LogFrameKind.CleanCommit)
-                                    {
-                                        status = L2LedgerStatus.Clean;
-                                        source = last.Source;
-                                    }
-                                    else
-                                    {
-                                        status = L2LedgerStatus.Recovered;
-                                        // W9：Recovered 的基线来自日志里最后一条 CleanCommit；检查点头可能是
-                                        // 更早的检查点（干净停止未达检查点阈值时只追加 CleanCommit）。
-                                        source = LastCleanCommitSource(header.Source, frames);
-                                    }
+                                    status = L2LedgerStatus.Recovered;
+                                    // W9：Recovered 的基线来自日志里最后一条 CleanCommit；检查点头可能是
+                                    // 更早的检查点（干净停止未达检查点阈值时只追加 CleanCommit）。
+                                    source = summary.HasCleanCommit ? summary.LastCleanSource : header.Source;
                                 }
                             }
                         }

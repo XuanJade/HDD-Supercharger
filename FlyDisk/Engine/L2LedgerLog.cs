@@ -59,6 +59,20 @@ namespace FlyDisk.Engine
         public List<L2LogOpData> Ops = new();
     }
 
+    /// <summary>FD-034：只读探针使用的日志摘要；不保留帧/Op 对象，内存为 O(1)。</summary>
+    internal sealed class L2LogSummary
+    {
+        public L2LogHeader Header;
+        public int FrameCount;
+        public int OpCount;
+        public long LastLsn;
+        public L2LogFrameKind LastKind;
+        public bool HasLastKind;
+        public bool HasCleanCommit;
+        public L2SourceState LastCleanSource;
+        public long ValidLength;
+    }
+
     internal readonly struct L2LogHeader
     {
         public long Generation { get; init; }
@@ -587,6 +601,140 @@ namespace FlyDisk.Engine
                 if (f.Kind == L2LogFrameKind.OpBatch) n += f.Ops.Count;
             }
             return n;
+        }
+
+        /// <summary>
+        /// FD-034：轻量只读摘要。沿用 TryReadFile 的完整结构/CRC/LSN 判据，但只统计 OpBatch 的
+        /// 操作个数，不构造 Op 对象；缓冲区 O(1)，供启动前探测/管理页使用。加载仍走 TryReadFile，
+        /// 不会因摘要通过就跳过正式装载校验。
+        /// </summary>
+        public static bool TrySummarizeFile(string path, out L2LogSummary summary, out string error)
+        {
+            summary = new L2LogSummary();
+            error = string.Empty;
+            try
+            {
+                if (!File.Exists(path)) { error = "log missing"; return false; }
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1, FileOptions.None);
+                if (fs.Length < L2LedgerFormat.LogHeaderSize) { error = "log too short"; return false; }
+                byte[] hb = new byte[L2LedgerFormat.LogHeaderSize];
+                fs.ReadExactly(hb, 0, hb.Length);
+                if (!TryParseHeader(hb, out L2LogHeader header)) { error = "log header invalid"; return false; }
+                summary.Header = header;
+                long pos = L2LedgerFormat.LogHeaderSize;
+                long expectedLsn = header.BaseLsn + 1;
+                byte[] fh = new byte[L2LedgerFormat.LogFrameHeaderSize];
+                byte[] payload = new byte[L2LedgerFormat.LogMaxFramePayload];
+                while (pos + L2LedgerFormat.LogFrameHeaderSize <= fs.Length)
+                {
+                    fs.Position = pos;
+                    fs.ReadExactly(fh, 0, fh.Length);
+                    bool atEnd = pos + L2LedgerFormat.LogFrameHeaderSize == fs.Length;
+                    if (BinaryPrimitives.ReadUInt32LittleEndian(fh.AsSpan(0, 4)) != L2LedgerFormat.LogFrameMagic)
+                    {
+                        if (atEnd) break;
+                        error = "log frame magic corrupt (non-tail)";
+                        return false;
+                    }
+                    if (BinaryPrimitives.ReadUInt32LittleEndian(fh.AsSpan(16, 4)) != L2LedgerFormat.Hash32(fh, 0, 16))
+                    {
+                        if (atEnd) break;
+                        error = "log frame header crc corrupt (non-tail)";
+                        return false;
+                    }
+                    int payloadLen = BinaryPrimitives.ReadUInt16LittleEndian(fh.AsSpan(4, 2));
+                    byte kind = fh[6];
+                    long lsn = BinaryPrimitives.ReadInt64LittleEndian(fh.AsSpan(8, 8));
+                    uint payloadCrc = BinaryPrimitives.ReadUInt32LittleEndian(fh.AsSpan(20, 4));
+                    if (payloadLen > L2LedgerFormat.LogMaxFramePayload || kind == 0 || kind > (byte)L2LogFrameKind.SessionStart)
+                    {
+                        error = "log frame header invalid";
+                        return false;
+                    }
+                    if (pos + L2LedgerFormat.LogFrameHeaderSize + payloadLen > fs.Length) break;
+                    if (payloadLen > 0) fs.ReadExactly(payload, 0, payloadLen);
+                    bool frameAtEnd = pos + L2LedgerFormat.LogFrameHeaderSize + payloadLen == fs.Length;
+                    if (L2LedgerFormat.Hash32(payload.AsSpan(0, payloadLen)) != payloadCrc)
+                    {
+                        if (frameAtEnd) break;
+                        error = "log frame payload crc corrupt (non-tail)";
+                        return false;
+                    }
+                    if (lsn != expectedLsn)
+                    {
+                        error = $"log frame lsn gap at {pos}: got {lsn}, expected {expectedLsn}";
+                        return false;
+                    }
+                    var frameKind = (L2LogFrameKind)kind;
+                    int opCount = 0;
+                    if (frameKind == L2LogFrameKind.OpBatch)
+                    {
+                        if (!TryCountOps(payload.AsSpan(0, payloadLen), out opCount))
+                        {
+                            error = "log op batch invalid";
+                            return false;
+                        }
+                    }
+                    else if (frameKind == L2LogFrameKind.CleanCommit)
+                    {
+                        if (payloadLen != 32) { error = "clean commit payload invalid"; return false; }
+                        summary.HasCleanCommit = true;
+                        summary.LastCleanSource = DecodeSource(payload);
+                    }
+                    else if (payloadLen != 0)
+                    {
+                        error = "control frame payload invalid";
+                        return false;
+                    }
+                    summary.FrameCount++;
+                    summary.OpCount += opCount;
+                    summary.LastLsn = lsn;
+                    summary.LastKind = frameKind;
+                    summary.HasLastKind = true;
+                    expectedLsn++;
+                    pos += L2LedgerFormat.LogFrameHeaderSize + payloadLen;
+                }
+                summary.ValidLength = pos;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        /// <summary>与 TryDecodeOps 同一格式和上限，只计数，不分配 Op 列表。</summary>
+        private static bool TryCountOps(ReadOnlySpan<byte> payload, out int count)
+        {
+            count = 0;
+            int p = 0;
+            while (p < payload.Length)
+            {
+                byte code = payload[p++];
+                if (code == 0 || code > (byte)L2LogOp.Discard) return false;
+                if (p + 4 > payload.Length) return false;
+                p += 4;
+                var op = (L2LogOp)code;
+                if (op == L2LogOp.Insert || op == L2LogOp.Update || op == L2LogOp.Invalidate)
+                {
+                    if (p + 8 > payload.Length) return false;
+                    p += 8;
+                }
+                if (op == L2LogOp.Insert || op == L2LogOp.Update)
+                {
+                    if (p + 5 > payload.Length) return false;
+                    p += 5;
+                }
+                else if (op == L2LogOp.RingPush)
+                {
+                    if (p >= payload.Length) return false;
+                    p++;
+                }
+                count++;
+                if (count > L2LedgerFormat.LogMaxOpsPerFrame) return false;
+            }
+            return count > 0;
         }
 
         #endregion

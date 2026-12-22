@@ -91,6 +91,15 @@ namespace FlyDisk
                     continue;
                 }
 
+                if (result.IsIncomplete)
+                {
+                    warned = true;
+                    string incomplete = Locale.T("occupy.gate.incomplete.start", DiskText.Short(disk.DiskNumber),
+                        result.UnreadableHandles, result.UnreadableProcesses);
+                    if (!AskStartContinue(owner, Locale.T("occupy.gate.incomplete.title"), incomplete))
+                        return OccupancyGateResult.Aborted;
+                }
+
                 if (result.Processes.Count == 0) continue;
 
                 warned = true;
@@ -124,7 +133,16 @@ namespace FlyDisk
                     : OccupancyGateResult.Aborted;
             }
 
-            if (result.Processes.Count == 0) return OccupancyGateResult.Passed;
+            if (result.IsIncomplete)
+            {
+                string incomplete = Locale.T("occupy.gate.incomplete.verify", DiskText.Short(disk.DiskNumber),
+                    result.UnreadableHandles, result.UnreadableProcesses);
+                if (!AskVerifyContinue(owner, Locale.T("occupy.gate.incomplete.title"), incomplete))
+                    return OccupancyGateResult.Aborted;
+            }
+
+            if (result.Processes.Count == 0)
+                return result.IsIncomplete ? OccupancyGateResult.Continued : OccupancyGateResult.Passed;
 
             using (var resultForm = new OccupancyResultForm(disk, result, accelerated: false))
             {
@@ -508,7 +526,7 @@ namespace FlyDisk
         /// **不再把每个程序的明细塞进来**——那些在列表与底部框里。
         /// 空结果与出错也如实写出来。
         /// </summary>
-        private static string RenderSummary(PhysicalDiskInfo disk, OccupancyScanResult result, bool accelerated)
+        internal static string RenderSummary(PhysicalDiskInfo disk, OccupancyScanResult result, bool accelerated)
         {
             var sb = new StringBuilder();
             sb.AppendLine(DiskText.Full(disk, accelerating: accelerated));
@@ -529,9 +547,18 @@ namespace FlyDisk
 
             if (result.Processes.Count == 0)
             {
-                sb.AppendLine(Locale.T("occupy.result.none"));
-                sb.AppendLine();
-                sb.AppendLine(Locale.T("occupy.result.noneHint"));
+                if (result.IsIncomplete)
+                {
+                    sb.AppendLine(Locale.T("occupy.result.incomplete", result.UnreadableHandles, result.UnreadableProcesses));
+                    sb.AppendLine();
+                    sb.AppendLine(Locale.T("occupy.result.incompleteHint"));
+                }
+                else
+                {
+                    sb.AppendLine(Locale.T("occupy.result.none"));
+                    sb.AppendLine();
+                    sb.AppendLine(Locale.T("occupy.result.noneHint"));
+                }
                 return sb.ToString();
             }
 
@@ -539,7 +566,9 @@ namespace FlyDisk
             foreach (OccupantInfo occupant in result.Processes) totalHandles += occupant.HandleCount;
 
             sb.AppendLine(Locale.T("occupy.result.summary", result.Processes.Count, totalHandles));
-            if (result.UnreadableHandles > 0 || result.UnreadableProcesses > 0)
+            if (result.IsIncomplete)
+                sb.AppendLine(Locale.T("occupy.result.incomplete", result.UnreadableHandles, result.UnreadableProcesses));
+            else if (result.UnreadableHandles > 0 || result.UnreadableProcesses > 0)
                 sb.AppendLine(Locale.T("occupy.result.unreadable", result.UnreadableHandles, result.UnreadableProcesses));
 
             return sb.ToString();

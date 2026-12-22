@@ -143,6 +143,9 @@ namespace FlyDisk.Engine
         /// <summary>进度上报的最小间隔（毫秒）</summary>
         private const int PROGRESS_INTERVAL_MS = 200;
 
+        /// <summary>FD-034：测试可注入的索引内存预算（字节）；生产不设置，按物理内存的 10%。</summary>
+        internal static long? IndexMemoryBudgetBytesOverrideForTests { get; set; }
+
         #endregion
 
         #region 字段
@@ -174,6 +177,8 @@ namespace FlyDisk.Engine
         /// <summary>最近一次校验认定的不一致块（下标指向上面两个数组，按块号升序）</summary>
         private readonly List<int> _mismatch = new();
         private L2VerifyResult? _lastVerify;
+        /// <summary>FD-034：Open 的取消令牌（LoadIndex 私有签名由既有测试反射调用，保持无参）。</summary>
+        private CancellationToken _openCancellationToken;
 
         private byte[] _srcBuf = Array.Empty<byte>();
         private bool[] _srcOk = Array.Empty<bool>();
@@ -197,9 +202,10 @@ namespace FlyDisk.Engine
         /// 任何前置不通过都抛 <see cref="InvalidOperationException"/>，且**不会**动源盘状态
         /// （账本检查全在脱机之前完成）。
         /// </summary>
-        public void Open()
+        public void Open(CancellationToken ct = default)
         {
             if (_container != null) return;
+            ct.ThrowIfCancellationRequested();
 
             if (_diskNumber < 0)
                 throw new InvalidOperationException(Locale.T("l2v.err.noDiskSelected"));
@@ -226,7 +232,8 @@ namespace FlyDisk.Engine
 
             try
             {
-                OpenLedger();
+                ct.ThrowIfCancellationRequested();
+                OpenLedger(ct);
             }
             catch
             {
@@ -236,8 +243,10 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>只读装载账本（容器头部 + 索引），并校验设备身份与块号范围</summary>
-        private void OpenLedger()
+        private void OpenLedger(CancellationToken ct)
         {
+            ct.ThrowIfCancellationRequested();
+
             // ① 先审盘，而且**全部在脱机之前**：任何一条不过，系统状态一点都没动
             PhysicalDiskInfo info = PhysicalDiskHandle.Probe(_diskNumber);
             // Probe 只读磁盘属性、不扫卷；盘名要带盘符，这里补一次（脱机后卷就没了）
@@ -282,13 +291,18 @@ namespace FlyDisk.Engine
                     Locale.T("l2v.err.containerOwner", DiskText.Full(info)));
             }
 
+            ct.ThrowIfCancellationRequested();
+            _openCancellationToken = ct;
             LoadIndex();
+            ct.ThrowIfCancellationRequested();
             FilterAndSortBlocks();
+            ct.ThrowIfCancellationRequested();
 
             // 账本全部通过 ⇒ 留下"进过校验窗口"的痕迹：把容器头的身份戳换成新的随机值。
             // 于是盘上那份索引的戳立刻与容器不符 ⇒ 除非本次校验跑干净（届时调 ConfirmLedger 把戳写回去），
             // 下次启动一定不会误信这份没验完的账本。
             RotateStamp();
+            ct.ThrowIfCancellationRequested();
 
             // 前置全过才动盘的状态：确保整盘脱机（内容静止），并以**只读**句柄打开
             _device = PhysicalDiskHandle.OpenReadOnly(_diskNumber);
@@ -510,12 +524,28 @@ namespace FlyDisk.Engine
                 throw new InvalidOperationException(Locale.T("l2v.err.targetReadOnly", DiskText.Full(info)));
         }
 
+        internal static long EstimateIndexMemoryBytes(int slotCount) => checked((long)slotCount * 24L);
+
+        /// <summary>FD-034：索引校验装载的内存预算（生产 10% 物理内存；测试可注入）。</summary>
+        internal static void EnsureIndexMemoryBudget(int slotCount)
+        {
+            long verifyBudget = IndexMemoryBudgetBytesOverrideForTests ??
+                (SystemMemory.TryRead(out MemoryStatus mem) ? (long)(mem.TotalPhysicalBytes * SsdCacheService.MemoryBudgetFraction) : 0);
+            long estimated = EstimateIndexMemoryBytes(slotCount);
+            if (verifyBudget > 0 && estimated > verifyBudget)
+            {
+                throw new L2MemoryBudgetException(Locale.T("l2v.err.memoryBudget",
+                    ServiceConstants.FormatBytes(estimated), ServiceConstants.FormatBytes(verifyBudget), slotCount));
+            }
+        }
+
         /// <summary>
         /// 只读装载 index.bin：头部（magic/version/slotCount/身份戳/校验和） + 正文（M 环、ghost）
         /// + 尾部正文校验和。任何不自洽一律抛异常——缓存可以丢，但绝不能拿着半截账本去比对。
         /// </summary>
         private void LoadIndex()
         {
+            CancellationToken ct = _openCancellationToken;
             string indexPath = Path.Combine(_dir, IndexFileName);
             if (!File.Exists(indexPath))
                 throw new InvalidOperationException(Locale.T("l2v.err.noIndex", indexPath));
@@ -568,8 +598,14 @@ namespace FlyDisk.Engine
             if (ghostCount < 0 || ghostCount > (long)slotCount * 4)
                 throw new InvalidOperationException(Locale.T("l2v.err.indexGhost", ghostCount, slotCount * 4));
 
+            // FD-034：先做预算再分配。旧实现是 Dictionary<int,long>（约 40+ B/槽），
+            // 大 L2 在装载校验时可能 OOM；改为按物理槽号直址的 long[]，最高 24 B/槽。
+            EnsureIndexMemoryBudget(_slotCount);
+
             _generation = generation;
-            var map = new Dictionary<int, long>();
+            long[] map = new long[_slotCount];
+            Array.Fill(map, -1L);
+            int mappedCount = 0;
             ulong bodyHash;
             using (var body = new HashingStream(fs))
             {
@@ -577,6 +613,7 @@ namespace FlyDisk.Engine
                 {
                     for (int i = 0; i < mCount; i++)
                     {
+                        if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                         int slot = br.ReadInt32();
                         long block = br.ReadInt64();
                         byte flags = br.ReadByte();
@@ -591,8 +628,10 @@ namespace FlyDisk.Engine
                         }
                         if (block < 0)
                             throw new InvalidOperationException(Locale.T("l2v.err.indexBlockInvalid", block));
-                        if (!map.TryAdd(slot, block))
+                        if (map[slot] != -1L)
                             throw new InvalidOperationException(Locale.T("l2v.err.indexSlotDup", slot));
+                        map[slot] = block;
+                        mappedCount++;
                     }
                     for (int i = 0; i < ghostCount; i++) br.ReadInt64();
                     bodyHash = body.Hash;
@@ -623,6 +662,7 @@ namespace FlyDisk.Engine
                         {
                             foreach (L2LogFrame frame in frames)
                             {
+                                ct.ThrowIfCancellationRequested();
                                 if (frame.Lsn <= parsed.CheckpointLsn) continue;
                                 if (frame.Kind != L2LogFrameKind.OpBatch) continue;
                                 foreach (L2LogOpData op in frame.Ops)
@@ -639,11 +679,16 @@ namespace FlyDisk.Engine
                                             }
                                             if (op.Block < 0)
                                                 throw new InvalidOperationException(Locale.T("l2v.err.indexBlockInvalid", op.Block));
+                                            if (map[op.Slot] == -1L) mappedCount++;
                                             map[op.Slot] = op.Block;
                                             break;
                                         case L2LogOp.Invalidate:
                                         case L2LogOp.Discard:
-                                            if (op.Slot >= 0 && op.Slot < _slotCount) map.Remove(op.Slot);
+                                            if (op.Slot >= 0 && op.Slot < _slotCount && map[op.Slot] != -1L)
+                                            {
+                                                map[op.Slot] = -1L;
+                                                mappedCount--;
+                                            }
                                             break;
                                         default:
                                             break;
@@ -663,17 +708,19 @@ namespace FlyDisk.Engine
                 }
             }
 
-            int count = map.Count;
+            int count = mappedCount;
             _occupied = count;
             long[] blocks = new long[count];
             int[] slots = new int[count];
             int n = 0;
             int maxSlot = -1;
-            foreach (var kv in map)
+            for (int slot = 0; slot < map.Length; slot++)
             {
-                slots[n] = kv.Key;
-                blocks[n] = kv.Value;
-                if (kv.Key > maxSlot) maxSlot = kv.Key;
+                long block = map[slot];
+                if (block == -1L) continue;
+                slots[n] = slot;
+                blocks[n] = block;
+                if (slot > maxSlot) maxSlot = slot;
                 n++;
             }
             if (droppedSlots > 0)
@@ -1318,9 +1365,13 @@ namespace FlyDisk
             {
                 try
                 {
-                    verifier.Open();
+                    verifier.Open(cts.Token);
                     Engine.L2VerifyResult result = verifier.Verify(_onProgress, cts.Token);
                     Post(() => OnVerified(result));
+                }
+                catch (OperationCanceledException)
+                {
+                    Post(() => OnOpenCancelled());
                 }
                 catch (Exception ex)
                 {
@@ -1365,6 +1416,8 @@ namespace FlyDisk
         private void OnVerified(Engine.L2VerifyResult result)
         {
             _busy = false;
+            _bar.Loading = false;
+            _bar.Value = result.PlannedBlocks == 0 ? 1f : _bar.Value;
             _verify = result;
 
             string text = DescribeVerify(result);
@@ -1384,6 +1437,8 @@ namespace FlyDisk
         private void OnRepaired(Engine.L2RepairResult result)
         {
             _busy = false;
+            _bar.Loading = false;
+            _bar.Value = result.Cancelled ? _bar.Value : 1f;
             bool countsOk = _verify is { ReadFailedBlocks: 0, DuplicateBlocks: 0, OutOfRangeBlocks: 0 };
             _repairedCleanly = countsOk && !result.Cancelled && result.WriteFailedBlocks == 0 &&
                                result.ReadFailedBlocks == 0 && _verify != null &&
@@ -1401,6 +1456,20 @@ namespace FlyDisk
                              $"写入失败 {result.WriteFailedBlocks:N0}）· 用时 {FormatDuration(result.ElapsedMs)}";
             Engine.LogService.DebugFile(summary);
 
+            UpdateButtons();
+            if (_closeWhenDone) Close();
+        }
+
+        private void OnOpenCancelled()
+        {
+            // FD-034：取消发生在抢锁/装载参数校验（Open）阶段。
+            _busy = false;
+            _verify = null;
+            _bar.Loading = false;
+            _bar.Value = 0f;
+            _lblCount.Text = Locale.T("l2v.openCancelled");
+            _verifier?.Dispose();
+            _verifier = null;
             UpdateButtons();
             if (_closeWhenDone) Close();
         }
@@ -1460,7 +1529,13 @@ namespace FlyDisk
         private void RenderProgress(Engine.L2VerifyProgress progress)
         {
             if (IsDisposed) return;
-            if (progress.Total <= 0) return;
+            if (progress.Total <= 0)
+            {
+                // FD-034：空账本也要结束跑马灯，否则结果已出仍永远 Loading。
+                _bar.Loading = false;
+                _bar.Value = 1f;
+                return;
+            }
 
             _bar.Loading = false;
             _bar.Value = Math.Clamp((float)progress.Processed / progress.Total, 0f, 1f);

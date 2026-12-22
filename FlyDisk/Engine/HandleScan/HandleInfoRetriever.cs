@@ -58,6 +58,10 @@ namespace FlyDisk.Engine.HandleScan
         public int ScannedProcesses;
         public bool Cancelled;
         public string? Error;
+
+        /// <summary>FD-034：扫描未覆盖的部分（无权进程/无法读取句柄）必须按“扫描不完整”，不能当作无占用。</summary>
+        public bool IsIncomplete => string.IsNullOrEmpty(Error) && !Cancelled &&
+                                    (UnreadableProcesses > 0 || UnreadableHandles > 0);
     }
 
     /// <summary>
