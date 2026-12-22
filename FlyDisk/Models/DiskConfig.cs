@@ -15,8 +15,6 @@
 // You should have received a copy of the GNU General Public License
 // along with FlyDisk.  If not, see <https://www.gnu.org/licenses/>.
 
-using FlyDisk.Theming;
-
 namespace FlyDisk.Models
 {
     /// <summary>写回日志的处理指令（启动前预检由用户选择；W8.2-1 fail-closed）。</summary>
@@ -193,7 +191,8 @@ namespace FlyDisk.Models
         /// 外观模式：`system`（跟随系统，默认）/ `light`（浅色）/ `dark`（深色）。
         /// 启动时读取；设置页修改后立即生效并写回。旧配置没有这个字段 ⇒ system。
         /// </summary>
-        public string ThemeMode { get; set; } = ThemeManager.ThemeModeSystem;
+        // 与 UI 层 ThemeManager.ThemeModeSystem 同值；Models 不依赖 WinForms/Theming，EngineHost 可独立编译。
+        public string ThemeMode { get; set; } = "system";
 
         /// <summary>
         /// 停止加速成功后是否**对所有盘**自动联机（需求 2，默认关）。

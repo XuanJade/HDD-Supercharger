@@ -1028,6 +1028,7 @@
   "engine.l2.memoryBudget": "L2 索引预计占用 {0}，超过物理内存 10% 预算 {1}（{2} 槽）。请把「L2 管理」里的块大小调大或降低 L2 上限后再启动。",
   "engine.l2.aclFailed": "L2 缓存目录 {0} 的访问控制无法收紧为仅 Administrators/SYSTEM（{1}）。该目录必须是 NTFS；请修正权限或更换缓存卷后再启动。",
   "engine.l2.probeFailed": "探测 L2 状态失败（{0}）：{1}",
+  "engine.host.missingExecutable": "找不到引擎宿主程序 {0}：拒绝启动，不会静默退回界面进程内引擎。请重新安装/解压完整的 FlyDisk 发布包（需同时包含 FlyDisk.EngineHost.exe 与 FlyDisk.EngineCore.dll）。",
 
   "engine.stop.pending": "正在等待硬盘读写结束，请稍候。",
   "main.msg.l2UnusedLedger": "{0} 在缓存目录里留有一份 L2 账本，但本次没有启用 L2 加速。\r\n\r\n继续加速：这份账本会被标记失效——加速期间盘上的写入会让它与盘不一致，下次启用 L2 时需要先校验（或清空重建）。\r\n中止启动：账本保持原样，本次不加速。\r\n\r\n请选择其中一项。",

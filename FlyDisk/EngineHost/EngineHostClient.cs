@@ -15,6 +15,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using FlyDisk.Engine;
 using FlyDisk.Models;
+using FlyDisk.Localization;
 
 namespace FlyDisk.EngineIpc
 {
@@ -59,7 +60,6 @@ namespace FlyDisk.EngineIpc
         private static readonly SemaphoreSlim ConnectLock = new(1, 1);
         private static readonly ConcurrentDictionary<string, RemoteEngineSession> Proxies = new(StringComparer.Ordinal);
         private static EngineHostConnection? _connection;
-        private static bool _loggedMissingHost;
         private const int SessionProbeConnectTimeoutMs = 200;
         private const int SessionProbeListTimeoutMs = 1500;
 
@@ -106,29 +106,20 @@ namespace FlyDisk.EngineIpc
         public static bool IsLocalEngineForced
             => string.Equals(Environment.GetEnvironmentVariable(EngineHostProtocol.LocalEngineEnvVar), "1", StringComparison.Ordinal);
 
-        /// <summary>是否走独立 EngineHost 进程；找不到宿主可执行文件时回退到同进程 TargetService（旧环境可用）。</summary>
-        public static bool UseHost
-        {
-            get
-            {
-                if (IsLocalEngineForced) return false;
-                string path = ResolveHostExecutablePath();
-                if (File.Exists(path)) return true;
-                if (!_loggedMissingHost)
-                {
-                    _loggedMissingHost = true;
-                    LogService.DebugFile($"引擎宿主未找到（{path}），回退为同进程引擎。");
-                }
-                return false;
-            }
-        }
+        /// <summary>是否走独立 EngineHost 进程。只有显式 FLYDISK_LOCAL_ENGINE=1 才允许同进程引擎。</summary>
+        public static bool UseHost => !IsLocalEngineForced && File.Exists(ResolveHostExecutablePath());
 
-        /// <summary>创建会话句柄：默认返回跨进程远程代理；宿主不可用时回退本地 TargetService。</summary>
+        /// <summary>
+        /// FD-035：创建会话句柄。显式 FLYDISK_LOCAL_ENGINE=1 才回退同进程；
+        /// 发布包缺失宿主时必须抛出清晰错误，不能静默降级为 UI 进程内引擎。
+        /// </summary>
         public static IEngineSession CreateSession(DiskConfig config, PhysicalDiskInfo? disk)
         {
-            if (UseHost)
-                return new RemoteEngineSession(config, disk);
-            return new TargetService(config);
+            if (IsLocalEngineForced) return new TargetService(config);
+            string exe = ResolveHostExecutablePath();
+            if (!File.Exists(exe))
+                throw new EngineHostException(Locale.T("engine.host.missingExecutable", exe), "HostMissing");
+            return new RemoteEngineSession(config, disk);
         }
 
         internal static void RegisterProxy(string sessionId, RemoteEngineSession proxy)

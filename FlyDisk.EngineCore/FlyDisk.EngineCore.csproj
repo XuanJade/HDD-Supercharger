@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- FD-035：EngineHost 的最小无 WinForms 依赖核心。
+       源码仍只维护一份（链接编译），主 UI 工程保持不变；EngineHost 不再引用 FlyDisk.exe 主程序。 -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FlyDisk.EngineCore</AssemblyName>
+    <RootNamespace>FlyDisk</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\FlyDisk\Engine\**\*.cs" Link="Engine\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\FlyDisk\EngineHost\**\*.cs" Link="EngineHost\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\FlyDisk\Models\**\*.cs" Link="Models\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\FlyDisk\Localization\Locale.cs" Link="Localization\Locale.cs" />
+    <EmbeddedResource Include="..\FlyDisk\Localization\zh-CN.json" LogicalName="FlyDisk.zh-CN.json" />
+    <EmbeddedResource Include="..\FlyDisk\Localization\en-US.json" LogicalName="FlyDisk.en-US.json" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FlyDisk.ISCSI\FlyDisk.ISCSI.csproj" />
+    <PackageReference Include="DiskAccessLibrary.Win32" Version="1.6.3" />
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.12" />
+  </ItemGroup>
+</Project>

@@ -1028,6 +1028,7 @@
   "engine.l2.memoryBudget": "L2 indexes would use about {0}, above the 10% physical-memory budget {1} ({2} slots). Increase the block size or lower the L2 limit in L2 Management, then start again.",
   "engine.l2.aclFailed": "The access control on the L2 cache directory {0} could not be restricted to Administrators/SYSTEM only ({1}). The directory must be on NTFS; fix its permissions or choose another cache volume before starting.",
   "engine.l2.probeFailed": "Failed to probe the L2 state ({0}): {1}",
+  "engine.host.missingExecutable": "The engine host executable {0} was not found: startup is refused instead of silently falling back to an in-process engine. Reinstall or extract the complete FlyDisk package (it must include FlyDisk.EngineHost.exe and FlyDisk.EngineCore.dll).",
 
   "engine.stop.pending": "Waiting for disk I/O to finish. Please wait.",
   "main.msg.l2UnusedLedger": "{0} still has an L2 ledger in the cache folder, but L2 caching is disabled for this run.\r\n\r\nContinue accelerating: the ledger will be marked invalid — writes during acceleration make it inconsistent with the disk, so the next L2-accelerated run on this disk will require verification (or a rebuild) first.\r\nAbort: keep the ledger as is and do not accelerate this time.\r\n\r\nPlease choose one.",
