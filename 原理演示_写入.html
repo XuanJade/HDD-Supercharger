@@ -302,8 +302,8 @@
 
     <div class="mode-tabs" role="tablist" aria-label="写入模式">
         <button class="mode-tab active" type="button" data-mode="safe">安全模式</button>
-        <button class="mode-tab" type="button" data-mode="speed">极速模式</button>
-        <button class="mode-tab" type="button" data-mode="protected">极速 · 断电保护</button>
+        <button class="mode-tab" type="button" data-mode="speed">极限模式</button>
+        <button class="mode-tab" type="button" data-mode="protected">高速模式</button>
     </div>
 
     <p class="mode-desc" id="modeDesc"></p>
@@ -358,19 +358,19 @@
                 </thead>
                 <tbody>
                     <tr><td>安全</td><td>重要资料、日常</td><td>写多少慢多少</td></tr>
-                    <tr><td>极速</td><td>游戏、缓存、可重下</td><td>窗口内写可能丢</td></tr>
-                    <tr><td>极速·保护</td><td>想快又怕断电</td><td>需 L2，写日志有成本</td></tr>
+                    <tr><td>极限</td><td>游戏、缓存、可重下</td><td>窗口内写可能丢</td></tr>
+                    <tr><td>高速模式</td><td>想快又怕断电</td><td>需 L2，写日志有成本</td></tr>
                 </tbody>
             </table>
         </section>
     </div>
 
     <p class="note">
-        说明：本页是简化示意，动画里的“2 秒窗口”在演示中缩短了。<strong>安全</strong>档的写直接到源盘；<strong>极速</strong>档把写先放进内存缓冲、默认 2 秒后按 LBA 合并落盘，<strong>极速·断电保护</strong>档则在确认前把写追加到 L2 的
+        说明：本页是简化示意，动画里的“2 秒窗口”在演示中缩短了。<strong>安全</strong>档的写直接到源盘；<strong>极限</strong>档把写先放进内存缓冲、默认 2 秒后按 LBA 合并落盘，<strong>高速模式</strong>档则在确认前把写追加到 L2 的
         <code>wb.journal</code> 并 fsync，下次启动时非空日志一律走强警告三选（重放 / 忽略 / 先终止）。<strong>组提交（W8.3）已实现</strong>：写队列成组（最多 64 条 / 2 MiB）整组 fsync 后一次确认（单条写回退原路径，FUA 边界保持严格）。
     </p>
     <p class="note">
-        想动手试？先读 <a href="docs/教程_5分钟上手.md">5 分钟上手教程</a>；要选模式，记住：<strong>最稳选安全，最快选极速，既要快又怕丢写先配 L2 再选极速·断电保护</strong>。
+        想动手试？先读 <a href="docs/教程_5分钟上手.md">5 分钟上手教程</a>；要选模式，记住：<strong>最稳选安全，最快选极限，既要快又怕丢写先配 L2 再选高速模式</strong>。
     </p>
 
     <footer>
@@ -395,8 +395,8 @@
             journal: '关闭'
         },
         speed: {
-            title: '极速模式',
-            desc: '<strong>极速模式</strong>：RAM 写回。数据先放进内存缓冲，立刻告诉系统“写成功”；默认 2 秒后按 LBA 合并写回机械盘。',
+            title: '极限模式',
+            desc: '<strong>极限模式</strong>：RAM 写回。数据先放进内存缓冲，立刻告诉系统“写成功”；默认 2 秒后按 LBA 合并写回机械盘。',
             ack: '进入内存缓冲后立即',
             risk: '窗口内已确认的写会丢失',
             l2: '不需要',
@@ -406,8 +406,8 @@
             journal: '关闭'
         },
         protected: {
-            title: '极速 · 断电保护',
-            desc: '<strong>极速 · 断电保护</strong>：写先追加到 L2 上的 <code>wb.journal</code> 并 fsync，再确认“写成功”；2 秒后合并落盘，成功后截断日志。断电重启时按日志重放。',
+            title: '高速模式',
+            desc: '<strong>高速模式</strong>：写先追加到 L2 上的 <code>wb.journal</code> 并 fsync，再确认“写成功”；2 秒后合并落盘，成功后截断日志。断电重启时按日志重放。',
             ack: '写回日志 fsync 之后',
             risk: '日志可重放（仍需正确恢复）',
             l2: '必须给该盘启用 L2',
