@@ -40,6 +40,8 @@ The same PC and the same HDD, CrystalDiskMark 9.0.3 x64, 128 MiB test file, befo
 | RND4K Q1T1 write | 2.42 | **45.93** | **19.0×** |
 
 > These are **cache-hit microbenchmark** numbers. A 128 MiB test file is small enough for the Windows file cache and FlyDisk's L1/L2 cache to dominate reads. Real-world gains depend on your working set, cache size and hit rate. Sequential writes cannot exceed the raw HDD bandwidth — the small drop above is the honest example. These are measurements from this project, not a promise for every machine.
+>
+> **Benchmark context update (2026-12-25)**: the table above is historical data from 2026-12-16, before FD-015. At that time the RAM write-back dirty cap allowed up to 2 GiB, so the 128 MiB test file could be absorbed by the large buffer. Since 2026-12-21 the default "Auto" dirty cap is derived from the 60 s drain budget (about 31.6 MiB at 4K on this machine), so sustained write benchmark figures are materially lower than the table. In Mode Management each disk's "Write cap…" button can now explicitly select a custom 24–2048 MiB limit (Auto remains recommended; larger limits mean a larger power-loss/hard-kill loss window and longer stop drain — see the help document). Keep the table as historical context only; it does not represent the current safe default.
 
 ---
 
