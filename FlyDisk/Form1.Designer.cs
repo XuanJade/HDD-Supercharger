@@ -365,7 +365,7 @@ namespace FlyDisk
             statusPanel.Dock = DockStyle.Bottom;
             statusPanel.Name = "statusPanel";
             statusPanel.Padding = new Padding(22, 0, 22, 0);
-            statusPanel.Size = new Size(1180, 44);
+            statusPanel.Size = new Size(1180, 50);
             statusPanel.TabIndex = 3;
             statusPanel.Tag = "ui:chrome";
             statusPanel.Controls.Add(lblTargetStatus);
@@ -378,7 +378,7 @@ namespace FlyDisk
             lblTargetStatus.Font = new Font("Consolas", 9.5F, FontStyle.Regular, GraphicsUnit.Point, 134);
             lblTargetStatus.Location = new Point(22, 0);
             lblTargetStatus.Name = "lblTargetStatus";
-            lblTargetStatus.Size = new Size(820, 44);
+            lblTargetStatus.Size = new Size(820, 50);
             lblTargetStatus.TabIndex = 0;
             lblTargetStatus.Tag = "ui:mono";
             lblTargetStatus.Text = "iSCSI 未监听";
@@ -389,13 +389,15 @@ namespace FlyDisk
             lblModeStatus.AutoSize = false;
             lblModeStatus.Dock = DockStyle.Right;
             lblModeStatus.Font = new Font("Consolas", 9.5F, FontStyle.Regular, GraphicsUnit.Point, 134);
-            lblModeStatus.Location = new Point(842, 0);
+            lblModeStatus.Location = new Point(738, 0);
             lblModeStatus.Name = "lblModeStatus";
-            lblModeStatus.Size = new Size(316, 44);
+            lblModeStatus.Size = new Size(420, 50);
             lblModeStatus.TabIndex = 1;
             lblModeStatus.Tag = "ui:mono";
             lblModeStatus.Text = "未加速";
             lblModeStatus.TextAlign = ContentAlignment.MiddleRight;
+            lblModeStatus.TextMultiLine = true;
+            lblModeStatus.AutoEllipsis = false;
             // 
             // Form1
             // 

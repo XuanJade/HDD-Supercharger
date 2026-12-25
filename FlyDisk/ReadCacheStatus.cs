@@ -34,5 +34,25 @@ namespace FlyDisk
             if (keys.Count == 1) return Locale.T(keys[0]);
             return string.Join(" / ", keys.Select(Locale.T));
         }
+
+        /// <summary>
+        /// 2026-12-25：右下角状态栏的紧凑读缓存标签（如 L1+L2 / L1 only / 直通）。
+        /// 长文案（"readcache.*"）仍给检查器/提示等有足够空间的地方用；这里在 1 行内说清。
+        /// </summary>
+        internal static string DescribeConfigurationsShort(IEnumerable<(bool L1, bool L2)> configs)
+        {
+            List<string> keys = configs.Select(c => Key(c.L1, c.L2)).Distinct().ToList();
+            if (keys.Count == 0) return Locale.T("readcache.short.unknown");
+            return string.Join("/", keys.Select(k => Locale.T(ShortKey(k))));
+        }
+
+        private static string ShortKey(string key) => key switch
+        {
+            "readcache.both" => "readcache.short.both",
+            "readcache.l1" => "readcache.short.l1",
+            "readcache.l2" => "readcache.short.l2",
+            "readcache.none" => "readcache.short.none",
+            _ => "readcache.short.unknown",
+        };
     }
 }

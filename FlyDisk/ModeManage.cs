@@ -36,6 +36,15 @@ namespace FlyDisk
         /// <summary>行最小宽度：列布局见 <see cref="BuildRow"/>（三档下拉比原来的两档宽）</summary>
         private const int RowWidthMin = 800;
 
+        /// <summary>
+        /// 三档下拉的显示顺序（2026-12-25 用户要求）：安全 → 高速 → 极限。
+        /// 不能把 ModeTier 的数值直接当 SelectedIndex：枚举值服务于内部旧配置语义，不是展示顺序。
+        /// </summary>
+        private static readonly ModeTier[] TierDisplayOrder =
+        {
+            ModeTier.Safe, ModeTier.SpeedProtected, ModeTier.Speed
+        };
+
         private readonly DiskConfig _config;
         private readonly List<ModeRow> _modeRows = new();
         private readonly List<PhysicalDiskInfo> _disks = new();
@@ -75,8 +84,10 @@ namespace FlyDisk
             public AntdUI.Panel Container = new();
             public AntdUI.Label Disk = new();
             public AntdUI.Label IdentityLabel = new();
-            /// <summary>三档下拉：安全 / 极限 / 高速。</summary>
+            /// <summary>三档下拉：安全 / 高速 / 极限（见 <see cref="TierDisplayOrder"/>）。</summary>
             public AntdUI.Select Tier = new();
+            /// <summary>最近一次有效档位。试图选不能用的高速时回退到它（不改成极限）。</summary>
+            public ModeTier ValidTier = ModeTier.Safe;
             public AntdUI.InputNumber Window = new();
             /// <summary>极限模式 RAM 写回脏上限（MiB）；0=自动，正数=自定义请求值。</summary>
             public int DirtyLimitMiB;
@@ -186,10 +197,10 @@ namespace FlyDisk
             _header.Size = new Size(836, 24);
             _header.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             ConfigureHeader(_hdrDisk, 14, 160);
-            ConfigureHeader(_hdrIdentity, 182, 168);
-            ConfigureHeader(_hdrMode, 360, 182);
-            ConfigureHeader(_hdrWindow, 550, 100);
-            ConfigureHeader(_hdrStatus, 650, 200);
+            ConfigureHeader(_hdrIdentity, 182, 125);
+            ConfigureHeader(_hdrMode, 315, 180);
+            ConfigureHeader(_hdrWindow, 503, 88);
+            ConfigureHeader(_hdrStatus, 600, 200);
             _header.Controls.AddRange(new Control[]
             {
                 _hdrDisk, _hdrIdentity, _hdrMode, _hdrWindow, _hdrStatus
@@ -253,7 +264,7 @@ namespace FlyDisk
             row.IdentityLabel = new AntdUI.Label
             {
                 Location = new Point(182, 16),
-                Size = new Size(170, 24),
+                Size = new Size(125, 24),
                 TextAlign = ContentAlignment.MiddleLeft,
                 AutoEllipsis = true,
                 Tag = "ui:secondary",
@@ -262,18 +273,21 @@ namespace FlyDisk
             // 三选一档位（需求 7）：把原来「模式 + 掉电保护勾选框」两个正交控件合成一个下拉
             row.Tier = new AntdUI.Select
             {
-                Location = new Point(360, 12),
-                Size = new Size(182, 32),
+                Location = new Point(315, 12),
+                Size = new Size(180, 32),
                 Radius = 8,
             };
-            FillTierItems(row.Tier);
+            FillTierItems(row.Tier, row.HasL2);
             ModeTier currentTier = row.Existing?.ResolveTier() ?? ModeTier.Safe;
-            row.Tier.SelectedIndex = (int)currentTier;
+            // 旧配置可能是「高速 + 之后 L2 被停用」：沿用既有规则按极限打开，但不把选择改成别的档。
+            if (currentTier == ModeTier.SpeedProtected && !row.HasL2) currentTier = ModeTier.Speed;
+            row.ValidTier = currentTier;
+            row.Tier.SelectedIndex = DisplayIndexOf(currentTier);
 
             row.Window = new AntdUI.InputNumber
             {
-                Location = new Point(550, 12),
-                Size = new Size(90, 32),
+                Location = new Point(503, 12),
+                Size = new Size(88, 32),
                 Minimum = CachePolicy.MinDeferredWindowMs,
                 Maximum = CachePolicy.MaxDeferredWindowMs,
                 Increment = 100,
@@ -282,15 +296,16 @@ namespace FlyDisk
             };
             row.Status = new AntdUI.Label
             {
-                Location = new Point(650, 16),
-                Size = new Size(200, 24),
+                Location = new Point(600, 5),
+                Size = new Size(200, 44),
                 TextAlign = ContentAlignment.MiddleLeft,
-                AutoEllipsis = true,
+                AutoEllipsis = false,
+                TextMultiLine = true,
                 Tag = "ui:secondary",
             };
 
             ApplyRowState(row);
-            row.Tier.SelectedIndexChanged += (s, e) => ApplyRowState(row);
+            row.Tier.SelectedIndexChanged += (s, e) => OnTierSelectionChanged(row);
 
             row.Container.Controls.AddRange(new Control[]
             {
@@ -305,14 +320,7 @@ namespace FlyDisk
 
         private void ApplyRowState(ModeRow row)
         {
-            ModeTier tier = (ModeTier)Math.Max(0, row.Tier.SelectedIndex);
-
-            // 「高速模式」必须该盘有可用 L2：没有就退回「极限模式」并在状态列说明原因（不静默改值）
-            if (DiskModeConfig.RequiresL2(tier) && !row.HasL2)
-            {
-                tier = ModeTier.Speed;
-                row.Tier.SelectedIndex = (int)tier;
-            }
+            ModeTier tier = TierAtDisplayIndex(row.Tier.SelectedIndex);
 
             row.Window.Enabled = tier != ModeTier.Safe;
 
@@ -348,27 +356,75 @@ namespace FlyDisk
             UpdateExtremeAdvancedVisibility();
         }
 
+        /// <summary>
+        /// 下拉选项变更：没有可用 L2 的盘不能选高速（选项已置灰并带原因）。
+        /// 键盘/程序化仍可能把索引改到该项——恢复上一个有效档位，绝不偷换成极限模式。
+        /// </summary>
+        private void OnTierSelectionChanged(ModeRow row)
+        {
+            if (_restoringTierSelection) return;
+            ModeTier requested = TierAtDisplayIndex(row.Tier.SelectedIndex);
+            if (requested == ModeTier.SpeedProtected && !row.HasL2)
+            {
+                _restoringTierSelection = true;
+                try
+                {
+                    row.Tier.SelectedIndex = DisplayIndexOf(row.ValidTier);
+                }
+                finally
+                {
+                    _restoringTierSelection = false;
+                }
+                ApplyRowState(row);
+                return;
+            }
+            row.ValidTier = requested;
+            ApplyRowState(row);
+        }
+
+        private bool _restoringTierSelection;
+
         /// <summary>只要有任意一行选中极限模式，就在底部「模式说明…」旁显示「极限模式高级设置…」。</summary>
         private void UpdateExtremeAdvancedVisibility()
         {
             bool anyExtreme = false;
             foreach (ModeRow row in _modeRows)
             {
-                if ((ModeTier)Math.Max(0, row.Tier.SelectedIndex) == ModeTier.Speed) { anyExtreme = true; break; }
+                if (TierAtDisplayIndex(row.Tier.SelectedIndex) == ModeTier.Speed) { anyExtreme = true; break; }
             }
             _extremeAdvanced.Visible = anyExtreme;
         }
 
         /// <summary>三档下拉的选项（语言切换后要重建）</summary>
-        private static void FillTierItems(AntdUI.Select combo)
+        private static void FillTierItems(AntdUI.Select combo, bool hasL2)
         {
             combo.Items.Clear();
-            combo.Items.Add(Locale.T("mode.tier.safe"));
-            combo.Items.Add(Locale.T("mode.tier.speed"));
-            combo.Items.Add(Locale.T("mode.tier.speedProtected"));
+            foreach (ModeTier tier in TierDisplayOrder)
+            {
+                bool blocked = tier == ModeTier.SpeedProtected && !hasL2;
+                var item = new AntdUI.SelectItem(Locale.T(TierLocaleKey(tier)), null!)
+                {
+                    Enable = !blocked,
+                };
+                if (blocked) item.SubText = Locale.T("mode.tier.protectedNeedsL2");
+                combo.Items.Add(item);
+            }
             // AntdUI.Select 重建 Items 后须先清空再重选，否则界面上仍显示旧语言的已选文本。
             combo.SelectedIndex = -1;
         }
+
+        private static string TierLocaleKey(ModeTier tier) => tier switch
+        {
+            ModeTier.SpeedProtected => "mode.tier.speedProtected",
+            ModeTier.Speed => "mode.tier.speed",
+            _ => "mode.tier.safe",
+        };
+
+        private static int DisplayIndexOf(ModeTier tier)
+            => Math.Max(0, Array.IndexOf(TierDisplayOrder, tier));
+
+        private static ModeTier TierAtDisplayIndex(int index)
+            => index >= 0 && index < TierDisplayOrder.Length ? TierDisplayOrder[index] : ModeTier.Safe;
 
         private int RowWidth => Math.Max(RowWidthMin, _rowsPanel.ClientSize.Width - 4);
 
@@ -378,10 +434,10 @@ namespace FlyDisk
             foreach (ModeRow row in _modeRows)
             {
                 row.Container.Width = width;
-                // 状态列吃掉多出来的宽度；其余列保持可读的最小宽度。
-                int statusWidth = Math.Max(180, width - 660);
-                row.Status.Width = statusWidth;
-                _hdrStatus.Width = statusWidth;
+                // 状态列吃到行尾。起点必须取缩放后的真实 Left，不能再用 660 这类设计坐标去减实际像素宽：
+                // 125% 缩放下那样会算出比真实剩余宽度大一截的 Width，文字显示在容器外被裁。
+                row.Status.Width = Math.Max(0, width - row.Status.Left);
+                _hdrStatus.Width = Math.Max(0, width - _hdrStatus.Left);
             }
         }
 
@@ -407,7 +463,7 @@ namespace FlyDisk
 
         private void EditDirtyLimit(ModeRow row)
         {
-            ModeTier tier = (ModeTier)Math.Max(0, row.Tier.SelectedIndex);
+            ModeTier tier = TierAtDisplayIndex(row.Tier.SelectedIndex);
             if (tier != ModeTier.Speed) return;
             using var dialog = new WriteBackLimitForm(
                 _config, row.DiskText, row.Identity,
@@ -425,7 +481,7 @@ namespace FlyDisk
             var extremes = new List<ModeRow>();
             foreach (ModeRow row in _modeRows)
             {
-                if ((ModeTier)Math.Max(0, row.Tier.SelectedIndex) == ModeTier.Speed) extremes.Add(row);
+                if (TierAtDisplayIndex(row.Tier.SelectedIndex) == ModeTier.Speed) extremes.Add(row);
             }
             if (extremes.Count == 0) return;
             if (extremes.Count == 1) { EditDirtyLimit(extremes[0]); return; }
@@ -456,7 +512,7 @@ namespace FlyDisk
             var items = new List<string>();
             foreach (ModeRow row in _modeRows)
             {
-                if ((ModeTier)Math.Max(0, row.Tier.SelectedIndex) != ModeTier.Speed) continue;
+                if (TierAtDisplayIndex(row.Tier.SelectedIndex) != ModeTier.Speed) continue;
                 (long effective, long autoCap, double seconds) = ResolveRowDirtyPlan(row, row.DirtyLimitMiB);
                 bool aboveAuto = effective > autoCap;
                 if (!aboveAuto && !row.NoWaitFlush) continue;
@@ -536,7 +592,7 @@ namespace FlyDisk
             foreach (ModeRow row in _modeRows)
             {
                 // 「高速模式」只对启用 L2 的盘可选，其余保持「极限模式」
-                row.Tier.SelectedIndex = (int)(DiskModeConfig.RequiresL2(tier) && !row.HasL2 ? ModeTier.Speed : tier);
+                row.Tier.SelectedIndex = DisplayIndexOf(DiskModeConfig.RequiresL2(tier) && !row.HasL2 ? ModeTier.Speed : tier);
             }
         }
 
@@ -567,7 +623,7 @@ namespace FlyDisk
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (ModeRow row in _modeRows)
             {
-                ModeTier tier = (ModeTier)Math.Max(0, row.Tier.SelectedIndex);
+                ModeTier tier = TierAtDisplayIndex(row.Tier.SelectedIndex);
                 if (tier == ModeTier.Safe) continue;   // 安全 = 不写条目（默认就是安全）
                 if (!seen.Add(row.Identity)) continue;
 
@@ -581,7 +637,7 @@ namespace FlyDisk
                     ExtremeNoWaitFlush = extreme ? row.NoWaitFlush : false,
                     PreheatEnabled = row.Existing?.PreheatEnabled ?? true,
                 };
-                // 没有 L2 的盘不允许写「高速模式」（下拉已在 ApplyRowState 里挡住，这里再兜一次）
+                // 没有 L2 的盘不允许写「高速模式」（下拉项已置灰，OnTierSelectionChanged 也会回退，这里再兜一次）
                 entry.ApplyTier(tier == ModeTier.SpeedProtected && row.HasL2 ? ModeTier.SpeedProtected : ModeTier.Speed);
                 result.Add(entry);
             }
@@ -621,9 +677,17 @@ namespace FlyDisk
 
             foreach (ModeRow row in _modeRows)
             {
-                int selected = row.Tier.SelectedIndex;
-                FillTierItems(row.Tier);
-                row.Tier.SelectedIndex = selected < 0 ? 0 : selected;
+                // 重建下拉 Items 会把 SelectedIndex 清到 -1；期间不能让 Changed 事件把有效档位当作“安全”。
+                _restoringTierSelection = true;
+                try
+                {
+                    FillTierItems(row.Tier, row.HasL2);
+                    row.Tier.SelectedIndex = DisplayIndexOf(row.ValidTier);
+                }
+                finally
+                {
+                    _restoringTierSelection = false;
+                }
                 // DiskText 里含「磁盘 / 脱机」等本地化文案，是建行时算好的；切语言必须重算并回写控件。
                 row.DiskText = row.DiskInfo != null ? DiskText.Full(row.DiskInfo) : Locale.T("mode.offline");
                 row.Disk.Text = row.DiskText;

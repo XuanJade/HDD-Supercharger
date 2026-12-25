@@ -3731,31 +3731,58 @@ namespace FlyDisk
             // 没有任何活动会话时必须停在这里：_lastStats 是停止前的最后一份快照，
             // 再往后拼 Preheat/待写回 会把已不存在的状态挂在「未加速」后面（§27 观察）。
             if (safe + speed + speedProtected == 0) return Locale.T("mode.status.none");
-            string text = Locale.T("mode.status.running3", safe, speed, speedProtected);
-            // FD-014：状态栏始终带出每盘实际读缓存状态；多盘混合时分别列出，不让写模式掩盖“无读缓存”。
             var readConfigs = _sessions.Select(s => (s.Config.EnableMemoryCache, s.Config.EnableSsdCache)).ToList();
-            text += Locale.T("mode.status.readCache", ReadCacheStatus.DescribeConfigurations(readConfigs));
+            return ComposeModeStatusText(safe, speed, speedProtected, readConfigs, _lastStats);
+        }
 
-            CacheStats? stats = _lastStats;
+        /// <summary>
+        /// 2026-12-25：右下角状态改成至多两行——
+        /// 第一行：只列正在使用的档位（按下拉顺序：安全、高速、极限）+ 紧凑读缓存状态；两种以上档位同时在用时合并成「混合 N 盘」；
+        /// 第二行：有写回时只放写回（待写回块数，正常时约多少秒，超预算时改报超预算），没有写回且正在预热才放预热。
+        /// 状态栏只有 44 逻辑像素高：原来在单行后面一直拼「预计排空 / 超预算」会变第三行被裁掉。
+        /// </summary>
+        internal static string ComposeModeStatusText(int safe, int speed, int speedProtected,
+            IReadOnlyList<(bool L1, bool L2)> readConfigs, CacheStats? stats)
+        {
+            if (safe + speed + speedProtected == 0) return Locale.T("mode.status.none");
+            // 计数顺序与下拉一致：安全 → 高速 → 极限；调用方参数仍是内部语义 (speed, speedProtected)。
+            // 不再把三个 0 也写出来；两种以上档位同时有会话时数字文本会挤爆 420 的右侧宽度，改报「混合 N 盘」。
+            var modeParts = new List<string>(3);
+            if (safe > 0) modeParts.Add(Locale.T("mode.status.count.safe", safe));
+            if (speedProtected > 0) modeParts.Add(Locale.T("mode.status.count.highSpeed", speedProtected));
+            if (speed > 0) modeParts.Add(Locale.T("mode.status.count.extreme", speed));
+            string text = modeParts.Count >= 2
+                ? Locale.T("mode.status.mixed", safe + speed + speedProtected)
+                : string.Join(" · ", modeParts);
+            // FD-014：状态栏始终带出每盘实际读缓存状态；多盘混合时列出紧凑短标签，不让写模式掩盖“无读缓存”。
+            text += Locale.T("mode.status.readCache", ReadCacheStatus.DescribeConfigurationsShort(readConfigs));
+
+            if (stats != null && stats.WriteBackEnabled && stats.PendingWriteBlocks > 0)
+            {
+                // FD-015：待写回不仅给块数，还按配置的 IOPS 假设给预计排空时间；超过 DrainTimeoutMs 预算时明确告警。
+                // 超预算不再兼报 ETA（「约720秒 + 超60秒预算」会把第二行挤到第三行）：直接报预算阈值。
+                string line = Locale.T("mode.status.writeBack", stats.PendingWriteBlocks);
+                if (stats.WriteBackEstimatedOverBudget)
+                {
+                    line += Locale.T("mode.status.writeBackOverBudget",
+                        (stats.WriteBackDrainBudgetMs / 1000.0).ToString("0.#"));
+                }
+                else
+                {
+                    string eta = stats.WriteBackEstimatedDrainSeconds >= 10
+                        ? stats.WriteBackEstimatedDrainSeconds.ToString("0")
+                        : stats.WriteBackEstimatedDrainSeconds.ToString("0.0");
+                    line += Locale.T("mode.status.writeBackEta", eta);
+                }
+                // 有写回时第二行只给写回（再加预热就会成第三行）；预热进度仍可从检查器看。
+                return text + "\n" + line;
+            }
+
             if (stats?.PreheatActive == true && stats.PreheatTotalBlocks > 0)
             {
                 int percent = (int)Math.Clamp(
                     (long)stats.PreheatDoneBlocks * 100 / stats.PreheatTotalBlocks, 0, 100);
-                text += Locale.T("mode.status.preheat", percent);
-            }
-            if (stats?.WriteBackEnabled == true && stats.PendingWriteBlocks > 0)
-            {
-                text += Locale.T("mode.status.writeBack", stats.PendingWriteBlocks);
-                // FD-015：待写回不仅给块数，还按配置的 IOPS 假设给预计排空时间；超过 DrainTimeoutMs 预算时明确告警。
-                string eta = stats.WriteBackEstimatedDrainSeconds >= 10
-                    ? stats.WriteBackEstimatedDrainSeconds.ToString("0")
-                    : stats.WriteBackEstimatedDrainSeconds.ToString("0.0");
-                text += Locale.T("mode.status.writeBackEta", eta);
-                if (stats.WriteBackEstimatedOverBudget)
-                {
-                    text += Locale.T("mode.status.writeBackOverBudget",
-                        (stats.WriteBackDrainBudgetMs / 1000.0).ToString("0.#"));
-                }
+                return text + "\n" + Locale.T("mode.status.preheat", percent);
             }
             return text;
         }
