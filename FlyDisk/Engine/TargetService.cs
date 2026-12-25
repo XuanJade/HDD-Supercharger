@@ -1928,6 +1928,8 @@ namespace FlyDisk.Engine
                 PendingWriteBytes = _disk?.PendingWriteBytes ?? 0,
                 WriteBackFlushesTotal = _disk?.WriteBackFlushesTotal ?? 0,
                 WriteBackDirtyCapBytes = _disk?.WriteBackDirtyCapBytes ?? 0,
+                WriteBackDirtyLimitCustom = _disk?.WriteBackDirtyLimitCustom ?? false,
+                WriteBackDirtyLimitRequestedMiB = _disk?.WriteBackDirtyLimitRequestedMiB ?? 0,
                 WriteBackDrainBudgetMs = _disk?.WriteBackDrainBudgetMs ?? 60000,
                 WriteBackDrainBudgetIops = _disk?.WriteBackDrainBudgetIops ?? WriteBackDrainBudget.DefaultIops,
             };

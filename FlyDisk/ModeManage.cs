@@ -47,6 +47,7 @@ namespace FlyDisk
         private readonly AntdUI.Label _hdrIdentity = new();
         private readonly AntdUI.Label _hdrMode = new();
         private readonly AntdUI.Label _hdrWindow = new();
+        private readonly AntdUI.Label _hdrDirtyCap = new();
         private readonly AntdUI.Label _hdrStatus = new();
         private readonly AntdUI.Button _allSafe = new();
         private readonly AntdUI.Button _allSpeed = new();
@@ -77,6 +78,9 @@ namespace FlyDisk
             /// <summary>三档下拉（需求 7：安全 / 极速 / 极速·断电保护）</summary>
             public AntdUI.Select Tier = new();
             public AntdUI.InputNumber Window = new();
+            /// <summary>每盘 RAM 写回脏上限（MiB）；0=自动，正数=自定义请求值。</summary>
+            public int DirtyLimitMiB;
+            public AntdUI.Button DirtyCap = new();
             public AntdUI.Label Status = new();
         }
 
@@ -134,6 +138,7 @@ namespace FlyDisk
                     Connected = true,
                     HasL2 = HasUsableL2(identity),
                     Existing = entry,
+                    DirtyLimitMiB = WriteBackDrainBudget.NormalizeDirtyLimitMiB(entry?.WriteBackDirtyLimitMiB ?? 0),
                 });
             }
 
@@ -151,6 +156,7 @@ namespace FlyDisk
                     Connected = false,
                     HasL2 = HasUsableL2(entry.DiskIdentity),
                     Existing = entry,
+                    DirtyLimitMiB = WriteBackDrainBudget.NormalizeDirtyLimitMiB(entry.WriteBackDirtyLimitMiB),
                 });
             }
         }
@@ -175,14 +181,15 @@ namespace FlyDisk
             _header.Location = new Point(12, 58);
             _header.Size = new Size(836, 24);
             _header.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            ConfigureHeader(_hdrDisk, 14, 160);
-            ConfigureHeader(_hdrIdentity, 182, 168);
-            ConfigureHeader(_hdrMode, 360, 182);
-            ConfigureHeader(_hdrWindow, 550, 100);   // 英文 "Write window" 需要比中文「写回窗口」更宽，84 会折行
-            ConfigureHeader(_hdrStatus, 650, 200);
+            ConfigureHeader(_hdrDisk, 14, 130);
+            ConfigureHeader(_hdrIdentity, 152, 125);
+            ConfigureHeader(_hdrMode, 285, 165);
+            ConfigureHeader(_hdrWindow, 458, 90);
+            ConfigureHeader(_hdrDirtyCap, 556, 118);
+            ConfigureHeader(_hdrStatus, 682, 154);
             _header.Controls.AddRange(new Control[]
             {
-                _hdrDisk, _hdrIdentity, _hdrMode, _hdrWindow, _hdrStatus
+                _hdrDisk, _hdrIdentity, _hdrMode, _hdrWindow, _hdrDirtyCap, _hdrStatus
             });
             Controls.Add(_header);
 
@@ -234,7 +241,7 @@ namespace FlyDisk
             row.Disk = new AntdUI.Label
             {
                 Location = new Point(14, 16),
-                Size = new Size(160, 24),
+                Size = new Size(130, 24),
                 TextAlign = ContentAlignment.MiddleLeft,
                 AutoEllipsis = true,
                 Tag = "ui:card-title",
@@ -242,8 +249,8 @@ namespace FlyDisk
             };
             row.IdentityLabel = new AntdUI.Label
             {
-                Location = new Point(182, 16),
-                Size = new Size(170, 24),
+                Location = new Point(152, 16),
+                Size = new Size(125, 24),
                 TextAlign = ContentAlignment.MiddleLeft,
                 AutoEllipsis = true,
                 Tag = "ui:secondary",
@@ -252,8 +259,8 @@ namespace FlyDisk
             // 三选一档位（需求 7）：把原来「模式 + 掉电保护勾选框」两个正交控件合成一个下拉
             row.Tier = new AntdUI.Select
             {
-                Location = new Point(360, 12),
-                Size = new Size(182, 32),
+                Location = new Point(285, 12),
+                Size = new Size(165, 32),
                 Radius = 8,
             };
             FillTierItems(row.Tier);
@@ -262,7 +269,7 @@ namespace FlyDisk
 
             row.Window = new AntdUI.InputNumber
             {
-                Location = new Point(550, 12),
+                Location = new Point(458, 12),
                 Size = new Size(90, 32),
                 Minimum = CachePolicy.MinDeferredWindowMs,
                 Maximum = CachePolicy.MaxDeferredWindowMs,
@@ -270,10 +277,17 @@ namespace FlyDisk
                 Value = Math.Clamp(row.Existing?.DeferredWindowMs ?? DiskModeConfig.DefaultDeferredWindowMs,
                     CachePolicy.MinDeferredWindowMs, CachePolicy.MaxDeferredWindowMs),
             };
+            row.DirtyCap = new AntdUI.Button
+            {
+                Location = new Point(556, 12),
+                Size = new Size(118, 32),
+                Radius = 8,
+            };
+            row.DirtyCap.Click += (s, e) => EditDirtyLimit(row);
             row.Status = new AntdUI.Label
             {
-                Location = new Point(650, 16),
-                Size = new Size(200, 24),
+                Location = new Point(682, 16),
+                Size = new Size(154, 24),
                 TextAlign = ContentAlignment.MiddleLeft,
                 AutoEllipsis = true,
                 Tag = "ui:secondary",
@@ -284,7 +298,7 @@ namespace FlyDisk
 
             row.Container.Controls.AddRange(new Control[]
             {
-                row.Disk, row.IdentityLabel, row.Tier, row.Window, row.Status
+                row.Disk, row.IdentityLabel, row.Tier, row.Window, row.DirtyCap, row.Status
             });
             _tips.SetToolTip(row.Disk, row.DiskText);
             _tips.SetToolTip(row.IdentityLabel, row.IdentityText);
@@ -333,6 +347,26 @@ namespace FlyDisk
                 row.Status.ForeColor = p.SuccessText;
             }
             _tips.SetToolTip(row.Status, row.Status.Text);
+
+            // 写回上限只对极速/保护档有意义；安全档禁用且显示不适用。
+            row.DirtyCap.Enabled = tier != ModeTier.Safe;
+            if (tier == ModeTier.Safe)
+            {
+                row.DirtyCap.Text = Locale.T("mode.dirty.notApplicable");
+                _tips.SetToolTip(row.DirtyCap, Locale.T("mode.dirty.tooltipSafe"));
+            }
+            else
+            {
+                (long effective, long autoCap, double _) = ResolveRowDirtyPlan(row, row.DirtyLimitMiB);
+                string effectiveText = ServiceConstants.FormatCapacity(effective);
+                string autoText = ServiceConstants.FormatCapacity(autoCap);
+                row.DirtyCap.Text = row.DirtyLimitMiB == 0
+                    ? Locale.T("mode.dirty.autoShort", effectiveText)
+                    : effectiveText;
+                _tips.SetToolTip(row.DirtyCap, row.DirtyLimitMiB == 0
+                    ? Locale.T("mode.dirty.tooltipAuto", effectiveText)
+                    : Locale.T("mode.dirty.tooltipCustom", row.DirtyLimitMiB + " MiB", effectiveText, autoText));
+            }
         }
 
         /// <summary>三档下拉的选项（语言切换后要重建）</summary>
@@ -354,11 +388,68 @@ namespace FlyDisk
             foreach (ModeRow row in _modeRows)
             {
                 row.Container.Width = width;
-                // 状态列吃掉多出来的宽度；其余列保持可读的最小宽度。
-                int statusWidth = Math.Max(180, width - 660);
+                // 状态列吃掉多出来的宽度；其余列保持可读的最小宽度（含写回上限按钮）。
+                int statusWidth = Math.Max(118, width - 682);
                 row.Status.Width = statusWidth;
                 _hdrStatus.Width = statusWidth;
             }
+        }
+
+        private BlockGeometry RowGeometry(ModeRow row)
+        {
+            int bytesPerSector = row.DiskInfo?.BytesPerSector ?? 512;
+            long sizeBytes = row.DiskInfo?.SizeBytes ?? 0;
+            return BlockGeometry.ForDisk(_config, row.Identity, bytesPerSector, sizeBytes);
+        }
+
+        /// <summary>与运行时同一套预算函数：算出本行自动/实际生效脏上限和保守排空估算。</summary>
+        private (long Effective, long Auto, double Seconds) ResolveRowDirtyPlan(ModeRow row, int requestedMiB)
+        {
+            BlockGeometry geometry = RowGeometry(row);
+            int drainMs = Math.Clamp(_config.DrainTimeoutMs <= 0 ? 60000 : _config.DrainTimeoutMs, 100, 3600000);
+            int iops = WriteBackDrainBudget.NormalizeIops(_config.WriteBackDrainBudgetIops);
+            long auto = WriteBackDrainBudget.ComputeCapForThisMachine(geometry.BlockSize, drainMs, iops, 0);
+            long effective = WriteBackDrainBudget.ComputeCapForThisMachine(geometry.BlockSize, drainMs, iops,
+                WriteBackDrainBudget.NormalizeDirtyLimitMiB(requestedMiB));
+            double seconds = WriteBackDrainBudget.EstimateDrainSecondsForBytes(effective, geometry.BlockSize, iops);
+            return (effective, auto, seconds);
+        }
+
+        private void EditDirtyLimit(ModeRow row)
+        {
+            ModeTier tier = (ModeTier)Math.Max(0, row.Tier.SelectedIndex);
+            if (tier == ModeTier.Safe) return;
+            using var dialog = new WriteBackLimitForm(
+                _config, row.DiskText, row.Identity,
+                row.DiskInfo?.BytesPerSector ?? 512, row.DiskInfo?.SizeBytes ?? 0,
+                tier == ModeTier.SpeedProtected && row.HasL2, row.DirtyLimitMiB);
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            row.DirtyLimitMiB = dialog.SelectedMiB;
+            ApplyRowState(row);
+        }
+
+        /// <summary>保存前只对“实际生效值高于自动值”的盘做一次危险确认；取消则不退出编辑窗。</summary>
+        private bool ConfirmRiskyDirtyLimits()
+        {
+            var items = new List<string>();
+            foreach (ModeRow row in _modeRows)
+            {
+                ModeTier tier = (ModeTier)Math.Max(0, row.Tier.SelectedIndex);
+                if (tier == ModeTier.Safe) continue;
+                if (tier == ModeTier.SpeedProtected && !row.HasL2) tier = ModeTier.Speed;
+                if (row.DirtyLimitMiB <= 0) continue;
+                (long effective, long autoCap, double seconds) = ResolveRowDirtyPlan(row, row.DirtyLimitMiB);
+                if (effective <= autoCap) continue;
+                bool journal = tier == ModeTier.SpeedProtected;
+                string tag = Locale.T(journal ? "mode.dirty.confirm.journalTag" : "mode.dirty.confirm.noJournalTag");
+                items.Add(Locale.T("mode.dirty.confirm.item", row.DiskText,
+                    ServiceConstants.FormatCapacity(effective), ServiceConstants.FormatCapacity(autoCap),
+                    WriteBackLimitForm.FormatDrainSeconds(seconds), tag));
+            }
+            if (items.Count == 0) return true;
+            return Dialogs.ConfirmDanger(this, Locale.T("mode.dirty.confirm.title"),
+                Locale.T("mode.dirty.confirm.body", string.Join(Environment.NewLine, items)),
+                Locale.T("mode.dirty.confirm.ok"));
         }
 
         private void BuildButtons()
@@ -402,7 +493,9 @@ namespace FlyDisk
                 // FD-131：清空输入框等极端输入不得让 Click 处理器抛异常（异常会走 ThreadException 崩溃框）。
                 try
                 {
-                    Result = BuildResult();
+                    List<DiskModeConfig> candidate = BuildResult();
+                    if (!ConfirmRiskyDirtyLimits()) return;
+                    Result = candidate;
                 }
                 catch (Exception ex)
                 {
@@ -437,6 +530,15 @@ namespace FlyDisk
             return (int)value;
         }
 
+        /// <summary>自定义脏上限输入归一：自定义档的正数夹到 [24, 2048] MiB；返回 0 只表示“自动”而不是本方法的结果。</summary>
+        internal static int NormalizeDirtyLimitMiB(decimal value)
+        {
+            if (value <= 0m) return WriteBackDrainBudget.MinCustomDirtyLimitMiB;
+            if (value < WriteBackDrainBudget.MinCustomDirtyLimitMiB) return WriteBackDrainBudget.MinCustomDirtyLimitMiB;
+            if (value > WriteBackDrainBudget.MaxCustomDirtyLimitMiB) return WriteBackDrainBudget.MaxCustomDirtyLimitMiB;
+            return (int)value;
+        }
+
         private List<DiskModeConfig> BuildResult()
         {
             var result = new List<DiskModeConfig>();
@@ -451,6 +553,7 @@ namespace FlyDisk
                 {
                     DiskIdentity = row.Identity,
                     DeferredWindowMs = NormalizeDeferredWindowMs(row.Window.Value),
+                    WriteBackDirtyLimitMiB = WriteBackDrainBudget.NormalizeDirtyLimitMiB(row.DirtyLimitMiB),
                     PreheatEnabled = row.Existing?.PreheatEnabled ?? true,
                 };
                 // 没有 L2 的盘不允许写"断电保护"（下拉已在 ApplyRowState 里挡住，这里再兜一次）
@@ -468,6 +571,7 @@ namespace FlyDisk
             Bind("mode.col.identity", _hdrIdentity);
             Bind("mode.col.mode", _hdrMode);
             Bind("mode.col.window", _hdrWindow);
+            Bind("mode.col.dirtyCap", _hdrDirtyCap);
             Bind("mode.col.status", _hdrStatus);
             Bind("mode.allSafe", _allSafe);
             Bind("mode.allSpeed", _allSpeed);

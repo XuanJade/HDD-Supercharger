@@ -157,6 +157,10 @@ namespace FlyDisk.Models
         // ===== FD-015：脏上限与 drain 预算估算（UI 可见，不承诺硬盘 SLA）=====
         /// <summary>当前生效的 RAM 写回脏上限（字节）</summary>
         public long WriteBackDirtyCapBytes { get; set; }
+        /// <summary>本次会话是否使用用户自定义脏上限（false=自动）</summary>
+        public bool WriteBackDirtyLimitCustom { get; set; }
+        /// <summary>每盘配置请求的脏上限（MiB，0=自动；实际生效见 WriteBackDirtyCapBytes）</summary>
+        public int WriteBackDirtyLimitRequestedMiB { get; set; }
         /// <summary>正常停止单轮写回超时预算（毫秒）</summary>
         public int WriteBackDrainBudgetMs { get; set; }
         /// <summary>脏上限/ETA 估算使用的假定 HDD 随机写 IOPS</summary>

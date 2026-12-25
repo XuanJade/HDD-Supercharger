@@ -92,6 +92,13 @@ namespace FlyDisk.Models
         /// <summary>写回窗口（毫秒），仅极速模式使用；解析时夹到 [500, 10000]。</summary>
         public int DeferredWindowMs { get; set; } = DefaultDeferredWindowMs;
 
+        /// <summary>
+        /// 自定义 RAM 写回脏上限（MiB）。0 = 自动（FD-015 按排空预算反推）；
+        /// 正数夹到 [24, 2048]，实际生效还会受本机内存硬上限 min(RAM/8, 2 GiB) 约束。
+        /// 旧配置没有该字段时默认 0，保持原有自动行为。
+        /// </summary>
+        public int WriteBackDirtyLimitMiB { get; set; }
+
         /// <summary>该盘启动后是否预热（仅极速模式且全局 EnablePreheat 开启时生效）。</summary>
         public bool PreheatEnabled { get; set; } = true;
 
@@ -192,6 +199,9 @@ namespace FlyDisk.Models
         /// <summary>写回窗口（毫秒）；安全模式为 0（不适用）。</summary>
         public int DeferredWindowMs { get; init; }
 
+        /// <summary>每盘自定义 RAM 写回脏上限（MiB）；0=自动。仅极速模式消费。</summary>
+        public int WriteBackDirtyLimitMiB { get; init; }
+
         /// <summary>
         /// L1 硬上限（字节，原样来自配置）：0 = 自动 25% 物理内存，-1 = 不设硬上限，正数 = 用户指定。
         /// 实际生效值由 <c>CacheService.ResolveL1MaxBytes</c> 结合物理内存算出。
@@ -255,6 +265,7 @@ namespace FlyDisk.Models
             Write = WritePolicy.WriteThrough,
             JournalEnabled = false,
             DeferredWindowMs = 0,
+            WriteBackDirtyLimitMiB = 0,
             L1MaxBytes = config.L1MaxBytes,
             EvictionThreshold = config.EvictionThreshold,
             StopCachingThreshold = config.StopCachingThreshold,
@@ -285,6 +296,7 @@ namespace FlyDisk.Models
                 Write = WritePolicy.Deferred,
                 JournalEnabled = entry.JournalEnabled && config.EnableSsdCache,
                 DeferredWindowMs = Math.Clamp(requested, MinDeferredWindowMs, MaxDeferredWindowMs),
+                WriteBackDirtyLimitMiB = WriteBackDrainBudget.NormalizeDirtyLimitMiB(entry.WriteBackDirtyLimitMiB),
                 L1MaxBytes = config.L1MaxBytes,
                 EvictionThreshold = 0.85,
                 StopCachingThreshold = 0.95,
@@ -299,6 +311,8 @@ namespace FlyDisk.Models
                 ReadAroundBlocks = 32,
                 DrainTimeoutMs = Math.Clamp(config.DrainTimeoutMs <= 0 ? 60000 : config.DrainTimeoutMs,
                     100, 3600000),
+                // FD-015 的全局 IOPS 预算对极速策略也生效（此前仅安全分支携带，极速始终落回默认 180）。
+                WriteBackDrainBudgetIops = WriteBackDrainBudget.NormalizeIops(config.WriteBackDrainBudgetIops),
             };
         }
     }

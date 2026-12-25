@@ -635,6 +635,14 @@ namespace FlyDisk
                 s.Mode == CacheMode.Speed
                     ? Locale.T("insp.v.writeBack", s.DeferredWindowMs)
                     : Locale.T("insp.v.writeThroughOnly")));
+            if (s.Mode == CacheMode.Speed && s.WriteBackDirtyCapBytes > 0)
+            {
+                string dirtyCap = s.WriteBackDirtyLimitCustom
+                    ? Locale.T("insp.v.dirtyCapCustom", s.WriteBackDirtyLimitRequestedMiB + " MiB",
+                        ServiceConstants.FormatCapacity(s.WriteBackDirtyCapBytes))
+                    : Locale.T("insp.v.dirtyCapAuto", ServiceConstants.FormatCapacity(s.WriteBackDirtyCapBytes));
+                sb.AppendLine(StatText.Line(Locale.T("insp.f.dirtyCap"), dirtyCap));
+            }
             sb.AppendLine(StatText.Line(Locale.T("insp.f.journal"),
                 s.JournalEnabled ? Locale.T("insp.v.journalConfigured") : Locale.T("insp.v.journalOff")));
 
