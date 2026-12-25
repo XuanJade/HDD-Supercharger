@@ -426,7 +426,7 @@ namespace FlyDisk.Engine
                 _conservativeOccupancy = occupancy;
                 _fillingReserve = Math.Max(1, (int)(_slotCount * (1.0 - occupancy)));
 
-                // 顺序流采样：两种模式都开；安全 1/8、极速 1/16。0 / 负数按 1 处理（等于不采样）。
+                // 顺序流采样：两种模式都开；安全 1/8、极限 1/16。0 / 负数按 1 处理（等于不采样）。
                 _streamBypass = policy.StreamBypass;
                 _streamSampleEvery = Math.Max(1, policy.StreamSampleEvery);
 

@@ -68,15 +68,15 @@ namespace FlyDisk.Models
         /// <summary>冻结原因（已本地化）；未冻结时为空</summary>
         public string SourceGuardMessage { get; set; } = string.Empty;
 
-        // ===== 模式 / 策略（P0-PR2 读侧；W6-2 极速 RAM 写回）=====
+        // ===== 模式 / 策略（P0-PR2 读侧；W6-2 极限 RAM 写回）=====
 
         /// <summary>本次会话的加速模式</summary>
         public CacheMode Mode { get; set; } = CacheMode.Safe;
 
-        /// <summary>策略里的写模式；极速模式会真正执行 Deferred（RAM 写回）</summary>
+        /// <summary>策略里的写模式；极限模式会真正执行 Deferred（RAM 写回）</summary>
         public WritePolicy WriteStrategy { get; set; } = WritePolicy.WriteThrough;
 
-        /// <summary>极速 + 启用 L2 + 用户勾选时的有效值；为真时启动 wb.journal</summary>
+        /// <summary>极限 + 启用 L2 + 用户勾选时的有效值；为真时启动 wb.journal</summary>
         public bool JournalEnabled { get; set; }
 
         /// <summary>写回窗口（毫秒）；安全模式为 0</summary>
@@ -85,7 +85,7 @@ namespace FlyDisk.Models
         /// <summary>L2 顺序流采样间隔（块）</summary>
         public int StreamSampleEvery { get; set; }
 
-        /// <summary>是否启用 read-around（仅极速）</summary>
+        /// <summary>是否启用 read-around（仅极限）</summary>
         public bool ReadAround { get; set; }
 
         /// <summary>read-around 块数</summary>
@@ -142,7 +142,7 @@ namespace FlyDisk.Models
 
         // ===== RAM 写回（W6-2）=====
 
-        /// <summary>本次会话是否启用了 RAM 写回（仅极速模式）</summary>
+        /// <summary>本次会话是否启用了 RAM 写回（仅极限模式）</summary>
         public bool WriteBackEnabled { get; set; }
 
         /// <summary>尚未落盘的脏块数</summary>
@@ -161,6 +161,8 @@ namespace FlyDisk.Models
         public bool WriteBackDirtyLimitCustom { get; set; }
         /// <summary>每盘配置请求的脏上限（MiB，0=自动；实际生效见 WriteBackDirtyCapBytes）</summary>
         public int WriteBackDirtyLimitRequestedMiB { get; set; }
+        /// <summary>极限模式：FLUSH/FUA 只唤醒后台写回、立即返回（不等脏块落盘）</summary>
+        public bool ExtremeNoWaitFlush { get; set; }
         /// <summary>正常停止单轮写回超时预算（毫秒）</summary>
         public int WriteBackDrainBudgetMs { get; set; }
         /// <summary>脏上限/ETA 估算使用的假定 HDD 随机写 IOPS</summary>

@@ -961,7 +961,7 @@ namespace FlyDisk.Engine
         /// <summary>
         /// 向发起端报告的写缓存标志（Caching 页 WCE）。
         /// **必须转发**：<c>ISCSITarget.WriteCacheEnabled</c> 的 setter 只认内部的
-        /// <c>VirtualSCSITarget</c>，包了一层以后它会静默变成空操作——极速模式下那等于
+        /// <c>VirtualSCSITarget</c>，包了一层以后它会静默变成空操作——极限模式下那等于
         /// 我们做 RAM 写回却告诉 Windows "没有写缓存"，FLUSH 会被当成不必等待。
         /// </summary>
         public bool WriteCacheEnabled

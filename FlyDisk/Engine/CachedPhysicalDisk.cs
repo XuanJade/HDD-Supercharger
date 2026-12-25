@@ -47,17 +47,17 @@ namespace FlyDisk.Engine
     }
 
     /// <summary>
-    /// LUN 后端：把"两级缓存 + 写策略（安全写透传 / 极速 RAM 写回）"插在 SCSI 命令与物理盘原始扇区之间。
+    /// LUN 后端：把"两级缓存 + 写策略（安全写透传 / 极限 RAM 写回）"插在 SCSI 命令与物理盘原始扇区之间。
     /// 只需实现大库 <see cref="Disk"/> 抽象类的 4 个成员（<see cref="ReadSectors"/> / <see cref="WriteSectors"/> /
     /// <see cref="BytesPerSector"/> / <see cref="Size"/>）——PDU 编解码、登录协商、SCSI 命令分发全部由 ISCSI 包负责。
     ///
     /// **读路径**：按块逐块查缓存（L1 → L2）；未命中才回源，回源读到整块就回填。
-    /// 极速模式还会在"连续未命中段 ≥32 块且已到请求末尾"时 read-around 多读一段，只填 L1。
+    /// 极限模式还会在"连续未命中段 ≥32 块且已到请求末尾"时 read-around 多读一段，只填 L1。
     /// 请求可能与块边界不对齐（MBR 那 512 字节就是一个典型），此时缓存照样可用（只拷需要的那一段），
     /// 未命中时读整块、只把请求覆盖的部分拷给上层。
     ///
     /// **写路径**：安全模式直透物理盘原始扇区，然后逐块处置缓存——整块被完整覆盖的块用写数据就地刷新
-    /// （W1），残缺的首尾块才作废。极速模式走 <see cref="WriteBackBuffer"/>：写只拼块、立即返回，
+    /// （W1），残缺的首尾块才作废。极限模式走 <see cref="WriteBackBuffer"/>：写只拼块、立即返回，
     /// 读先查缓冲；后台按窗口合并落盘，FLUSH/FUA 同步落盘，停止时 <see cref="DrainWrites"/> 刷干净。
     /// 与阶段一"写一字节 ⇒ 整份文件缓存失效"相比，这是块设备形态带来的架构红利。
     ///
@@ -85,7 +85,7 @@ namespace FlyDisk.Engine
         private readonly int MaxMergedBlocks;
 
         // read-around：本次请求的连续未命中段够长、且已读到请求末尾时，再多读 K 块**只填 L1**。
-        // 触发阈值 32 块 = 128 KiB @4K（评审报告 B3 的建议值）；read-around 本身只给极速模式。
+        // 触发阈值 32 块 = 128 KiB @4K（评审报告 B3 的建议值）；read-around 本身只给极限模式。
         private const int ReadAroundTriggerBlocks = 32;
         private readonly bool _readAround;
         private readonly int _readAroundBlocks;
@@ -111,7 +111,7 @@ namespace FlyDisk.Engine
         private readonly object _ioLock = new();
 
         // ===== RAM 写回（W6-2）=====
-        // 只有极速模式（Write=Deferred）才创建；安全模式保持写透传。
+        // 只有极限模式（Write=Deferred）才创建；安全模式保持写透传。
         private readonly WriteBackBuffer? _writeBack;
         private readonly int _writeBackWindowMs;
         // FD-042：必须是会自动复位的一次性唤醒信号；ManualResetEvent 置位后永不复位会让搬运工空转。
@@ -121,7 +121,7 @@ namespace FlyDisk.Engine
         private readonly WriteBackJournal? _journal;
         private readonly object _journalLock = new object();
 
-        // ===== W8.3 组提交（仅极速 + 写回 + 写回日志启用） =====
+        // ===== W8.3 组提交（仅极限 + 写回 + 写回日志启用） =====
         [ThreadStatic] private static WriteGroupState? _threadWriteGroup;
 
         private sealed class GroupStagedWrite
@@ -147,6 +147,7 @@ namespace FlyDisk.Engine
         private readonly int _drainTimeoutMs = 60000;
         private readonly int _writeBackDrainBudgetIops = WriteBackDrainBudget.DefaultIops;
         private readonly int _writeBackDirtyLimitRequestedMiB;
+        private readonly bool _extremeNoWaitFlush;
         private string? _writeBackDegradedReason;
         private readonly bool _journalReplayed;
         private readonly int _journalReplayedBlocks;
@@ -221,12 +222,13 @@ namespace FlyDisk.Engine
             _drainTimeoutMs = policy.DrainTimeoutMs > 0 ? policy.DrainTimeoutMs : 60000;
             _writeBackDrainBudgetIops = WriteBackDrainBudget.NormalizeIops(policy.WriteBackDrainBudgetIops);
             _writeBackDirtyLimitRequestedMiB = WriteBackDrainBudget.NormalizeDirtyLimitMiB(policy.WriteBackDirtyLimitMiB);
+            _extremeNoWaitFlush = policy.ExtremeNoWaitFlush && !policy.JournalEnabled;
             // 块可以大到 1 MiB：合并上限至少装得下一块，否则这类配置会退化成"永远不合并"
             MaxMergedBlocks = Math.Max(1, MaxMergedReadBytes / BlockSize);
             _scratch = new byte[blockSize];
             _readBuffer = new byte[MaxMergedBlocks * BlockSize];
 
-            // W6-2：极速模式（Write=Deferred）才开写回；安全模式仍是写透传。
+            // W6-2：极限模式（Write=Deferred）才开写回；安全模式仍是写透传。
             // 写回窗口来自模式条目（默认 2000 ms），到期由后台线程把脏块按 LBA 顺序合并落盘。
             if (policy.Write == WritePolicy.Deferred)
             {
@@ -257,7 +259,7 @@ namespace FlyDisk.Engine
                 _flusher.Start();
                 LogService.DebugFile($"写回：已启用（窗口 {_writeBackWindowMs} ms，脏上限 " +
                                      $"{_writeBack.MaxBytes / 1024 / 1024} MiB（{(_writeBackDirtyLimitRequestedMiB > 0 ? $"自定义 请求 {_writeBackDirtyLimitRequestedMiB} MiB" : "自动")}），" +
-                                     $"掉电保护 {(_journal != null ? "开" : "关")}）");
+                                     $"掉电保护 {(_journal != null ? "开" : "关")}，FLUSH/FUA {(_extremeNoWaitFlush ? "入队即返回（极限快速）" : "等待排空/日志确认")}）");
             }
         }
 
@@ -296,8 +298,8 @@ namespace FlyDisk.Engine
 
         /// <summary>
         /// SCSI SYNCHRONIZE CACHE / FUA 的完成点。
-        /// 写透传形态没有缓冲，为空操作；极速（无日志）等后台搬运工把全部脏块写到源盘后才返回。
-        /// 极速·断电保护（_journal != null）时，每条写在确认前已 fsync 到 wb.journal，这里直接成功。
+        /// 写透传形态没有缓冲，为空操作；极限（无日志）等后台搬运工把全部脏块写到源盘后才返回。
+        /// 高速模式（_journal != null）时，每条写在确认前已 fsync 到 wb.journal，这里直接成功。
         /// **有日志时返回成功只保证数据已持久化到日志，不保证已写源盘**：数据仍可能在 RAM 写回缓冲，
         /// 依赖日志保留到正常 drain 或下次启动重放；日志丢失、被忽略、守卫冻结丢弃或损坏时，
         /// 这些已确认写仍可能丢失（FD-072 / A-2a）。
@@ -314,6 +316,14 @@ namespace FlyDisk.Engine
                 if (_journal != null) return;
                 if (WritesBlocked)
                     throw new IOException(WriteBlockMessage ?? Locale.T("engine.guard.writeBlocked"));
+                // 极限模式「FLUSH/FUA 快速返回」：只催促后台搬运工，不在这里等待全部脏块落盘。
+                // 这是用户显式选择的跑分/极限写入语义：FLUSH 成功不再表示数据已落源盘，
+                // 断电/蓝屏/强杀/强制停止可能丢失尚未排空的写；与严格模式的30秒降级门互斥。
+                if (_extremeNoWaitFlush)
+                {
+                    _flushSignal?.Set();
+                    return;
+                }
                 WaitForBufferDrain();
             }
             finally
@@ -831,6 +841,8 @@ namespace FlyDisk.Engine
         public bool WriteBackDirtyLimitCustom => _writeBackDirtyLimitRequestedMiB > 0;
         /// <summary>本会话每盘配置请求的脏上限（MiB，0=自动；实际生效见 WriteBackDirtyCapBytes）。</summary>
         public int WriteBackDirtyLimitRequestedMiB => _writeBackDirtyLimitRequestedMiB;
+        /// <summary>极限模式：FLUSH/FUA 只唤醒后台写回并立即返回（不等脏块排空）。</summary>
+        public bool ExtremeNoWaitFlush => _extremeNoWaitFlush;
         /// <summary>FD-015：本赛季用于估算排空时间的假定 HDD 随机写 IOPS。</summary>
         public int WriteBackDrainBudgetIops => _writeBackDrainBudgetIops;
         /// <summary>FD-015：当前写回缓冲的 drain 预算（毫秒）。</summary>
@@ -858,7 +870,7 @@ namespace FlyDisk.Engine
 
         #region W8.3 组提交接口
 
-        /// <summary>是否启用组提交（只有极速 + 写回 + 写回日志同时满足时为 true）</summary>
+        /// <summary>是否启用组提交（只有极限 + 写回 + 写回日志同时满足时为 true）</summary>
         public bool WriteGroupEnabled => _writeBack != null && _journal != null;
 
         public void BeginWriteGroup()
@@ -1407,7 +1419,7 @@ namespace FlyDisk.Engine
         ///
         /// 安全性靠三条：
         /// ① <c>TryPeekL1</c> 只查 L1，槽位在**拷贝期间**由 <c>_wheelLock</c> 保护，不会被淘汰/复用；
-        /// ② 极速模式的写回缓冲里可能压着**比 L1 更新**的数据（写回不更新 L1），所以**缓冲非空就放弃快路**；
+        /// ② 极限模式的写回缓冲里可能压着**比 L1 更新**的数据（写回不更新 L1），所以**缓冲非空就放弃快路**；
         ///    缓冲为空 ⇒ L1 就是权威值（写穿时源盘刚写完会 UpdateBlock；写回落盘后也会 UpdateBlock）；
         /// ③ 读-写顺序由 SCSI 层保证：读执行前，它之前入队的非读命令已经全部完成。
         /// </summary>
@@ -2168,7 +2180,7 @@ namespace FlyDisk.Engine
                 long firstBlock = offset / BlockSize;
                 long lastBlock = (offset + data.Length - 1) / BlockSize;
 
-                // W6-2：极速模式先进 RAM 写回缓冲，命令立即返回；后台窗口到期 / Flush / 停止时再落盘。
+                // W6-2：极限模式先进 RAM 写回缓冲，命令立即返回；后台窗口到期 / Flush / 停止时再落盘。
                 // 安全模式（WriteThrough）继续走下面的原路径。
                 if (_writeBack != null)
                 {

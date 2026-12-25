@@ -274,7 +274,7 @@ namespace FlyDisk.Models
 
         /// <summary>
         /// 是否允许启动后预热：把 L2 中访问频次 ≥2 的块读回 L1（**默认不读源盘**）。
-        /// 只有极速模式的盘会真正启用；安全模式始终不预热。独立于 L2 开关。
+        /// 只有极限模式的盘会真正启用；安全模式始终不预热。独立于 L2 开关。
         /// </summary>
         // L1 默认关闭后预热不再默认开启；用户手动启用 L1 + 预热时才生效。
         public bool EnablePreheat { get; set; } = false;

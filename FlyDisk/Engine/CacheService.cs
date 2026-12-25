@@ -87,7 +87,7 @@ namespace FlyDisk.Engine
         private readonly int _graceSeconds;    // 宽限桶数：只淘汰至少老了这么多秒的块
         private readonly int _batchBlocks;     // 单次按需淘汰的块数上限
         private readonly bool _evictionEnabled;
-        // 阈值来自本次会话的 CachePolicy（安全模式 = config 现值，极速模式 = 设计 §3.2 的固定值）。
+        // 阈值来自本次会话的 CachePolicy（安全模式 = config 现值，极限模式 = 设计 §3.2 的固定值）。
         // 不在热路径上反复读 config，也避免"数据面各处各解释一次模式"。
         private readonly double _evictionThreshold;
         private readonly double _stopCachingThreshold;

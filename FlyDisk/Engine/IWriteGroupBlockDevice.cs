@@ -19,7 +19,7 @@ namespace FlyDisk.Engine
 {
     /// <summary>
     /// W8.3：把同一批 SCSI WRITE 合成一个写回日志组的块设备能力。
-    /// 只对「极速 + 写回 + 写回日志」有意义；不支持/未启用时 ScsiParallelTarget 仍走逐条执行。
+    /// 只对「极限 + 写回 + 写回日志」有意义；不支持/未启用时 ScsiParallelTarget 仍走逐条执行。
     /// Begin → 若干次 WriteSectors（只在内存里暂存整块）→ Commit（一次日志 fsync 后入缓冲）或 Abort。
     /// 三个调用必须成对：Commit/Abort 都会释放 Begin 持有的写序列化锁。
     /// </summary>

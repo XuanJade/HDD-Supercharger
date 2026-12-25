@@ -258,7 +258,7 @@ namespace FlyDisk
             chkPreheat.Name = "chkPreheat";
             chkPreheat.Size = new Size(384, 34);
             chkPreheat.TabIndex = 3;
-            chkPreheat.Text = "启动后预热（仅极速盘，只读 L2）";
+            chkPreheat.Text = "启动后预热（仅极限/高速盘，只读 L2）";
             // 
             btnL2Manage.Location = new Point(18, 108);
             btnL2Manage.Name = "btnL2Manage";

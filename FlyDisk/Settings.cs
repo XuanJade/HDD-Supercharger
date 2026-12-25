@@ -375,7 +375,7 @@ namespace FlyDisk
             ApplySpeedFixedNotes();
         }
 
-        /// <summary>FD-031：极速模式会覆盖的调参项在标签上直接标注“极速固定值”。</summary>
+        /// <summary>FD-031：极限/高速模式会覆盖的调参项在标签上直接标注“极限/高速固定值”。</summary>
         private void ApplySpeedFixedNotes()
         {
             string suffix = Locale.T("settings.speedFixedSuffix");

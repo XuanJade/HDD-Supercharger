@@ -1113,7 +1113,7 @@ namespace FlyDisk
                 SetForeColorIfChanged(card.Temperature, ThemeManager.Palette.TextSecondary);
             }
 
-            // FD-014：模式与读缓存生效状态分开显示（写回模式不等于读缓存；L1 关闭时不能只写“安全/极速”）。
+            // FD-014：模式与读缓存生效状态分开显示（写回模式不等于读缓存；L1 关闭时不能只写“安全/极限”）。
             string readCacheText = ReadCacheStatus.DescribeStats(stats);
             SetTextIfChanged(card.Mode, Locale.T("home.card.mode") + " " + BuildModeText(stats) + " · " + readCacheText);
 
@@ -1185,7 +1185,7 @@ namespace FlyDisk
             }
         }
 
-        /// <summary>模式的一句话说法（安全 / 极速 / 极速·断电保护）</summary>
+        /// <summary>模式的一句话说法（安全 / 极限 / 高速模式）</summary>
         private static string BuildModeText(CacheStats? stats)
         {
             if (stats == null) return Locale.T("home.card.mode.unknown");
@@ -1617,7 +1617,7 @@ namespace FlyDisk
                 return;
             }
 
-            // FD-140：预检前段（L2 配置/容量/内存、极速无保护确认、记住选盘）也必须有异常边界。
+            // FD-140：预检前段（L2 配置/容量/内存、极限无保护确认、记住选盘）也必须有异常边界。
             // 以前只有后面的启动核心在 try/finally 内；前段任一异常会落到 Application.ThreadException
             // 变成"崩溃"弹窗（且进程带着半初始化状态继续跑）。这里按普通"启动失败"处理并中止。
             try
@@ -1632,7 +1632,7 @@ namespace FlyDisk
                 // W4：L2 元数据常驻内存预算（槽数组 + 主索引 + ghost）；极端配置在分配大数组前拒绝。
                 if (!ValidateL2MemoryForStart(picked)) return;
 
-                // W8.2-10（B-2）：无掉电保护的极速模式（无 L2 或未选「极速·断电保护」）必须红字强确认。
+                // W8.2-10（B-2）：无掉电保护的极限模式（无 L2 或未选「高速模式」）必须红字强确认。
                 if (!ConfirmSpeedWithoutProtection(picked)) return;
 
                 // FD-109：启动加速不再做句柄占用预检/拦截（源盘被应用占用不妨碍脱机+独占接管，启动后软件可重新打开）。
@@ -1722,7 +1722,7 @@ namespace FlyDisk
         }
 
         /// <summary>
-        /// W8.2-10（B-2）：极速写回若没有「极速·断电保护」（无可用 L2，或模式档位是极速而非保护），
+        /// W8.2-10（B-2）：极限写回若没有「高速模式」（无可用 L2，或模式档位是极限而非保护），
         /// 写命令只在 RAM 里，两次刷新之间断电/蓝屏/强杀会丢窗口内已确认写。保留该模式但必须红字强确认。
         /// </summary>
         private bool ConfirmSpeedWithoutProtection(IReadOnlyList<PhysicalDiskInfo> picked)

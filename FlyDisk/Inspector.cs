@@ -622,7 +622,7 @@ namespace FlyDisk
             else foreach (string item in health) sb.AppendLine(StatText.Line(string.Empty, item));
             sb.AppendLine();
 
-            // ===== 模式：当前生效的策略（安全写透传 / 极速 RAM 写回）=====
+            // ===== 模式：当前生效的策略（安全写透传 / 极限 RAM 写回）=====
             sb.AppendLine();
             sb.AppendLine(Locale.T("insp.section.mode"));
             sb.AppendLine(StatText.Line(Locale.T("insp.f.mode"),
@@ -642,6 +642,8 @@ namespace FlyDisk
                         ServiceConstants.FormatCapacity(s.WriteBackDirtyCapBytes))
                     : Locale.T("insp.v.dirtyCapAuto", ServiceConstants.FormatCapacity(s.WriteBackDirtyCapBytes));
                 sb.AppendLine(StatText.Line(Locale.T("insp.f.dirtyCap"), dirtyCap));
+                sb.AppendLine(StatText.Line(Locale.T("insp.f.flushMode"),
+                    s.ExtremeNoWaitFlush ? Locale.T("insp.v.flushNoWait") : Locale.T("insp.v.flushWait")));
             }
             sb.AppendLine(StatText.Line(Locale.T("insp.f.journal"),
                 s.JournalEnabled ? Locale.T("insp.v.journalConfigured") : Locale.T("insp.v.journalOff")));

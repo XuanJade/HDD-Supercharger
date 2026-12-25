@@ -23,7 +23,7 @@ namespace FlyDisk.Models
 {
     #region 枚举
 
-    /// <summary>加速模式：安全（数据优先）/ 极速（吞吐优先）。</summary>
+    /// <summary>加速模式：安全（数据优先）/ 极限（吞吐优先）。</summary>
     public enum CacheMode
     {
         /// <summary>写透传 + 保守读；未配置的盘默认走这里。</summary>
@@ -37,17 +37,17 @@ namespace FlyDisk.Models
     /// 界面上的**三选一档位**（需求 7）。内部仍用「模式 + 掉电保护」两个字段表达，
     /// 这里只是把它们合成一个可读的档位，避免「模式」和「掉电保护」两个正交控件让用户猜。
     ///
-    /// 对应关系：安全 = 写透传；极速 = RAM 写回（掉电丢 ≤ 写回窗口）；极速·断电保护 = 先写 wb.journal（需 L2）。
+    /// 对应关系：安全 = 写透传；极限 = RAM 写回（掉电丢 ≤ 写回窗口）；高速模式 = 先写 wb.journal（需 L2）。
     /// </summary>
     public enum ModeTier
     {
         /// <summary>安全模式：写透传，ACK 即源盘</summary>
         Safe = 0,
 
-        /// <summary>极速模式：RAM 写回，掉电丢最多一个写回窗口</summary>
+        /// <summary>极限模式：RAM 写回，掉电丢最多一个写回窗口</summary>
         Speed = 1,
 
-        /// <summary>极速模式（断电保护）：先落 L2 写回日志再确认，**需要该盘启用 L2**</summary>
+        /// <summary>高速模式：先落 L2 写回日志再确认，**需要该盘启用 L2**</summary>
         SpeedProtected = 2,
     }
 
@@ -74,7 +74,7 @@ namespace FlyDisk.Models
     /// </summary>
     public sealed class DiskModeConfig
     {
-        /// <summary>写回窗口默认值（毫秒）；仅极速模式使用。</summary>
+        /// <summary>写回窗口默认值（毫秒）；仅极限模式使用。</summary>
         public const int DefaultDeferredWindowMs = 2000;
 
         /// <summary>盘身份串（`型号|序列号`）——与 <see cref="L2DiskConfig.DiskIdentity"/> 同口径。</summary>
@@ -84,27 +84,34 @@ namespace FlyDisk.Models
         public string Mode { get; set; } = "safe";
 
         /// <summary>
-        /// 是否启用掉电保护（SSD 日志写回）。**仅极速模式且本次启用 L2 时有效**；
-        /// 无 L2 的极速盘退化为纯内存写回（不能开掉电保护）。
+        /// 是否启用掉电保护（SSD 日志写回）。**仅极限模式且本次启用 L2 时有效**；
+        /// 无 L2 的极限盘退化为纯内存写回（不能开掉电保护）。
         /// </summary>
         public bool JournalEnabled { get; set; } = true;
 
-        /// <summary>写回窗口（毫秒），仅极速模式使用；解析时夹到 [500, 10000]。</summary>
+        /// <summary>写回窗口（毫秒），仅极限模式使用；解析时夹到 [500, 10000]。</summary>
         public int DeferredWindowMs { get; set; } = DefaultDeferredWindowMs;
 
         /// <summary>
         /// 自定义 RAM 写回脏上限（MiB）。0 = 自动（FD-015 按排空预算反推）；
         /// 正数夹到 [24, 2048]，实际生效还会受本机内存硬上限 min(RAM/8, 2 GiB) 约束。
-        /// 旧配置没有该字段时默认 0，保持原有自动行为。
+        /// 旧配置没有该字段时默认 0，保持原有自动行为。**仅「极限模式」（无写回日志）可自定义**。
         /// </summary>
         public int WriteBackDirtyLimitMiB { get; set; }
 
-        /// <summary>该盘启动后是否预热（仅极速模式且全局 EnablePreheat 开启时生效）。</summary>
+        /// <summary>
+        /// 极限模式快速返回 FLUSH/FUA：true 时 Flush/FlushRange 只唤醒后台写回而**不等待排空**，
+        /// 避免大脏上限下 30 秒 Flush 超时把写路径降级。null/缺省=继承旧口径：自定义脏上限时开，
+        /// 自动上限时关；高速模式（写回日志）始终不用此开关（其 Flush 已由日志语义快速返回）。
+        /// </summary>
+        public bool? ExtremeNoWaitFlush { get; set; }
+
+        /// <summary>该盘启动后是否预热（仅极限模式且全局 EnablePreheat 开启时生效）。</summary>
         public bool PreheatEnabled { get; set; } = true;
 
         /// <summary>
-        /// 解析成界面上的三档（需求 7）：安全 / 极速 / 极速·断电保护。
-        /// **旧配置自动映射**：safe → 安全；speed + JournalEnabled → 极速·保护；speed → 极速。
+        /// 解析成界面上的三档（需求 7）：安全 / 极限 / 高速模式。
+        /// **旧配置自动映射**：safe → 安全；speed + JournalEnabled → 高速模式；speed → 极限。
         /// </summary>
         public ModeTier ResolveTier()
             => Resolve() != CacheMode.Speed ? ModeTier.Safe
@@ -117,7 +124,7 @@ namespace FlyDisk.Models
             JournalEnabled = tier == ModeTier.SpeedProtected;
         }
 
-        /// <summary>该档位是否**必须**有可用的 L2（极速·断电保护要写 wb.journal 到 L2 卷上）。</summary>
+        /// <summary>该档位是否**必须**有可用的 L2（高速模式要写 wb.journal 到 L2 卷上）。</summary>
         public static bool RequiresL2(ModeTier tier) => tier == ModeTier.SpeedProtected;
 
         /// <summary>逐字段深拷贝（全部是字符串 / 值类型，浅拷贝即深拷贝）——模式管理窗口在副本上编辑用。</summary>
@@ -188,19 +195,22 @@ namespace FlyDisk.Models
 
         /// <summary>
         /// 写策略。P3（W6-2）起由 `CachedPhysicalDisk` 消费：
-        /// Deferred = 先确认到 RAM、按窗口落盘（极速模式）；WriteThrough = 每次写直接落源（安全模式）。
+        /// Deferred = 先确认到 RAM、按窗口落盘（极限模式）；WriteThrough = 每次写直接落源（安全模式）。
         /// 日志写回由 <see cref="JournalEnabled"/> 控制（W6-3，需该盘有 L2 缓存卷）。
         /// </summary>
         public WritePolicy Write { get; init; }
 
-        /// <summary>本次会话是否真正使用 SSD 日志写回（仅极速 + 启用 L2 + 用户勾选）。</summary>
+        /// <summary>本次会话是否真正使用 SSD 日志写回（仅极限 + 启用 L2 + 用户勾选）。</summary>
         public bool JournalEnabled { get; init; }
 
         /// <summary>写回窗口（毫秒）；安全模式为 0（不适用）。</summary>
         public int DeferredWindowMs { get; init; }
 
-        /// <summary>每盘自定义 RAM 写回脏上限（MiB）；0=自动。仅极速模式消费。</summary>
+        /// <summary>每盘自定义 RAM 写回脏上限（MiB）；0=自动。仅极限模式消费。</summary>
         public int WriteBackDirtyLimitMiB { get; init; }
+
+        /// <summary>极限模式：FLUSH/FUA 只唤醒后台写回、立即返回（不等脏块落盘；高风险跑分行为）。</summary>
+        public bool ExtremeNoWaitFlush { get; init; }
 
         /// <summary>
         /// L1 硬上限（字节，原样来自配置）：0 = 自动 25% 物理内存，-1 = 不设硬上限，正数 = 用户指定。
@@ -226,7 +236,7 @@ namespace FlyDisk.Models
         /// <summary>顺序流采样准入的间隔（每 N 块收 1 块）。</summary>
         public int StreamSampleEvery { get; init; }
 
-        /// <summary>启动后是否预热（仅极速 + 全局开关 + 该盘条目开启）。</summary>
+        /// <summary>启动后是否预热（仅极限 + 全局开关 + 该盘条目开启）。</summary>
         public bool PreheatEnabled { get; init; }
 
         /// <summary>预热开始前延迟（秒）；关掉预热时为 0。</summary>
@@ -235,10 +245,10 @@ namespace FlyDisk.Models
         /// <summary>预热限速 MB/s；0 = 不预热。</summary>
         public int PreheatRateMBps { get; init; }
 
-        /// <summary>是否启用 read-around 预读（仅极速）。</summary>
+        /// <summary>是否启用 read-around 预读（仅极限）。</summary>
         public bool ReadAround { get; init; }
 
-        /// <summary>read-around 的块数（仅极速；PR2 接入时按块大小与单次回源上限再夹取）。</summary>
+        /// <summary>read-around 的块数（仅极限；PR2 接入时按块大小与单次回源上限再夹取）。</summary>
         public int ReadAroundBlocks { get; init; }
 
         /// <summary>W8.2-6：正常停止 drain 写回缓冲的单轮超时（毫秒，默认 60 s）。</summary>
@@ -251,7 +261,7 @@ namespace FlyDisk.Models
         /// 按盘的模式条目推导策略。
         /// **无条目 / 非法模式（entry = null）⇒ 安全模式**；
         /// 安全模式复制 `config` 里的现有阈值，保证"安全模式 = 现状"；
-        /// 极速模式使用设计 §3.2 的固定阈值。
+        /// 极限模式使用设计 §3.2 的固定阈值。
         /// </summary>
         public static CachePolicy For(DiskModeConfig? entry, DiskConfig config)
         {
@@ -266,6 +276,7 @@ namespace FlyDisk.Models
             JournalEnabled = false,
             DeferredWindowMs = 0,
             WriteBackDirtyLimitMiB = 0,
+            ExtremeNoWaitFlush = false,
             L1MaxBytes = config.L1MaxBytes,
             EvictionThreshold = config.EvictionThreshold,
             StopCachingThreshold = config.StopCachingThreshold,
@@ -290,13 +301,20 @@ namespace FlyDisk.Models
                 ? DiskModeConfig.DefaultDeferredWindowMs
                 : entry.DeferredWindowMs;
 
+            bool journal = entry.JournalEnabled && config.EnableSsdCache;
+            bool extremeTier = entry.ResolveTier() == ModeTier.Speed;
+            int dirtyLimitMiB = extremeTier
+                ? WriteBackDrainBudget.NormalizeDirtyLimitMiB(entry.WriteBackDirtyLimitMiB)
+                : 0;
             return new CachePolicy
             {
                 Mode = CacheMode.Speed,
                 Write = WritePolicy.Deferred,
-                JournalEnabled = entry.JournalEnabled && config.EnableSsdCache,
+                JournalEnabled = journal,
                 DeferredWindowMs = Math.Clamp(requested, MinDeferredWindowMs, MaxDeferredWindowMs),
-                WriteBackDirtyLimitMiB = WriteBackDrainBudget.NormalizeDirtyLimitMiB(entry.WriteBackDirtyLimitMiB),
+                WriteBackDirtyLimitMiB = dirtyLimitMiB,
+                // 仅极限模式支持；未显式设置时（旧配置缺字段）自定义脏上限＝启用快速返回。
+                ExtremeNoWaitFlush = extremeTier && (entry.ExtremeNoWaitFlush ?? (dirtyLimitMiB > 0)),
                 L1MaxBytes = config.L1MaxBytes,
                 EvictionThreshold = 0.85,
                 StopCachingThreshold = 0.95,
@@ -311,7 +329,7 @@ namespace FlyDisk.Models
                 ReadAroundBlocks = 32,
                 DrainTimeoutMs = Math.Clamp(config.DrainTimeoutMs <= 0 ? 60000 : config.DrainTimeoutMs,
                     100, 3600000),
-                // FD-015 的全局 IOPS 预算对极速策略也生效（此前仅安全分支携带，极速始终落回默认 180）。
+                // FD-015 的全局 IOPS 预算对极限策略也生效（此前仅安全分支携带，极限始终落回默认 180）。
                 WriteBackDrainBudgetIops = WriteBackDrainBudget.NormalizeIops(config.WriteBackDrainBudgetIops),
             };
         }

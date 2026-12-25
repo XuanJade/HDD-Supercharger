@@ -533,7 +533,7 @@ namespace FlyDisk.Engine
             long identityHash = SsdCacheService.ComputeIdentity(info);
 
             // W8.2-1：写回日志是启动链的显式步骤（脱机独占打开之后、L1/L2 初始化之前）；
-            // **不依赖本次是否启用 L2 / 是否极速 / 本次盘是否脱机**。无用户明确选择时 fail-closed。
+            // **不依赖本次是否启用 L2 / 是否极限 / 本次盘是否脱机**。无用户明确选择时 fail-closed。
             List<BlockRange> replayRanges;
             try
             {
@@ -607,7 +607,7 @@ namespace FlyDisk.Engine
                 LogService.DebugFile($"预热：候选超过上限 {l1SlotCap} 块（L1 容量的 1/4），按 LBA 截断");
             }
 
-            // W6-2（P3）：极速模式写回时向 Windows 报告 WCE=1；安全模式仍是写透传（WCE=0）。
+            // W6-2（P3）：极限模式写回时向 Windows 报告 WCE=1；安全模式仍是写透传（WCE=0）。
             // ⚠ 必须设在**内层** VirtualSCSITarget 上：ISCSITarget.WriteCacheEnabled 的 setter 只认
             //    VirtualSCSITarget，外面包了 ScsiParallelTarget 以后它会静默变成空操作——那等于
             //    我们做 RAM 写回、却告诉 Windows"没有写缓存"，FLUSH 就不再被当回事（丢数据级别）。
@@ -1930,6 +1930,7 @@ namespace FlyDisk.Engine
                 WriteBackDirtyCapBytes = _disk?.WriteBackDirtyCapBytes ?? 0,
                 WriteBackDirtyLimitCustom = _disk?.WriteBackDirtyLimitCustom ?? false,
                 WriteBackDirtyLimitRequestedMiB = _disk?.WriteBackDirtyLimitRequestedMiB ?? 0,
+                ExtremeNoWaitFlush = _disk?.ExtremeNoWaitFlush ?? false,
                 WriteBackDrainBudgetMs = _disk?.WriteBackDrainBudgetMs ?? 60000,
                 WriteBackDrainBudgetIops = _disk?.WriteBackDrainBudgetIops ?? WriteBackDrainBudget.DefaultIops,
             };
