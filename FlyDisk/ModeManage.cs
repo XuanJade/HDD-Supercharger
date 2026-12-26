@@ -313,7 +313,7 @@ namespace FlyDisk
             });
             _tips.SetToolTip(row.Disk, row.DiskText);
             _tips.SetToolTip(row.IdentityLabel, row.IdentityText);
-            _tips.SetToolTip(row.Tier, Locale.T("mode.tier.help"));
+            _tips.SetToolTip(row.Tier, TierTooltip(row));
             _tips.SetToolTip(row.Window, Locale.T("mode.col.window"));
             _rowsFlow.Controls.Add(row.Container);
         }
@@ -402,15 +402,25 @@ namespace FlyDisk
             foreach (ModeTier tier in TierDisplayOrder)
             {
                 bool blocked = tier == ModeTier.SpeedProtected && !hasL2;
-                var item = new AntdUI.SelectItem(Locale.T(TierLocaleKey(tier)), null!)
+                // 原因必须写进主 Text；AntdUI 2.4.22 的 SelectItem.SubText 会和主标题画在同一位置，
+                // 125% DPI 下两者重叠不可读，所以不要再用 SubText。文字保持一行、足够短放进 180px 下拉。
+                string text = Locale.T(blocked ? "mode.tier.speedProtectedNeedsL2" : TierLocaleKey(tier));
+                var item = new AntdUI.SelectItem(text, null!)
                 {
                     Enable = !blocked,
                 };
-                if (blocked) item.SubText = Locale.T("mode.tier.protectedNeedsL2");
+                // 仍由 Enable=false 让该项保持禁选；主题色只作提示色设定，实际禁用绘制以 AntdUI 为准。
+                if (blocked) item.Fore = ThemeManager.Palette.WarningText;
                 combo.Items.Add(item);
             }
             // AntdUI.Select 重建 Items 后须先清空再重选，否则界面上仍显示旧语言的已选文本。
             combo.SelectedIndex = -1;
+        }
+
+        private static string TierTooltip(ModeRow row)
+        {
+            string help = Locale.T("mode.tier.help");
+            return row.HasL2 ? help : help + Environment.NewLine + Locale.T("mode.tier.protectedNeedsL2");
         }
 
         private static string TierLocaleKey(ModeTier tier) => tier switch
@@ -692,7 +702,7 @@ namespace FlyDisk
                 row.DiskText = row.DiskInfo != null ? DiskText.Full(row.DiskInfo) : Locale.T("mode.offline");
                 row.Disk.Text = row.DiskText;
                 _tips.SetToolTip(row.Disk, row.DiskText);
-                _tips.SetToolTip(row.Tier, Locale.T("mode.tier.help"));
+                _tips.SetToolTip(row.Tier, TierTooltip(row));
                 _tips.SetToolTip(row.Window, Locale.T("mode.col.window"));
                 ApplyRowState(row);
             }
