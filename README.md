@@ -19,6 +19,8 @@
 > 本项目仍处于 **Beta** 阶段。它会在块设备层接管整块硬盘，并支持写回缓存（极限模式）。**请先备份重要数据，不要直接在唯一一份重要资料上使用**。详细风险与限制见[使用前必读](#使用前必读)。
 
 ---
+## 软件界面
+<img width="2896" height="1788" alt="ScreenShot_2026-12-16_084027_677-四拼-20261216-0843" src="https://github.com/user-attachments/assets/35593a92-d08d-4a43-8fbe-629946cc2db2" />
 
 ## 一眼看到的变化
 
@@ -210,7 +212,7 @@ dotnet publish FlyDisk\FlyDisk\FlyDisk.csproj -c Release -r win-x64 --self-conta
 
 本项目以 **GNU GPL v3 或更新**（GPL-3.0-or-later）发布，全文见 [LICENSE](LICENSE)。第三方组件与许可证清单见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)，随程序分发的许可证全文在 `FlyDisk/Licenses/` 下。
 
-FlyDisk 由 [youke1686](https://github.com/youke1686) 发起，原仓库为 [youke1686/FlyDisk](https://github.com/youke1686/FlyDisk)；本仓库 [XuanJade/HDD-Supercharger](https://github.com/XuanJade/HDD-Supercharger) 是镜像 / 发布仓库，发布包在 Releases 中提供。
+FlyDisk 由 [youke1686](https://github.com/youke1686) 发起，原仓库为 [youke1686/FlyDisk](https://github.com/youke1686/FlyDisk)；本仓库 [XuanJade/HDD-Supercharger](https://github.com/XuanJade/HDD-Supercharger) 是超前预览版发布仓库，发布包在 Releases 中提供。
 
 Copyright (C) 2026 youke1686
 
