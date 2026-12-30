@@ -156,6 +156,8 @@ namespace FlyDisk.Engine
         private FileStream? _lockFile;      // 与引擎同一把单实例锁
         private FileStream? _container;     // cache.dat（读写打开：修复要回写）
         private PhysicalDiskHandle? _device; // 源盘（**只读**句柄）
+        private SmartCounterSnapshot _countersBeforeScan;
+        private L2SourceState _previousCounters;
 
         private long _containerId;          // 容器头部当前的戳（进会话时会被轮换成新的，见 RotateStamp）
         private long _indexContainerId;     // 索引里记的戳（= 上次正常关服时的戳）：确认一致时要把它写回容器头
@@ -305,7 +307,7 @@ namespace FlyDisk.Engine
             ct.ThrowIfCancellationRequested();
 
             // 前置全过才动盘的状态：确保整盘脱机（内容静止），并以**只读**句柄打开
-            _device = PhysicalDiskHandle.OpenReadOnly(_diskNumber);
+            _device = PhysicalDiskHandle.OpenForVerification(_diskNumber, out _countersBeforeScan);
         }
 
         /// <summary>重写容器头部的身份戳（其余字段原样保留）并强制落盘</summary>
@@ -380,34 +382,27 @@ namespace FlyDisk.Engine
             LogService.DebugFile($"L2 校验：账本已确认与源盘一致，已重建 v5 检查点并截断日志；容器身份戳已写回 0x{_indexContainerId:X16}" +
                                  (baseline.HasBaseline
                                      ? $"，新写入基线 {baseline.LbaWritten}（Valid={baseline.Valid} Live={baseline.Live}）"
-                                     : "，读不到 SMART 写入计数：基线保持 Unknown（下次启动仍会要求校验/风险确认）"));
+                                     : "，无可靠写入基线，下次启动将按需回源"));
         }
 
-        /// <summary>FD-005：校验完成时的源盘 SMART 基线；计数器不可读返回 Unknown（fail-closed）。</summary>
+        /// <summary>仅在全量比对完成后采纳扫描前的基线，不能用校验之后发生的写入覆盖它。</summary>
         private L2SourceState ReadVerifiedBaseline()
         {
-            try
-            {
-                if (_device != null && _device.TryReadSmartCounters(out SmartCounterSnapshot snapshot) && snapshot.Valid)
-                {
-                    return new L2SourceState
-                    {
-                        LbaWritten = unchecked((long)snapshot.Written),
-                        LbaRead = unchecked((long)snapshot.Read),
-                        PowerCycles = snapshot.PowerCycles,
-                        // 全量逐块比对已证明这份缓存与源盘一致；该基线是校验完成时重新取得的，
-                        // 记为 Live 才能让紧接着的下一次启动按 Matching 直接信任，不再重复要求校验。
-                        Flags = L2SourceFlags.Valid | L2SourceFlags.Live | L2SourceFlags.HasBaseline,
-                        StopUtcTicks = DateTime.UtcNow.Ticks,
-                    };
-                }
-                LogService.DebugFile("L2 校验：确认时读不到源盘 SMART 写入计数，基线保持 Unknown（下次启动仍会要求校验）");
-            }
-            catch (Exception ex)
-            {
-                LogService.DebugFile($"L2 校验：确认时读取源盘 SMART 写入计数失败：{ex.Message}（基线保持 Unknown）");
-            }
-            return L2SourceState.Unknown;
+            if (_device == null || !_countersBeforeScan.Valid) return L2SourceState.Unknown;
+            // 已完成比对和修复，无后续源盘 IO。释放只读句柄后盘仍脱机，缓存目录锁仍由本会话持有。
+            _device.Dispose();
+            _device = null;
+            if (!PhysicalDiskHandle.TryReadSmartCounters(_diskNumber, out var after) || !after.Valid ||
+                after.FromDeviceStatistics != _countersBeforeScan.FromDeviceStatistics)
+                return L2SourceState.Unknown;
+            if (after.Written != _countersBeforeScan.Written)
+                throw new InvalidOperationException(Locale.T("l2v.err.confirmRefused"));
+            // 比对只能证明数据一致。写计数须有同来源的历史活性或观察到真实增长，不能只看读计数。
+            bool live = _previousCounters.Valid && _previousCounters.HasBaseline &&
+                _previousCounters.FromDeviceStatistics == after.FromDeviceStatistics &&
+                (_previousCounters.LbaWritten < (long)after.Written ||
+                 (_previousCounters.Live && _previousCounters.LbaWritten == (long)after.Written));
+            return L2SourceState.FromCounters(after, live);
         }
 
         /// <summary>
@@ -570,6 +565,7 @@ namespace FlyDisk.Engine
             int ghostCount = parsed.GhostCount;
             long generation = parsed.Generation;
             long containerId = parsed.ContainerId;
+            _previousCounters = parsed.Source;
 
             if (blockSize != _blockSize)
                 throw new InvalidOperationException(Locale.T("l2v.err.indexHeaderBad"));
@@ -664,6 +660,7 @@ namespace FlyDisk.Engine
                             {
                                 ct.ThrowIfCancellationRequested();
                                 if (frame.Lsn <= parsed.CheckpointLsn) continue;
+                                if (frame.Kind == L2LogFrameKind.CleanCommit) _previousCounters = frame.Source;
                                 if (frame.Kind != L2LogFrameKind.OpBatch) continue;
                                 foreach (L2LogOpData op in frame.Ops)
                                 {

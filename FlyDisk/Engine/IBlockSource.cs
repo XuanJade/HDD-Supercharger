@@ -119,6 +119,9 @@ namespace FlyDisk.Engine
         /// </summary>
         public bool LedgerTrustEstablished { get; init; }
 
+        /// <summary>仅由引擎独占源盘后设置，不能由 UI/IPC 提供。default 快照表示探测失败。</summary>
+        internal SmartCounterSnapshot? CountersAtTakeover { get; set; }
+
         /// <summary>由本地物理盘的只读信息构造</summary>
         public static BlockSourceInfo FromDisk(PhysicalDiskInfo info, bool wasOnline, bool allowOnlineLedger = false,
             bool ledgerTrustEstablished = false) => new()

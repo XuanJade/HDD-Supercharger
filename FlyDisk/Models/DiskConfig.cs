@@ -135,6 +135,10 @@ namespace FlyDisk.Models
         [System.Text.Json.Serialization.JsonIgnore]
         public bool EnableSsdCache { get; set; }
 
+        /// <summary>本次仅接收干净的 v5 映射。每个旧槽须从源盘刷新后才可读，绝非风险放行。</summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool RuntimeRefreshL2 { get; set; }
+
         /// <summary>运行期：本次会话的 L2 缓存目录</summary>
         [System.Text.Json.Serialization.JsonIgnore]
         public string SsdCachePath { get; set; } = string.Empty;

@@ -418,6 +418,13 @@ namespace FlyDisk.Engine
         /// </summary>
         /// <exception cref="IOException">脱机失败，或只读打开失败</exception>
         public static PhysicalDiskHandle OpenReadOnly(int diskNumber)
+            => OpenReadOnlyCore(diskNumber, captureCounters: false, out _);
+
+        internal static PhysicalDiskHandle OpenForVerification(int diskNumber, out SmartCounterSnapshot counters)
+            => OpenReadOnlyCore(diskNumber, captureCounters: true, out counters);
+
+        private static PhysicalDiskHandle OpenReadOnlyCore(int diskNumber, bool captureCounters,
+            out SmartCounterSnapshot counters)
         {
             PhysicalDiskInfo info = Probe(diskNumber);
             bool wasOnline = info.IsOnline;
@@ -439,6 +446,10 @@ namespace FlyDisk.Engine
                 RefreshDiskPropertiesAfterOfflineFromNewAttributeHandle(diskNumber);
             }
 
+            // 只读数据句柄不能发带 FILE_WRITE_ACCESS 的诊断 IOCTL，且 FILE_SHARE_READ
+            // 会挡住另开的探针。先在脱机后采样并关闭探针，再以原有只读权限打开扫描句柄。
+            counters = default;
+            if (captureCounters) TryReadSmartCounters(diskNumber, out counters);
             SafeFileHandle handle = OpenReadOnlyDataHandleOverride != null
                 ? OpenReadOnlyDataHandleOverride(diskNumber)
                 : CreateDiskHandle(diskNumber, FileAccess.Read, FileShare.Read);

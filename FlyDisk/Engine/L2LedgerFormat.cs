@@ -63,8 +63,10 @@ namespace FlyDisk.Engine
         Valid = 1 << 0,
         /// <summary>已经证明过计数通道是活的（观察到它动过）</summary>
         Live = 1 << 1,
-        /// <summary>这份记录是一份基线（可以拿来比较）</summary>
-        HasBaseline = 1 << 2
+        /// <summary>既有 SMART F1 基线。</summary>
+        HasBaseline = 1 << 2,
+        /// <summary>ATA 设备统计基线。与 F1 位互斥，旧版读取它时会按无基线处理。</summary>
+        DeviceStatisticsBaseline = 1 << 3
     }
 
     /// <summary>
@@ -81,7 +83,19 @@ namespace FlyDisk.Engine
 
         public readonly bool Valid => (Flags & L2SourceFlags.Valid) != 0;
         public readonly bool Live => (Flags & L2SourceFlags.Live) != 0;
-        public readonly bool HasBaseline => (Flags & L2SourceFlags.HasBaseline) != 0;
+        public readonly bool FromDeviceStatistics => (Flags & L2SourceFlags.DeviceStatisticsBaseline) != 0;
+        public readonly bool HasBaseline => FromDeviceStatistics ^ ((Flags & L2SourceFlags.HasBaseline) != 0);
+
+        public static L2SourceState FromCounters(SmartCounterSnapshot counters, bool live)
+            => !counters.Valid ? Unknown : new L2SourceState
+            {
+                LbaWritten = checked((long)counters.Written),
+                LbaRead = checked((long)counters.Read),
+                PowerCycles = counters.PowerCycles,
+                Flags = L2SourceFlags.Valid | (live ? L2SourceFlags.Live : L2SourceFlags.None) |
+                    (counters.FromDeviceStatistics ? L2SourceFlags.DeviceStatisticsBaseline : L2SourceFlags.HasBaseline),
+                StopUtcTicks = DateTime.UtcNow.Ticks
+            };
 
         public static L2SourceState Unknown => default;
     }

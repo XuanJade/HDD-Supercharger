@@ -15,7 +15,7 @@
 
 namespace FlyDisk.Engine
 {
-    /// <summary>源盘 SMART 写入计数证据（W8.2-3 fail-closed）。</summary>
+    /// <summary>源盘写入计数证据（SMART F1 或 ATA Device Statistics）。</summary>
     public enum L2CounterEvidence
     {
         /// <summary>读不到 / 未证明活性 / 无基线（一律视为不可信，不再按内建盘放行）。</summary>
@@ -38,11 +38,36 @@ namespace FlyDisk.Engine
 
     /// <summary>
     /// W8.2-3：L2 账本可信判据（fail-closed）。设备类型（内建/移动/热插拔）不再影响
-    /// “读不到 SMART / 无基线 / 未证明可靠”的结论——一律不可信，进入校验 / 清空 / 中止；
+    /// “读不到计数 / 无基线 / 未证明可靠”的结论。干净的 v5 账本可以仅复用映射，旧数据按需回源；
     /// 风险接受只能由界面 T6 强警告后显式确认并审计。
     /// </summary>
     public static class L2TrustPolicy
     {
+        public static L2CounterEvidence CompareCounters(L2SourceState stored, SmartCounterSnapshot current)
+        {
+            if (!current.Valid || !stored.Valid || !stored.HasBaseline || !stored.Live ||
+                stored.FromDeviceStatistics != current.FromDeviceStatistics)
+                return L2CounterEvidence.Unknown;
+            return current.Written == unchecked((ulong)stored.LbaWritten)
+                ? L2CounterEvidence.Matching : L2CounterEvidence.Changed;
+        }
+
+        // 用排空写回之后的真实设备 IO 判断。不能用读计数的变化替写计数不动的设备背书。
+        internal static bool ProvesLiveness(SmartCounterSnapshot start, SmartCounterSnapshot stop,
+            L2SourceState loaded, bool hadReads, bool hadWrites)
+        {
+            if (!start.Valid || !stop.Valid || start.FromDeviceStatistics != stop.FromDeviceStatistics)
+                return false;
+            if (hadWrites) return stop.Written > start.Written;
+            if (stop.Written != start.Written) return false;
+            if (hadReads && start.Read != 0 && stop.Read <= start.Read) return false;
+            return CompareCounters(loaded, start) == L2CounterEvidence.Matching;
+        }
+
+        internal static bool CanRefreshOnDemand(L2LedgerProbe probe, L2TrustDecision decision)
+            => !decision.Trusted && probe.Status == L2LedgerStatus.Clean &&
+               probe.IndexVersion == L2LedgerFormat.IndexVersion;
+
         public static L2TrustDecision Evaluate(L2LedgerStatus status, BlockSourceInfo source,
             L2CounterEvidence counters, ulong storedWritten = 0, ulong currentWritten = 0)
         {

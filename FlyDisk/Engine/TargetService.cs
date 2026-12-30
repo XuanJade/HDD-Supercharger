@@ -422,8 +422,10 @@ namespace FlyDisk.Engine
                                             $"扇区 {target.BytesPerSector} B × {geometry.SectorsPerBlock} = {geometry.BlockSize} B/块" +
                                             $"（Slab {geometry.SlabBytes / 1024} KiB / {geometry.SlotsPerSlab} 槽）");
 
-                EngineResult result = RunWithSource(device,
-                    device.ToBlockSourceInfo(allowOnlineLedger, ledgerTrustEstablished));
+                BlockSourceInfo sourceInfo = device.ToBlockSourceInfo(allowOnlineLedger, ledgerTrustEstablished);
+                if (ledgerTrustEstablished && !allowOnlineLedger)
+                    sourceInfo.CountersAtTakeover = _sourceCountersAtStart;
+                EngineResult result = RunWithSource(device, sourceInfo);
                 if (result.Ok)
                 {
                     StartSourceGuard();
@@ -1194,7 +1196,7 @@ namespace FlyDisk.Engine
         /// <summary>
         /// 展示用：用本会话已持有的独占句柄读一次源盘 SMART 原始页。
         ///
-        /// **只读、不改盘、不参与 L2 账本判据**（判据只认 <see cref="SmartCounterReader"/> 的 0xF1 计数）。
+        /// **只读、不改盘、不参与 L2 账本判据**。
         /// 主页温度卡片每 10 秒调一次；读不到（USB 桥不转发 SMART 等）返回 false，调用方显示"不可读"。
         /// </summary>
         public bool TryReadSmartPage(out byte[] page)
@@ -1388,18 +1390,6 @@ namespace FlyDisk.Engine
             // ② 立刻关上 LUN 后端：库里 target 的命令队列**没有排空手段**，队列尾巴上的命令会在
             //    下面几步（关句柄、写账本）之后才被执行。让它们撞上"目标已停止"的 IO 错误，
             //    比让它们碰到已释放的句柄（ObjectDisposedException 会把工作线程带走）安全得多。
-            CacheStats? stats = null;
-            try
-            {
-                // 只要"本次会话有没有源盘 IO"，不要 DeviceDescription / 连接查询（停止中那两项没意义）
-                var counters = new CacheStats();
-                _cache?.FillSnapshot(counters);
-                counters.SsdCacheEnabled = _config.EnableSsdCache;
-                counters.WriteSectorsTotal = _disk?.WriteSectorsTotal ?? 0;
-                stats = counters;
-            }
-            catch { /* 统计读不到不影响停止 */ }
-
             _disk?.Close();
 
             CachedPhysicalDisk? disk = _disk;
@@ -1500,7 +1490,7 @@ namespace FlyDisk.Engine
             {
                 // 干净停止才写"源盘写入基线"（脏账本本来就不采信，写了也没人用）
                 L2SourceState? sourceState = commit == LedgerCommit.Clean && device != null
-                    ? BuildSourceState(device, cache, stats)
+                    ? BuildSourceState(device, cache, disk)
                     : null;
 
                 if (cacheLog != null && !cacheLog.Commit(commit, sourceState))
@@ -1703,54 +1693,21 @@ namespace FlyDisk.Engine
         }
 
         /// <summary>
-        /// 干净停止时构造"源盘写入基线"：读一次 SMART，并用**本次会话的源盘 IO** 证明计数通道是活的。
-        /// 读不到 / 证明不了都返回 Unknown（下次启动按不可信处理，进入校验/清空/中止的 fail-closed 门），**绝不影响停止流程**。
+        /// 干净停止且写回排空后，使用实际完成的源盘读写判断计数是否可信。
         /// </summary>
-        private L2SourceState BuildSourceState(PhysicalDiskHandle device, CacheService? cache, CacheStats? stats)
+        private L2SourceState BuildSourceState(PhysicalDiskHandle device, CacheService? cache, CachedPhysicalDisk? disk)
         {
             if (!device.TryReadSmartCounters(out SmartCounterSnapshot stop) || !stop.Valid)
             {
-                LogService.DebugFile("停服：读不到源盘 SMART 写入计数 ⇒ 下次启动按“无法判断”处理");
+                LogService.DebugFile("停服：SMART F1 和 ATA 设备统计均无可用写入计数，基线为 Unknown");
                 return L2SourceState.Unknown;
             }
 
-            bool hadSourceIo = stats != null &&
-                (stats.WriteSectorsTotal > 0 ||
-                 (stats.SsdCacheEnabled ? stats.SsdMissBlocksTotal > 0 : stats.L1MissBlocksTotal > 0));
-            bool countersMoved = _sourceCountersAtStart.Valid &&
-                (stop.Written != _sourceCountersAtStart.Written || stop.Read != _sourceCountersAtStart.Read);
-            bool inheritedLive = cache?.LoadedSourceState.Live ?? false;
-
-            bool live;
-            if (countersMoved)
-            {
-                live = true;
-            }
-            else if (hadSourceIo)
-            {
-                // 有回源读写、计数却一动不动 ⇒ 桥返回的是静态表，不能采信
-                live = false;
-                LogService.DebugFile("停服：本次会话有源盘 IO 但 SMART 计数没有变化 ⇒ 该盘计数不可信");
-            }
-            else
-            {
-                live = inheritedLive;
-            }
-
-            L2SourceFlags flags = L2SourceFlags.Valid | L2SourceFlags.HasBaseline;
-            if (live) flags |= L2SourceFlags.Live;
-
-            LogService.DebugFile(
-                $"停服：SMART 写入计数 {stop.Written}、读取计数 {stop.Read}、通电 {stop.PowerCycles}、活性 {(live ? "已证明" : "未证明")}");
-
-            return new L2SourceState
-            {
-                LbaWritten = unchecked((long)stop.Written),
-                LbaRead = unchecked((long)stop.Read),
-                PowerCycles = stop.PowerCycles,
-                Flags = flags,
-                StopUtcTicks = DateTime.UtcNow.Ticks
-            };
+            bool live = L2TrustPolicy.ProvesLiveness(_sourceCountersAtStart, stop,
+                cache?.LoadedSourceState ?? default, disk?.SourceReadsTotal > 0, disk?.SourceWritesTotal > 0);
+            LogService.DebugFile($"停服：{stop.CounterName} 写入 {stop.Written}、读取 {stop.Read}、" +
+                $"通电 {stop.PowerCycles}、活性 {(live ? "已证明" : "未证明")}");
+            return L2SourceState.FromCounters(stop, live);
         }
 
         #endregion
