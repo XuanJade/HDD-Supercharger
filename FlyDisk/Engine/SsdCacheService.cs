@@ -16,6 +16,7 @@
 // along with FlyDisk.  If not, see <https://www.gnu.org/licenses/>.
 
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -54,25 +55,10 @@ namespace FlyDisk.Engine
     ///    代价是异常终止会白白丢掉整层缓存（缓存的代价，不是数据的代价）。
     /// 5. **空洞机制**：失效的槽位不能从 FIFO 环中间删除，只能标记为空洞、等弹到它时顺手回收；
     ///    空洞的槽位要等环上条目被弹出才回到空闲栈——这条不变量保证"同一个槽同时坐两个环条目"不可能发生。
-    /// 6. ★ **账本是否可信（阶段二新增，也是本层最要紧的判据）**：
-    ///    阶段一靠"源文件签名（大小 + 最后写入时间）"判断账本里的每个文件有没有变过；块设备下没有文件，
-    ///    这个判据整段消失。取而代之的是**设备级判据**：打开这块盘时它**原本就是脱机**的。
-    ///
-    ///    为什么这条能成立：本程序把盘"占为己有"——启动时整盘脱机（属性**持久化**）、停止时不联机
-    ///    （见 <see cref="PhysicalDiskHandle"/> 类注释）。于是"盘是脱机的"就等价于"从上次运行到现在，
-    ///    没有任何程序能写它"，账本自然不会过期；反过来，只要盘是联机的（用户手动联机了，或它被拿到
-    ///    别的机器 / 双系统里用过），账本一律**不采信**——**宁可丢缓存，不可返回陈旧块**（那会让 NTFS 读到
-    ///    别人的数据，属于卷损坏级事故）。唯一的放行是用户对热插拔盘明确选「无视风险启动」（见下）。
-    ///
-    ///    **本层防不住的两类"离线修改"（如实登记，与 PrimoCache 文档所述同类问题）**：
-    ///    ① 用户手动把盘联机 → 改了数据 → 自己再脱机：全程没有"联机状态可被我们观测到"的时机；
-    ///    ② 把盘接到另一台电脑或另一个操作系统上改写：本机 Windows 里那条"脱机属性"记录根本不会变。
-    ///    这两类只能靠用户自觉规避（与 PrimoCache"离线修改"的免责口径一致）。
-    ///
-    ///    **可移动设备 / 热插拔盘怎么处理，全在 UI 的启动前预检里**（2026-10-27）：
-    ///    可移动设备（USB / 1394 / SD / MMC）**每次启动都必须校验**；热插拔盘在"盘原本联机"时
-    ///    额外给「无视风险启动」（用户选它才把 <see cref="BlockSourceInfo.AllowOnlineLedger"/> 置真）；
-    ///    "上次没正常关服（身份戳不符）"对所有类型都**不给绕过**。本层只认这个授权标记，不按类型自行放行。
+    /// 6. **源盘证据和账本完整性分开判断**。脱机状态本身不能排除其它系统的写入。
+    ///    仅在同来源计数可信且未变化时复用旧数据。正常停止的 v5 也可只装载旧映射，
+    ///    旧块须回源覆盖后才能读取或预热，新基线提交前淘汰剩余未刷新槽。
+    ///    该路径与用户显式接受风险的 AllowOnlineLedger 不共用授权。
     ///
     /// 7. ★ **容器不是预分配的**（2026-10-11 起）：它在磁盘上只占"真正用到的部分"——启动时最多一个头部块，
     ///    随写入**按 Slab（64 MB = 16384 槽）整块增长**；扩展时用 `SetFileValidData` 免掉文件系统的零填充
@@ -231,6 +217,8 @@ namespace FlyDisk.Engine
         // -1 = 该槽没有有效数据（空闲或空洞）
         private readonly long[] _slotBlockIndex;
         private readonly byte[] _slotFlags;        // freq(2bit) + 保留位
+        // 仅按需回源的会话分配，每槽一位。false 的槽仅作地址映射，绝不提供旧数据。
+        private BitArray? _refreshedSlots;
 
         // ===== 块索引：全局块号 → 槽号 =====
         private readonly Dictionary<long, int> _blocksByIndex = new();
@@ -483,14 +471,17 @@ namespace FlyDisk.Engine
 
                     // 账本可信判据（见类注释第 6 条）：只有当"打开这块盘时它原本就是脱机"时，
                     // 才可能有人打包票说"上次运行之后没人写过它"。盘若是联机的，一律不采信。
-                    if (source.WasOnline && !source.AllowOnlineLedger)
+                    bool refresh = config.RuntimeRefreshL2;
+                    if (source.WasOnline && !source.AllowOnlineLedger && !refresh)
                         throw new L2LedgerUnusableException(Locale.T("engine.l2.ledgerUntrustedOnline"));
 
                     // W8.2-3：已有账本必须有界面预检的可信确认（计数器匹配 / 校验通过）或显式风险接受。
-                    if (!source.LedgerTrustEstablished && !source.AllowOnlineLedger)
+                    if (!source.LedgerTrustEstablished && !source.AllowOnlineLedger && !refresh)
                         throw new L2LedgerUnusableException(Locale.T("engine.l2.ledgerUntrustedUnproven"));
 
                     int indexVersion = TryReadIndexFileVersion(indexPath);
+                    if (refresh && indexVersion != L2LedgerFormat.IndexVersion)
+                        throw new L2LedgerUnusableException(Locale.T("engine.l2.ledgerInconsistent"));
                     if (indexVersion == L2LedgerFormat.IndexVersionV4)
                     {
                         // 旧 v4：先按旧逻辑装载（要求状态 Clean、戳一致），随后一次性迁移到 v5。
@@ -512,7 +503,9 @@ namespace FlyDisk.Engine
                     }
                     else if (indexVersion == L2LedgerFormat.IndexVersion)
                     {
-                        if (!TryLoadIndexV5(previousId, storedSlots))
+                        // v5 沿用现有容器戳，下一次检查点必须与 cache.dat 一致，不能写入字段默认值 0。
+                        _containerId = previousId;
+                        if (!TryLoadIndexV5(previousId, storedSlots, refresh, source.CountersAtTakeover))
                             throw new L2LedgerUnusableException(Locale.T("engine.l2.ledgerInconsistent"));
                         // FD-006：v5 的有效槽数以本次配置为准。容器头/索引头还记着上一次的槽数时，
                         // 成功装载后统一写回为本次 _slotCount 并重建检查点，避免每次启动重复缩放/丢高半区缓存。
@@ -1304,7 +1297,7 @@ namespace FlyDisk.Engine
             for (int slot = 0; slot < _slotCount; slot++)
             {
                 long block = _slotBlockIndex[slot];
-                if (block < 0) continue;
+                if (block < 0 || _refreshedSlots?[slot] == false) continue;
                 if ((_slotFlags[slot] & FREQ_MASK) < need) continue;
                 blocks.Add(block);
             }
@@ -1376,7 +1369,7 @@ namespace FlyDisk.Engine
 
         private bool TryReadCore(long blockIndex, byte[] buffer, int offset, bool touch)
         {
-            if (!TryFindInL2(blockIndex, out int slot))
+            if (!TryFindInL2(blockIndex, out int slot) || _refreshedSlots?[slot] == false)
             {
                 Interlocked.Increment(ref _missBlocks);
                 return false;
@@ -1577,6 +1570,7 @@ namespace FlyDisk.Engine
             {
                 _container!.Position = (long)(slot + 1) * _blockSize;
                 _container.Write(buffer, offset, _blockSize);
+                if (_refreshedSlots != null) _refreshedSlots[slot] = true;
                 return true;
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
@@ -2164,7 +2158,15 @@ namespace FlyDisk.Engine
             try
             {
                 if (!dirty) _container.Flush(true);
-                if (_log != null && !_log.Faulted)
+                if (!dirty && _refreshedSlots != null && source.Valid && source.Live && source.HasBaseline)
+                {
+                    // 新基线只能覆盖本次从源盘刷新过的块。先排除未刷新的映射，再一次性替换检查点。
+                    // 不先写 CleanCommit，防止掉电后旧索引重放到新基线。保留未刷新块的访问历史。
+                    RetireUnrefreshedSlots(_refreshedSlots);
+                    WriteCheckpointInternal(L2LedgerState.Clean, source, _generation + 1,
+                        _log?.LastLsn ?? _checkpointLsn, rotateLog: true);
+                }
+                else if (_log != null && !_log.Faulted)
                 {
                     if (!dirty)
                     {
@@ -2204,6 +2206,25 @@ namespace FlyDisk.Engine
                 // 停用 L2 并旋转容器戳，让下次启动明确要求校验/清空，而不是只靠间接代次不符。
                 MarkLogFault(ex);
             }
+        }
+
+        private void RetireUnrefreshedSlots(BitArray refreshed)
+        {
+            int retired = 0;
+            // 按 FIFO 顺序遍历一周，保留环绕后的相对次序与空闲栈不变量。
+            for (int remaining = _mCount; remaining > 0; remaining--)
+            {
+                int slot = PopRingM();
+                if (!SlotOccupied(slot)) RecycleHole(slot);
+                else if (!refreshed[slot])
+                {
+                    GhostPush(_slotBlockIndex[slot]);
+                    DiscardSlot(slot);
+                    retired++;
+                }
+                else if (!PushRingM(slot)) throw new InvalidDataException("L2 refresh ring overflow");
+            }
+            LogService.DebugFile($"L2 按需回源：保留 {UsedSlots} 个已刷新块，{retired} 个旧块不再参与命中");
         }
 
         private long CheckpointThresholdBytes => CheckpointThresholdOverride ?? DefaultCheckpointThresholdBytes;
@@ -2673,14 +2694,14 @@ namespace FlyDisk.Engine
                 int slot = _mRing[(_mHead + i) % _mRing.Length];
                 if (SlotOccupied(slot))
                 {
-                    _mRing[w++] = slot;
+                    // 保持原环头，避免回绕后尚未读取的槽被提前覆盖。
+                    _mRing[(_mHead + w++) % _mRing.Length] = slot;
                 }
                 else
                 {
                     RecycleHole(slot);   // holes--、PushFree（占用的计数早已在 InvalidateRange 里扣过）
                 }
             }
-            _mHead = 0;
             _mCount = w;
             if (w < oldCount)
                 LogService.DebugFile($"W9 FD-085：检查点前把环上 {oldCount - w} 个空洞回收为空闲槽（M {oldCount}→{w}，空洞剩余 {_holeSlots}）");
@@ -2865,7 +2886,8 @@ namespace FlyDisk.Engine
             }
         }
 
-        private bool TryLoadIndexV5(long containerId, int containerSlotCount = 0)
+        private bool TryLoadIndexV5(long containerId, int containerSlotCount, bool refresh,
+            SmartCounterSnapshot? takeoverCounters)
         {
             string indexPath = Path.Combine(_dir, IndexFileName);
             if (!File.Exists(indexPath)) return false;
@@ -2889,6 +2911,7 @@ namespace FlyDisk.Engine
                 _loadedSourceState = h.Source;
                 _generation = h.Generation;
                 _loadedCheckpointSlotCount = h.SlotCount;
+                bool clean = h.State == L2LedgerState.Clean;
                 _checkpointLsn = h.CheckpointLsn;
                 // FD-006：v5 以本次配置槽数为唯一口径；旧头部槽数只用于装载后的归一化。
                 int effectiveSlotCount = _slotCount;
@@ -2974,21 +2997,25 @@ namespace FlyDisk.Engine
                     {
                         L2LogFrame lastFrame = frames[frames.Count - 1];
                         if (lastFrame.Kind == L2LogFrameKind.DirtyCommit) return false;
+                        clean = lastFrame.Kind == L2LogFrameKind.CleanCommit;
                         // FD-005/FD-102：只取检查点头会漏掉日志尾部的 CleanCommit 基线，
                         // 导致干净停止后的全命中热会话丢失 Live，下次启动无谓地再弹 T6。
                         _loadedSourceState = LastCleanCommitSource(h.Source, frames);
                         ReplayedLogRecords = L2LedgerLog.CountOps(frames);
                         if (!ApplyLogRecords(frames, effectiveSlotCount)) return false;
                     }
-                    OpenLogForAppendOrThrow(expectedHeader, createIfMissing: false);
-                    AppendSessionStartOrThrow();
                 }
-                else
+                else if (!clean) return false;
+
+                // UI 可能先预检多块盘或重试挂载。以独占接管时的计数和锁内重放后的基线再判一次。
+                if (takeoverCounters is { } now &&
+                    L2TrustPolicy.CompareCounters(_loadedSourceState, now) != L2CounterEvidence.Matching)
                 {
-                    if (h.State == L2LedgerState.Dirty) return false;
-                    OpenLogForAppendOrThrow(expectedHeader, createIfMissing: true);
-                    AppendSessionStartOrThrow();
+                    LogService.DebugFile("L2 接管：计数无法与预检基线再次匹配，禁止读取旧缓存");
+                    refresh = true;
                 }
+                if (refresh && !clean) return false;
+                OpenLogForAppendOrThrow(expectedHeader, createIfMissing: !File.Exists(logPath));
                 // 重建空闲栈（非环上的槽才是空闲）并重算空洞
                 _freeCount = 0;
                 var ringedFinal = new bool[_slotCount];
@@ -3015,6 +3042,16 @@ namespace FlyDisk.Engine
                 if (used != _blocksByIndex.Count) return false;
                 Interlocked.Exchange(ref _usedSlots, used);
                 _holeSlots = holes;
+                if (refresh)
+                {
+                    _refreshedSlots = new BitArray(_slotCount);
+                    // 进入会话之前撤掉旧基线。即使进程崩溃，Recovered 也不能沿用旧值放行。
+                    if (_loadedSourceState.HasBaseline &&
+                        !_log!.AppendControl(L2LogFrameKind.CleanCommit, L2SourceState.Unknown)) return false;
+                    _loadedSourceState = L2SourceState.Unknown;
+                    LogService.DebugFile($"L2 按需回源：隔离 {used} 个旧块，首次访问从源盘读取");
+                }
+                AppendSessionStartOrThrow(); // 连同基线变更一起持久化
                 LogService.DebugFile($"W9 索引载入成功：代 {_generation}、容器 id=0x{containerId:X16}、LSN {_checkpointLsn}、" +
                     $"重放 {ReplayedLogRecords} 条、占用 {used} 槽、空洞 {holes}");
                 return true;

@@ -2567,11 +2567,9 @@ namespace FlyDisk
         /// 每一步选"清空"都 = **删掉账本文件**（引擎随后会新建一份空的）。
         ///
         /// 第 ④ 步的口径（2026-11-21，**源盘写入计数**，详见 docs/L2可信判据改造_SMART写入计数与账本v4.md）：
-        /// ① 盘启动时联机 ⇒ 不读计数，直接不可信（联机必然被系统挂载 / 修改）；
-        /// ② 脱机时读源盘 SMART 累计写入计数（0xF1）：可读、已证明可靠、与账本基线相等 ⇒ **直接放行**（所有设备类型）；
-        ///    变了 ⇒ 不可信；
-        /// ③ 读不到 / 未证明可靠 / 没基线 ⇒ 一律不可信（fail-closed；内建盘 / 桥接盘 / 可移动盘同一口径，不再自动放行）。
-        /// 不可信提示统一为「校验 / 清空 / 中止」；隐藏开关 `AllowRiskBypass` 打开时额外给「无视风险启动」。
+        /// 脱机且同来源写计数可靠、与基线相等时才可直接命中 L2。
+        /// 否则正常停止的 v5 账本仅保留块映射，旧内容由引擎按需回源。
+        /// 异常停止、旧格式等仍走原有的校验 / 清空 / 中止流程。
         /// </summary>
         /// <param name="source">目标块源（本机这块盘）——设备身份探测要用</param>
         /// <param name="disk">本地这块盘的快照（用于文案）</param>
@@ -2584,6 +2582,7 @@ namespace FlyDisk
         {
             allowOnlineLedger = false;
             ledgerTrustConfirmed = false;
+            config.RuntimeRefreshL2 = false;
             try
             {
                 // 所有"清空"类提示都要**精确到盘**，并统一走 DiskText
@@ -2638,6 +2637,14 @@ namespace FlyDisk
                     {
                         ledgerTrustConfirmed = true;
                         Log(Locale.T("main.log.l2WriteCountersUnchanged", diskText));
+                    }
+                    else if (L2TrustPolicy.CanRefreshOnDemand(probe, decision))
+                    {
+                        // 不给旧数据签发信任，也不替用户接受风险。旧宿主忽略新参数时会拒绝装载。
+                        config.RuntimeRefreshL2 = true;
+                        LogService.DebugFile($"L2 预检：磁盘 {diskNumber} 按需回源，原联机={source.WasOnline}，" +
+                                             $"计数={evidence}，旧值={storedWritten}，当前={currentWritten}");
+                        Log(Locale.T("main.log.l2RefreshOnDemand", diskText));
                     }
                     else
                     {
@@ -2774,27 +2781,15 @@ namespace FlyDisk
             if (!PhysicalDiskHandle.TryReadSmartCounters(diskNumber, out SmartCounterSnapshot current) ||
                 !current.Valid)
             {
-                LogService.DebugFile($"L2 预检：磁盘 {diskNumber} 读不到 SMART 写入计数（按不可信处理）");
+                LogService.DebugFile($"L2 预检：磁盘 {diskNumber} 读不到源盘写入计数（按不可信处理）");
                 return L2CounterEvidence.Unknown;
             }
 
             currentWritten = current.Written;
-            LogService.DebugFile(
-                $"L2 预检：磁盘 {diskNumber} SMART 写入 {current.Written}，账本基线 {storedWritten}" +
-                $"（有效 {stored.Valid} / 活性 {stored.Live} / 有基线 {stored.HasBaseline}）");
-
-            if (!stored.Valid || !stored.HasBaseline || !stored.Live)
-            {
-                LogService.DebugFile(
-                    $"L2 预检：磁盘 {diskNumber} 计数不可用" +
-                    $"（Valid={stored.Valid} / 活性={stored.Live} / 有基线={stored.HasBaseline}；按不可信处理）");
-                return L2CounterEvidence.Unknown;
-            }
-
-            if (unchecked((long)current.Written) == stored.LbaWritten) return L2CounterEvidence.Matching;
-
-            LogService.DebugFile($"L2 预检：磁盘 {diskNumber} 计数变化 {storedWritten} -> {current.Written}");
-            return L2CounterEvidence.Changed;
+            L2CounterEvidence evidence = L2TrustPolicy.CompareCounters(stored, current);
+            LogService.DebugFile($"L2 预检：磁盘 {diskNumber} {current.CounterName} 写入 {current.Written}，" +
+                $"账本基线 {storedWritten}（{stored.Flags}），结果 {evidence}");
+            return evidence;
         }
 
         private static string FormatL2TrustMessage(L2TrustDecision decision, int diskNumber)

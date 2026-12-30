@@ -41,7 +41,7 @@ namespace FlyDisk.Engine
 
     /// <summary>
     /// 一次 SMART 读取的展示结果。**只用于界面展示**（主页温度卡片 / SMART 信息窗口），
-    /// 不参与「L2 账本是否可信」的判据（那条判据只认 <see cref="SmartCounterReader"/> 的 0xF1 计数）。
+    /// 不参与「L2 账本是否可信」的判据（写计数由 <see cref="SmartCounterReader"/> 单独读取）。
     /// </summary>
     public sealed class SmartInfo
     {

@@ -16,28 +16,30 @@
 // along with FlyDisk.  If not, see <https://www.gnu.org/licenses/>.
 
 using System;
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
 namespace FlyDisk.Engine
 {
     /// <summary>
-    /// 一次 SMART 读取的结果。**只认 0xF1（累计写入 LBA）**：读不到就是 <see cref="Valid"/>=false，
-    /// 调用方按"无法判断"处理（L2 可信门 fail-closed，不再按内建盘放行）。0xF2 / 0x0C 只用于活性证明与诊断。
+    /// 一次源盘计数快照。SMART F1 与 ATA 设备统计页的计量单位可能不同，不能跨来源比较。
     /// </summary>
     public readonly struct SmartCounterSnapshot
     {
         public bool Valid { get; init; }
+        public bool FromDeviceStatistics { get; init; }
+        public string CounterName => FromDeviceStatistics ? "ATA Device Statistics" : "SMART F1";
         public ulong Written { get; init; }
         public ulong Read { get; init; }
         public int PowerCycles { get; init; }
     }
 
     /// <summary>
-    /// 读源盘的 SMART 累计写入计数（Total LBAs Written）。
+    /// 读源盘的累计写入计数。优先保留 SMART F1，缺失时尝试 ATA Device Statistics。
     ///
     /// 依次尝试：ATA PASS-THROUGH（直连 SATA）→ SCSI ATA PASS-THROUGH(16) → SCSI ATA PASS-THROUGH(12)
-    /// （部分 USB 桥只认 12 字节）。全部失败返回 <c>Valid=false</c>，**不抛异常、不重试**。
+    /// （部分 USB 桥只认 12 字节）。48 位的 READ LOG EXT 仅走 ATA 和 SAT16。
     ///
     /// 已知边界（见 docs/L2可信判据改造_SMART写入计数与账本v4.md）：
     /// - 不是所有 USB 桥都转发 SMART；某些盘不实现 0xF1；
@@ -61,6 +63,9 @@ namespace FlyDisk.Engine
         private const byte SmartLbaHigh = 0xC2;
         private const byte SmartDevice = 0xA0;
         private const byte SmartCdbFlags = 0x0E;
+        private const byte ReadLogExt = 0x2F;
+        private const byte DeviceStatisticsLog = 0x04;
+        private const byte GeneralStatisticsPage = 0x01;
 
         private const byte AttrTotalLbaWritten = 0xF1;
         private const byte AttrTotalLbaRead = 0xF2;
@@ -90,7 +95,7 @@ namespace FlyDisk.Engine
                 LogParsed(tag, "ATA", snapshot);
                 return true;
             }
-            if (ok) LogService.DebugFile($"{tag} ATA: command ok but no usable 0xF1/0xF2");
+            if (ok) LogService.DebugFile($"{tag} ATA: command ok but no usable 0xF1");
             Array.Clear(data, 0, data.Length);
 
             ok = TryScsiAtaPassThrough(handle, data, cdb16: true, out string scsi16Detail);
@@ -100,7 +105,7 @@ namespace FlyDisk.Engine
                 LogParsed(tag, "SCSI16", snapshot);
                 return true;
             }
-            if (ok) LogService.DebugFile($"{tag} SCSI16: command ok but no usable 0xF1/0xF2");
+            if (ok) LogService.DebugFile($"{tag} SCSI16: command ok but no usable 0xF1");
             Array.Clear(data, 0, data.Length);
 
             ok = TryScsiAtaPassThrough(handle, data, cdb16: false, out string scsi12Detail);
@@ -110,7 +115,26 @@ namespace FlyDisk.Engine
                 LogParsed(tag, "SCSI12", snapshot);
                 return true;
             }
-            if (ok) LogService.DebugFile($"{tag} SCSI12: command ok but no usable 0xF1/0xF2");
+            if (ok) LogService.DebugFile($"{tag} SCSI12: command ok but no usable 0xF1");
+
+            // 一些 SATA 盘（例如 WD4002FYYZ）不报告厂商属性 F1，但实现了标准的累计写入扇区统计。
+            Array.Clear(data);
+            ok = TryAtaPassThrough(handle, data, out ataDetail, deviceStatistics: true);
+            LogService.DebugFile($"{tag} ATA READ LOG EXT 04/01: {ataDetail}");
+            if (ok && TryParseDeviceStatistics(data, out snapshot))
+            {
+                LogParsed(tag, "ATA Device Statistics", snapshot);
+                return true;
+            }
+
+            Array.Clear(data);
+            ok = TryScsiAtaPassThrough(handle, data, cdb16: true, out scsi16Detail, deviceStatistics: true);
+            LogService.DebugFile($"{tag} SCSI16 READ LOG EXT 04/01: {scsi16Detail}");
+            if (ok && TryParseDeviceStatistics(data, out snapshot))
+            {
+                LogParsed(tag, "SAT16 Device Statistics", snapshot);
+                return true;
+            }
 
             snapshot = default;
             LogService.DebugFile($"{tag} all paths failed");
@@ -119,11 +143,10 @@ namespace FlyDisk.Engine
 
         /// <summary>
         /// 读**整页** SMART 数据（512 字节，ATA SMART READ DATA 的原始结构），供展示用
-        /// （主页温度卡片、快捷工具里的 SMART 信息窗口）。通路与 <see cref="TryRead"/> 完全一致：
+        /// （主页温度卡片、快捷工具里的 SMART 信息窗口）。展示只读取 SMART 属性页：
         /// ATA PASS-THROUGH → SCSI ATA PASS-THROUGH(16) → (12)；**失败返回 false，不抛异常、不重试**。
         ///
-        /// 与 <see cref="TryRead"/> 分开的原因：那条路只认 0xF1/0xF2/0x0C 三个计数，是 L2 账本可信判据的一部分，
-        /// 不能为了展示去动它；这里只多返回原始页，解析在 <see cref="SmartInfoReader"/> 里做。
+        /// 不为展示读取设备统计页，解析在 <see cref="SmartInfoReader"/> 里做。
         /// </summary>
         public static bool TryReadSmartPage(SafeFileHandle handle, out byte[] page, string context = "")
         {
@@ -198,7 +221,12 @@ namespace FlyDisk.Engine
             SmartLbaHigh, SmartDevice, AtaCommandSmart, (byte)0x00
         };
 
-        private static bool TryAtaPassThrough(SafeFileHandle handle, byte[] data, out string detail)
+        // 一个 512 B 扇区。页号 1 的高字节及其它扩展寄存器均为 0（PreviousTaskFile）。
+        internal static byte[] BuildDeviceStatisticsTaskFile() =>
+            [0, 1, DeviceStatisticsLog, GeneralStatisticsPage, 0, SmartDevice, ReadLogExt, 0];
+
+        private static bool TryAtaPassThrough(SafeFileHandle handle, byte[] data, out string detail,
+            bool deviceStatistics = false)
         {
             int structSize = Marshal.SizeOf(typeof(ATA_PASS_THROUGH_EX));
             int total = structSize + SmartDataBytes;
@@ -211,12 +239,13 @@ namespace FlyDisk.Engine
                 var request = new ATA_PASS_THROUGH_EX
                 {
                     Length = (ushort)structSize,
-                    AtaFlags = ATA_FLAGS_DRDY_REQUIRED | ATA_FLAGS_DATA_IN,
+                    AtaFlags = (ushort)(ATA_FLAGS_DRDY_REQUIRED | ATA_FLAGS_DATA_IN |
+                        (deviceStatistics ? ATA_FLAGS_48BIT_COMMAND : 0)),
                     DataTransferLength = (uint)SmartDataBytes,
                     TimeOutValue = (uint)TimeoutSeconds,
                     DataBufferOffset = (IntPtr)structSize,
                     PreviousTaskFile = new byte[8],
-                    CurrentTaskFile = BuildAtaTaskFile()
+                    CurrentTaskFile = deviceStatistics ? BuildDeviceStatisticsTaskFile() : BuildAtaTaskFile()
                 };
 
                 Marshal.StructureToPtr(request, buffer, false);
@@ -242,9 +271,10 @@ namespace FlyDisk.Engine
                 detail = $"returned={returned}, taskfile=[{HexBytes(taskFile)}], " +
                          $"error=0x{error:X2}, status[6]=0x{status6:X2}, status[7]=0x{status7:X2}";
 
-                if (AtaCommandFailed(after))
+                if (AtaCommandFailed(after) || (deviceStatistics &&
+                    (after.DataTransferLength != SmartDataBytes || ((status6 | status7) & 0xA8) != 0)))
                 {
-                    detail += " (ERR/ABRT)";
+                    detail += " (ATA error or incomplete transfer)";
                     return false;
                 }
 
@@ -335,7 +365,13 @@ namespace FlyDisk.Engine
             return (0, 0, 0);
         }
 
-        private static bool TryScsiAtaPassThrough(SafeFileHandle handle, byte[] data, bool cdb16, out string detail)
+        // SAT16: PIO Data-In + EXTEND，按 Sector Count 读一页。SAT12 表达不了 EXTEND。
+        internal static byte[] BuildDeviceStatisticsCdb() =>
+            [0x85, 0x09, SmartCdbFlags, 0, 0, 0, 1, 0, DeviceStatisticsLog, 0,
+             GeneralStatisticsPage, 0, 0, SmartDevice, ReadLogExt, 0];
+
+        private static bool TryScsiAtaPassThrough(SafeFileHandle handle, byte[] data, bool cdb16, out string detail,
+            bool deviceStatistics = false)
         {
             IntPtr dataBuffer = IntPtr.Zero;
             IntPtr requestBuffer = IntPtr.Zero;
@@ -359,7 +395,7 @@ namespace FlyDisk.Engine
                     SenseInfoOffset = (uint)structSize,
                     Cdb = new byte[16]
                 };
-                byte[] cdb = BuildAtaPassThroughCdb(cdb16);
+                byte[] cdb = deviceStatistics ? BuildDeviceStatisticsCdb() : BuildAtaPassThroughCdb(cdb16);
                 request.CdbLength = (byte)cdb.Length;
                 Array.Copy(cdb, request.Cdb, cdb.Length);
 
@@ -381,7 +417,9 @@ namespace FlyDisk.Engine
                 detail = $"returned={returned}, ScsiStatus=0x{status.ScsiStatus:X2}, " +
                          $"SenseKey=0x{decodedSense.SenseKey:X2}, ASC=0x{decodedSense.Asc:X2}, ASCQ=0x{decodedSense.AscQ:X2}";
 
-                if (status.ScsiStatus != 0) return false;
+                if (status.ScsiStatus != 0 || (deviceStatistics &&
+                    (returned < structSize || status.DataTransferLength != SmartDataBytes || decodedSense.SenseKey != 0)))
+                    return false;
 
                 Marshal.Copy(dataBuffer, data, 0, SmartDataBytes);
                 detail += " (ok)";
@@ -402,6 +440,32 @@ namespace FlyDisk.Engine
         #endregion
 
         #region 属性解析
+
+        // ACS Device Statistics, General Statistics page。每项 8 B，最高三位分别为支持、有效、归一化。
+        // 写计数必须是非归一化的 48 位原值。读数和上电次数仅用于活性判断和诊断。
+        internal static bool TryParseDeviceStatistics(byte[] data, out SmartCounterSnapshot snapshot)
+        {
+            snapshot = default;
+            if (data.Length != SmartDataBytes || data[2] != GeneralStatisticsPage ||
+                BinaryPrimitives.ReadUInt16LittleEndian(data) is 0 or ushort.MaxValue)
+                return false;
+
+            const ulong mask48 = (1UL << 48) - 1;
+            static bool Raw(ulong value) => (value >> 61) == 0b110;
+            ulong written = BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(0x18));
+            if (!Raw(written) || (written & mask48) == mask48) return false; // 饱和后不再递增
+            ulong read = BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(0x28));
+            ulong resets = BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(0x08));
+            snapshot = new SmartCounterSnapshot
+            {
+                Valid = true,
+                FromDeviceStatistics = true,
+                Written = written & mask48,
+                Read = Raw(read) ? read & mask48 : 0,
+                PowerCycles = Raw(resets) ? unchecked((int)resets) : 0
+            };
+            return true;
+        }
 
         // FD-024：ATA SMART READ DATA 固定30条属性到字节361（共362），页尾150字节是厂商/校验区不是属性表。
         internal const int SmartAttributeAreaEnd = 362;
@@ -460,6 +524,7 @@ namespace FlyDisk.Engine
 
         private const ushort ATA_FLAGS_DRDY_REQUIRED = 0x01;
         private const ushort ATA_FLAGS_DATA_IN = 0x02;
+        private const ushort ATA_FLAGS_48BIT_COMMAND = 0x08;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct ATA_PASS_THROUGH_EX

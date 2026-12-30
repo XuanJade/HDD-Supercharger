@@ -274,6 +274,7 @@ namespace FlyDisk.EngineIpc
         public int SchemaVersion { get; set; }
         public BlockGeometryWire? RuntimeGeometry { get; set; }
         public bool EnableSsdCache { get; set; }
+        public bool RuntimeRefreshL2 { get; set; }
         public string SsdCachePath { get; set; } = string.Empty;
         public long SsdCacheMaxBytes { get; set; }
         public CachePolicy? RuntimePolicy { get; set; }
@@ -316,6 +317,7 @@ namespace FlyDisk.EngineIpc
             SchemaVersion = c.SchemaVersion,
             RuntimeGeometry = c.RuntimeGeometry is { } geometry ? BlockGeometryWire.From(geometry) : null,
             EnableSsdCache = c.EnableSsdCache,
+            RuntimeRefreshL2 = c.RuntimeRefreshL2,
             SsdCachePath = c.SsdCachePath,
             SsdCacheMaxBytes = c.SsdCacheMaxBytes,
             RuntimePolicy = c.RuntimePolicy,
@@ -360,6 +362,7 @@ namespace FlyDisk.EngineIpc
                 SchemaVersion = SchemaVersion,
                 RuntimeGeometry = RuntimeGeometry?.ToGeometry(),
                 EnableSsdCache = EnableSsdCache,
+                RuntimeRefreshL2 = RuntimeRefreshL2,
                 SsdCachePath = SsdCachePath,
                 SsdCacheMaxBytes = SsdCacheMaxBytes,
                 RuntimePolicy = RuntimePolicy,
